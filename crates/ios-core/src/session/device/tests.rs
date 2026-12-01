@@ -748,7 +748,7 @@ async fn partial_reply_eof_and_real_parser_failure_preserve_original_causes() {
         let peer = tokio::spawn(async move {
             let (mut peer, _) = listener.accept().await.unwrap();
             let mut requests = Vec::new();
-            for index in 0..=stage {
+            for (index, frame) in script.frames.iter().enumerate().take(stage + 1) {
                 if index < 2 {
                     requests.push(mux_request(&mut peer).await.0);
                 } else {
@@ -758,7 +758,7 @@ async fn partial_reply_eof_and_real_parser_failure_preserve_original_causes() {
                     peer.write_all(&[1, 2]).await.unwrap();
                     peer.shutdown().await.unwrap();
                 } else {
-                    peer.write_all(&script.frames[index]).await.unwrap();
+                    peer.write_all(frame).await.unwrap();
                 }
             }
             let mut tail = Vec::new();
@@ -1466,13 +1466,13 @@ async fn actual_partially_blocked_start_session_send_is_cancelled_then_drained_a
             )
         };
         let mut requests = Vec::new();
-        for stage in 0..3 {
+        for (stage, frame) in script.frames.iter().enumerate().take(3) {
             if stage < 2 {
                 requests.push(mux_request(&mut peer).await.0);
             } else {
                 requests.push(lockdown_request(&mut peer).await);
             }
-            peer.write_all(&script.frames[stage]).await.unwrap();
+            peer.write_all(frame).await.unwrap();
         }
         let declared = peer.read_u32().await.unwrap() as usize;
         let first = peer.read_u8().await.unwrap();
@@ -1545,13 +1545,13 @@ async fn real_tls_fatal_alert_preserves_rustls_cause_with_no_get_value_or_retry(
     let server = tokio::spawn(async move {
         let (mut peer, _) = listener.accept().await.unwrap();
         let mut requests = Vec::new();
-        for stage in 0..4 {
+        for (stage, frame) in script.frames.iter().enumerate().take(4) {
             if stage < 2 {
                 requests.push(mux_request(&mut peer).await.0);
             } else {
                 requests.push(lockdown_request(&mut peer).await);
             }
-            peer.write_all(&script.frames[stage]).await.unwrap();
+            peer.write_all(frame).await.unwrap();
         }
         let mut header = [0; 5];
         peer.read_exact(&mut header).await.unwrap();
