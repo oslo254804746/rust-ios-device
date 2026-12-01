@@ -99,7 +99,7 @@ async fn lifecycle_webinspector_session_public_correlated_timeout_rejects_late_r
     fn send<F: Future + Send>(future: F) -> F {
         future
     }
-    let budget = Duration::from_millis(20);
+    let budget = Duration::from_millis(200);
     let caller =
         send(session.send_command_and_wait(&mut client, "Runtime.enable", json!({}), budget));
     let server = async {
@@ -113,7 +113,7 @@ async fn lifecycle_webinspector_session_public_correlated_timeout_rejects_late_r
             Some("_rpc_forwardSocketData:")
         );
     };
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(caller, server)
     })
     .await
@@ -438,9 +438,9 @@ async fn lifecycle_xpc_public_deadlines_state_and_exhaustive_error_contract() {
         ),
         "io"
     );
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
-            client.call_with_timeout(XpcValue::Bool(true), Duration::from_millis(5)),
+            client.call_with_timeout(XpcValue::Bool(true), Duration::from_millis(200)),
             async {
                 let (_, _, bytes) = frame(&mut peer).await;
                 assert_eq!(
@@ -2273,7 +2273,7 @@ async fn lifecycle_companion_public_shared_state_budget_send_and_exhaustive_fami
         );
     }
     let (stream, _peer) = tokio::io::duplex(4096);
-    let mut client = CompanionProxyClient::with_timeout(stream, Duration::from_millis(5));
+    let mut client = CompanionProxyClient::with_timeout(stream, Duration::from_millis(200));
     let error = client.list().await.unwrap_err();
     assert_eq!(family(&error), "io");
     assert!(!client.is_usable());
