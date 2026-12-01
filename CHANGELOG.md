@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.18] — 2026-12-01
+
+### Fixed
+
+- **Newer iOS `diagnostics_relay` battery capacity & temperature fallback** (`ios-core`, `ios-cli`):
+  - Updated `diagnostics::query_battery` and `DiagnosticsClient::query_battery` to backfill missing capacity and electrical counters (`InstantAmperage`, `Temperature`, `Voltage`, `CurrentCapacity`, `DesignCapacity`, `NominalChargeCapacity`, `AbsoluteCapacity`, `AppleRawCurrentCapacity`, `AppleRawMaxCapacity`, `CycleCount`) from `IOPMPowerSource.BatteryData` on newer iOS versions.
+  - Added optional `AppleSmartBatteryPack` IORegistry fallback (`AppleSmartBatteryPack.BatteryData.Temperature` / `Temperature`) when `IOPMPowerSource` omits battery temperature, while bounding `DiagnosticsClient::query_battery` under a single operation deadline.
+- **CI compatibility with Rust 1.100 Clippy** (`ios-core`):
+  - Replaced range-indexed `script.frames` loops in `session::device` tests with `.iter().enumerate().take(...)` to satisfy `clippy::needless_range_loop` under `-D warnings`.
+
 ## [0.1.17] — 2026-11-09
 
 ### Fixed
@@ -398,7 +408,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform CLI binary (`ios`)
 - Protocol documentation for AFC, DTX, lockdown, OPACK, XPC
 
-[Unreleased]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.17...HEAD
+[Unreleased]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.18...HEAD
+[0.1.18]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.17...v0.1.18
 [0.1.17]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.16...v0.1.17
 [0.1.16]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.15...v0.1.16
 [0.1.15]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.14...v0.1.15
