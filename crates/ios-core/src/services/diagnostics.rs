@@ -215,8 +215,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> DiagnosticsClient<S> {
     }
 
     pub async fn query_battery(&mut self) -> Result<BatteryDiagnostics, DiagnosticsError> {
-        let io_registry = self.query_ioregistry("IOPMPowerSource").await?;
-        Ok(plist::from_value(&io_registry)?)
+        let deadline = self.deadline()?;
+        check_deadline(deadline, Ok(()))?;
+        let mut request = self.begin_request(deadline)?;
+        let result = await_operation(deadline, async {
+            let mut io = request.io();
+            query_battery(&mut io).await
+        })
+        .await;
+        request.finish(check_deadline(deadline, result), false)
     }
 
     pub async fn query_ioregistry(
@@ -525,12 +532,117 @@ where
 }
 
 /// Query the battery IORegistry block exposed by diagnostics_relay.
+///
+/// Newer iOS versions move capacity counters under `IOPMPowerSource.BatteryData`
+/// and publish battery temperature under `AppleSmartBatteryPack.BatteryData.Temperature`.
 pub async fn query_battery<S>(stream: &mut S) -> Result<BatteryDiagnostics, DiagnosticsError>
 where
     S: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
     let io_registry = query_ioregistry(stream, "IOPMPowerSource").await?;
-    Ok(plist::from_value(&io_registry)?)
+    let mut battery: BatteryDiagnostics = plist::from_value(&io_registry)?;
+    if let Some(dict) = io_registry.as_dictionary() {
+        merge_battery_data_fields(&mut battery, dict);
+    }
+    if battery.temperature.is_none() {
+        if let Some(pack) = query_optional_ioregistry(stream, "AppleSmartBatteryPack").await? {
+            battery.temperature = extract_pack_temperature(&pack);
+        }
+    }
+    Ok(battery)
+}
+
+fn dict_i64(dict: &plist::Dictionary, key: &str) -> Option<i64> {
+    dict.get(key).and_then(plist::Value::as_signed_integer)
+}
+
+fn dict_u64(dict: &plist::Dictionary, key: &str) -> Option<u64> {
+    dict.get(key).and_then(plist::Value::as_unsigned_integer)
+}
+
+fn merge_battery_data_fields(battery: &mut BatteryDiagnostics, io_registry: &plist::Dictionary) {
+    let Some(battery_data) = io_registry
+        .get("BatteryData")
+        .and_then(plist::Value::as_dictionary)
+    else {
+        return;
+    };
+    battery.instant_amperage = battery
+        .instant_amperage
+        .or_else(|| dict_i64(battery_data, "InstantAmperage"));
+    battery.temperature = battery
+        .temperature
+        .or_else(|| dict_i64(battery_data, "Temperature"));
+    battery.voltage = battery
+        .voltage
+        .or_else(|| dict_i64(battery_data, "Voltage"));
+    battery.current_capacity = battery
+        .current_capacity
+        .or_else(|| dict_i64(battery_data, "CurrentCapacity"));
+    battery.design_capacity = battery
+        .design_capacity
+        .or_else(|| dict_u64(battery_data, "DesignCapacity"));
+    battery.nominal_charge_capacity = battery
+        .nominal_charge_capacity
+        .or_else(|| dict_u64(battery_data, "NominalChargeCapacity"));
+    battery.absolute_capacity = battery
+        .absolute_capacity
+        .or_else(|| dict_u64(battery_data, "AbsoluteCapacity"));
+    battery.apple_raw_current_capacity = battery
+        .apple_raw_current_capacity
+        .or_else(|| dict_u64(battery_data, "AppleRawCurrentCapacity"));
+    battery.apple_raw_max_capacity = battery
+        .apple_raw_max_capacity
+        .or_else(|| dict_u64(battery_data, "AppleRawMaxCapacity"));
+    battery.cycle_count = battery
+        .cycle_count
+        .or_else(|| dict_u64(battery_data, "CycleCount"));
+}
+
+fn extract_pack_temperature(pack: &plist::Dictionary) -> Option<i64> {
+    pack.get("BatteryData")
+        .and_then(plist::Value::as_dictionary)
+        .and_then(|battery_data| dict_i64(battery_data, "Temperature"))
+        .or_else(|| dict_i64(pack, "Temperature"))
+}
+
+async fn query_optional_ioregistry<S>(
+    stream: &mut S,
+    entry_class: &str,
+) -> Result<Option<plist::Dictionary>, DiagnosticsError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    send_plist(
+        stream,
+        &IoRegistryRequest {
+            request: "IORegistry",
+            entry_class: Some(entry_class),
+            entry_name: None,
+            current_plane: None,
+        },
+    )
+    .await?;
+
+    let response = recv_response_dict(stream).await?;
+    let Some(diagnostics) = response.get("Diagnostics").cloned() else {
+        if response.get("Status").and_then(plist::Value::as_string) == Some("Success") {
+            return Ok(None);
+        }
+        return Err(missing_diagnostics_error(&response));
+    };
+    let dict = diagnostics.into_dictionary().ok_or_else(|| {
+        DiagnosticsError::Protocol("diagnostics payload was not a dictionary".into())
+    })?;
+    let Some(io_registry) = dict.get("IORegistry").cloned() else {
+        return Ok(None);
+    };
+    match io_registry {
+        plist::Value::Dictionary(reg) => Ok(Some(reg)),
+        _ => Err(DiagnosticsError::Protocol(
+            "diagnostics IORegistry payload was not a dictionary".into(),
+        )),
+    }
 }
 
 /// Query an arbitrary IORegistry entry class exposed by diagnostics_relay.
@@ -871,22 +983,45 @@ mod tests {
 
     #[tokio::test]
     async fn query_battery_sends_ioregistry_request_for_power_source() {
-        let mut stream =
-            MockStream::with_response(plist::Value::Dictionary(plist::Dictionary::from_iter([(
+        let mut stream = MockStream::with_responses(vec![
+            plist::Value::Dictionary(plist::Dictionary::from_iter([(
                 "Diagnostics".to_string(),
                 plist::Value::Dictionary(plist::Dictionary::from_iter([(
                     "IORegistry".to_string(),
                     plist::Value::Dictionary(plist::Dictionary::new()),
                 )])),
-            )])));
+            )])),
+            plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                "Status".to_string(),
+                plist::Value::String("Success".into()),
+            )])),
+        ]);
 
-        let _ = query_battery(&mut stream).await.unwrap();
+        let battery = query_battery(&mut stream).await.unwrap();
+        assert_eq!(battery.temperature, None);
 
-        let len = u32::from_be_bytes(stream.written[..4].try_into().unwrap()) as usize;
-        let payload = &stream.written[4..4 + len];
-        let dict: plist::Dictionary = plist::from_bytes(payload).unwrap();
-        assert_eq!(dict["Request"].as_string(), Some("IORegistry"));
-        assert_eq!(dict["EntryClass"].as_string(), Some("IOPMPowerSource"));
+        let first_len = u32::from_be_bytes(stream.written[..4].try_into().unwrap()) as usize;
+        let first_payload = &stream.written[4..4 + first_len];
+        let first_dict: plist::Dictionary = plist::from_bytes(first_payload).unwrap();
+        assert_eq!(first_dict["Request"].as_string(), Some("IORegistry"));
+        assert_eq!(
+            first_dict["EntryClass"].as_string(),
+            Some("IOPMPowerSource")
+        );
+
+        let second_offset = 4 + first_len;
+        let second_len = u32::from_be_bytes(
+            stream.written[second_offset..second_offset + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let second_payload = &stream.written[second_offset + 4..second_offset + 4 + second_len];
+        let second_dict: plist::Dictionary = plist::from_bytes(second_payload).unwrap();
+        assert_eq!(second_dict["Request"].as_string(), Some("IORegistry"));
+        assert_eq!(
+            second_dict["EntryClass"].as_string(),
+            Some("AppleSmartBatteryPack")
+        );
     }
 
     #[tokio::test]
@@ -901,6 +1036,10 @@ mod tests {
                             "CurrentCapacity".to_string(),
                             plist::Value::Integer(82.into()),
                         ),
+                        (
+                            "Temperature".to_string(),
+                            plist::Value::Integer(2980.into()),
+                        ),
                         ("IsCharging".to_string(), plist::Value::Boolean(true)),
                         ("CycleCount".to_string(), plist::Value::Integer(315.into())),
                     ])),
@@ -909,8 +1048,96 @@ mod tests {
 
         let battery = query_battery(&mut stream).await.unwrap();
         assert_eq!(battery.current_capacity, Some(82));
+        assert_eq!(battery.temperature, Some(2980));
         assert_eq!(battery.is_charging, Some(true));
         assert_eq!(battery.cycle_count, Some(315));
+    }
+
+    #[tokio::test]
+    async fn query_battery_backfills_newer_ios_battery_data_and_smart_battery_pack_temperature() {
+        let stream = MockStream::with_responses(vec![
+            plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                "Diagnostics".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                    "IORegistry".to_string(),
+                    plist::Value::Dictionary(plist::Dictionary::from_iter([
+                        ("Voltage".to_string(), plist::Value::Integer(4302.into())),
+                        (
+                            "InstantAmperage".to_string(),
+                            plist::Value::Integer(336.into()),
+                        ),
+                        (
+                            "CurrentCapacity".to_string(),
+                            plist::Value::Integer(97.into()),
+                        ),
+                        ("IsCharging".to_string(), plist::Value::Boolean(true)),
+                        ("CycleCount".to_string(), plist::Value::Integer(1262.into())),
+                        (
+                            "BatteryData".to_string(),
+                            plist::Value::Dictionary(plist::Dictionary::from_iter([
+                                (
+                                    "DesignCapacity".to_string(),
+                                    plist::Value::Integer(4395.into()),
+                                ),
+                                (
+                                    "NominalChargeCapacity".to_string(),
+                                    plist::Value::Integer(3557.into()),
+                                ),
+                                (
+                                    "AbsoluteCapacity".to_string(),
+                                    plist::Value::Integer(3449.into()),
+                                ),
+                                (
+                                    "AppleRawCurrentCapacity".to_string(),
+                                    plist::Value::Integer(3381.into()),
+                                ),
+                                (
+                                    "AppleRawMaxCapacity".to_string(),
+                                    plist::Value::Integer(3626.into()),
+                                ),
+                                ("FullyCharged".to_string(), plist::Value::Integer(0.into())),
+                            ])),
+                        ),
+                    ])),
+                )])),
+            )])),
+            plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                "Diagnostics".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                    "IORegistry".to_string(),
+                    plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                        "BatteryData".to_string(),
+                        plist::Value::Dictionary(plist::Dictionary::from_iter([
+                            (
+                                "Temperature".to_string(),
+                                plist::Value::Integer(3050.into()),
+                            ),
+                            (
+                                "VirtualTemperature".to_string(),
+                                plist::Value::Integer(3039.into()),
+                            ),
+                        ])),
+                    )])),
+                )])),
+            )])),
+        ]);
+
+        let mut client = DiagnosticsClient::new(stream);
+        client.set_operation_timeout(Some(Duration::from_secs(5)));
+        let battery = client.query_battery().await.unwrap();
+
+        assert!(client.is_usable());
+        assert_eq!(battery.voltage, Some(4302));
+        assert_eq!(battery.instant_amperage, Some(336));
+        assert_eq!(battery.temperature, Some(3050));
+        assert_eq!(battery.current_capacity, Some(97));
+        assert_eq!(battery.is_charging, Some(true));
+        assert_eq!(battery.cycle_count, Some(1262));
+        assert_eq!(battery.design_capacity, Some(4395));
+        assert_eq!(battery.nominal_charge_capacity, Some(3557));
+        assert_eq!(battery.absolute_capacity, Some(3449));
+        assert_eq!(battery.apple_raw_current_capacity, Some(3381));
+        assert_eq!(battery.apple_raw_max_capacity, Some(3626));
     }
 
     #[tokio::test]
