@@ -4,7 +4,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! ios-core = { version = "0.1.18", features = ["afc", "syslog", "screenshot"] }
+//! ios-core = { version = "0.1.19", features = ["afc", "syslog", "screenshot"] }
 //! ```
 //!
 //! ## Available features

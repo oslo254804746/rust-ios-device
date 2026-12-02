@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.19] — 2026-12-02
+
+### Added
+
+- **Multiplexed DTX connection & shared Instruments clients** (`ios-core`):
+  - Added `SharedDtxConnection` and `DtxChannelHandle` to multiplex concurrent RPCs and per-channel streaming queues over a single DTX transport with isolated backpressure, automatic channel-0 capability/cancel handling, and clean teardown.
+  - Added shared Instruments clients (`SharedDeviceInfoClient`, `SharedSysmontapService`, `SharedGraphicsMonitorClient`, `SharedNetworkMonitorClient`, `SharedScreenshotClient`, `take_screenshot_dtx_shared`, and `SharedCoreProfileSessionClient`).
+- **Concurrency-bounded usbmuxd TCP port prober** (`ios-core`):
+  - Added `probe_listening_ports`, `probe_listening_ports_with_concurrency`, `probe_listening_ports_at`, `MuxClient::probe_listening_ports*`, and `ConnectedDevice::probe_listening_ports` with per-port timeouts and USB-preferred device selection.
+- **Lightweight FPS preset & frame-time smoothness metrics** (`ios-core`, `ios-cli`):
+  - Added `CoreProfileConfig::lightweight_fps()` filtering strictly to frame-commit kdebug codes without callstack capture overhead.
+  - Added `FpsSample::frame_times_ms`, `FpsSample::smooth`, and `calculate_smooth` (population standard deviation of per-frame intervals), included in `ios instruments fps` JSON output.
+- **System-level `sysmontap` memory & `DeviceInfoClient::mach_time_info`** (`ios-core`):
+  - Added `ProcessSample::system`, `ProcessSample::system_memory`, `SysmontapService::next_mem_sample`, and `SysmontapService::next_snapshot` with VM page-count scaling for `physMemSize` on newer iOS versions, plus `DeviceInfoClient::mach_time_info`.
+- **Configurable `NetworkMonitorConfig::replay_last_recorded_session`** (`ios-core`):
+  - Added `NetworkMonitorConfig` and `connect_with_config` / `start_with_config` on `NetworkMonitorClient` and `SharedNetworkMonitorClient`, tolerating peer `NSError` replies on iOS 27+ when `replayLastRecordedSession` is unsupported.
+
+### Fixed
+
+- **Battery current `Amperage` fallback** (`ios-core`, `ios-cli`):
+  - Added `BatteryDiagnostics::amperage` and `BatteryDiagnostics::effective_amperage()`, falling back to top-level or `BatteryData` `Amperage` when `InstantAmperage` is omitted.
+- **Standalone `sysmontap` system frames & `NetworkMonitor` `NSNull` fields** (`ios-core`, `ios-cli`):
+  - Yielded standalone `SystemCPUUsage` and `System` frames from `next_process_snapshot` instead of dropping frames without a `Processes` dictionary, while skipping empty process snapshots in `ios instruments sysmon-process` and `sysmon-threshold`.
+  - Updated `NetworkMonitorClient` `ConnectionUpdate` parsing to accept 4-element directional updates and treat `NSNull` counters/RTT fields as `0`.
+
 ## [0.1.18] — 2026-12-01
 
 ### Fixed
@@ -408,7 +433,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform CLI binary (`ios`)
 - Protocol documentation for AFC, DTX, lockdown, OPACK, XPC
 
-[Unreleased]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.18...HEAD
+[Unreleased]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.19...HEAD
+[0.1.19]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.18...v0.1.19
 [0.1.18]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.17...v0.1.18
 [0.1.17]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.16...v0.1.17
 [0.1.16]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.15...v0.1.16
