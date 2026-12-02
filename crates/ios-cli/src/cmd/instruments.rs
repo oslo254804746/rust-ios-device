@@ -1037,8 +1037,14 @@ where
                     }
                     _ = tokio::time::sleep_until(next_deadline) => {
                         let empty = FpsSample {
-                            fps: 0.0, jank: 0, big_jank: 0, stutter: 0.0,
-                            frame_count: 0, window_ms,
+                            fps: 0.0,
+                            jank: 0,
+                            big_jank: 0,
+                            stutter: 0.0,
+                            frame_count: 0,
+                            window_ms,
+                            frame_times_ms: Vec::new(),
+                            smooth: 0.0,
                         };
                         let sample = if timestamps.is_empty() {
                             empty
@@ -1404,6 +1410,10 @@ async fn run_sysmon_process(
             None => break,
         };
 
+        if snapshot.processes.is_empty() {
+            continue;
+        }
+
         // Skip first snapshot (cpuUsage not yet initialized)
         if first {
             first = false;
@@ -1498,6 +1508,10 @@ async fn run_sysmon_threshold(
             Some(s) => s,
             None => break,
         };
+
+        if snapshot.processes.is_empty() {
+            continue;
+        }
 
         if first {
             first = false;
@@ -1733,10 +1747,12 @@ mod tests {
             stutter: 0.25,
             frame_count: 6,
             window_ms: 100.0,
+            frame_times_ms: Vec::new(),
+            smooth: 0.0,
         };
         let mut output = Vec::new();
         write_fps_sample_to(&mut output, &sample, 2, true).unwrap();
-        assert_eq!(output, b"{\"fps\":60.0,\"jank\":1,\"big_jank\":0,\"stutter\":0.25,\"frame_count\":6,\"window_ms\":100.0}\n");
+        assert_eq!(output, b"{\"fps\":60.0,\"jank\":1,\"big_jank\":0,\"stutter\":0.25,\"frame_count\":6,\"window_ms\":100.0,\"frame_times_ms\":[],\"smooth\":0.0}\n");
         output.clear();
         write_fps_sample_to(&mut output, &sample, 2, false).unwrap();
         assert_eq!(output, b"[   2] FPS:  60.0 | Jank: 1 | BigJank: 0 | Stutter:  25.0% | Frames: 6 | Window: 100ms\n");
@@ -1810,7 +1826,7 @@ mod tests {
         .await
         .unwrap();
         result.unwrap();
-        let row = b"{\"fps\":0.0,\"jank\":0,\"big_jank\":0,\"stutter\":0.0,\"frame_count\":0,\"window_ms\":5.0}\n";
+        let row = b"{\"fps\":0.0,\"jank\":0,\"big_jank\":0,\"stutter\":0.0,\"frame_count\":0,\"window_ms\":5.0,\"frame_times_ms\":[],\"smooth\":0.0}\n";
         assert_eq!(output, [row.as_slice(), row.as_slice()].concat());
     }
 

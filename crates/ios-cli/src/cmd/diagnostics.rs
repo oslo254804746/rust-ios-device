@@ -278,7 +278,7 @@ fn print_battery(battery: &ios_core::diagnostics::BatteryDiagnostics) -> Result<
     if let Some(value) = battery.voltage {
         crate::output::outln!("Voltage: {value}");
     }
-    if let Some(value) = battery.instant_amperage {
+    if let Some(value) = battery.effective_amperage() {
         crate::output::outln!("InstantAmperage: {value}");
     }
     if let Some(value) = battery.cycle_count {

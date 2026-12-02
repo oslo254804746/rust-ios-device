@@ -137,7 +137,10 @@ pub use lockdown::{
 };
 #[cfg(feature = "supervised-pair")]
 pub use lockdown::{pair_supervised, save_pair_record, FullPairRecord};
-pub use mux::{MuxClient, MuxError};
+pub use mux::{
+    probe_listening_ports, probe_listening_ports_at, probe_listening_ports_with_concurrency,
+    MuxClient, MuxError, DEFAULT_PORT_PROBE_CONCURRENCY,
+};
 #[cfg(all(feature = "tunnel", feature = "mdns"))]
 pub use pairing_transport::{pair_new_device, PairedCredentials, PairingTransportError};
 pub use proto::nskeyedarchiver_encode::{

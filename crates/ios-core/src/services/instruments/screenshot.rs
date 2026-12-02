@@ -9,6 +9,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::services::dtx::codec::{DtxConnection, DtxError};
+use crate::services::dtx::shared::{DtxChannelHandle, SharedDtxConnection};
 use crate::services::dtx::types::{DtxPayload, NSObject};
 
 /// Take a screenshot via the DTX instruments screenshot service.
@@ -22,8 +23,42 @@ where
     let ch = conn.request_channel(super::SCREENSHOT_SVC).await?;
 
     let msg = conn.method_call(ch, "takeScreenshot", &[]).await?;
+    parse_screenshot_payload(msg.payload)
+}
 
-    match msg.payload {
+/// Take a single screenshot over an existing multiplexed [`SharedDtxConnection`].
+///
+/// Opens a screenshot channel on the shared connection, captures one PNG frame,
+/// and releases the channel handle on drop. For repeated screenshots, prefer
+/// [`SharedScreenshotClient`] to reuse a single channel.
+pub async fn take_screenshot_dtx_shared(conn: &SharedDtxConnection) -> Result<Bytes, DtxError> {
+    let client = SharedScreenshotClient::connect(conn).await?;
+    client.take_screenshot().await
+}
+
+/// Reusable screenshot client running on a multiplexed [`SharedDtxConnection`].
+pub struct SharedScreenshotClient {
+    channel: DtxChannelHandle,
+}
+
+impl SharedScreenshotClient {
+    pub async fn connect(conn: &SharedDtxConnection) -> Result<Self, DtxError> {
+        let channel = conn.request_channel(super::SCREENSHOT_SVC).await?;
+        Ok(Self { channel })
+    }
+
+    pub fn channel_code(&self) -> i32 {
+        self.channel.channel_code()
+    }
+
+    pub async fn take_screenshot(&self) -> Result<Bytes, DtxError> {
+        let msg = self.channel.method_call("takeScreenshot", &[]).await?;
+        parse_screenshot_payload(msg.payload)
+    }
+}
+
+fn parse_screenshot_payload(payload: DtxPayload) -> Result<Bytes, DtxError> {
+    match payload {
         DtxPayload::Response(NSObject::Data(data)) => Ok(data),
         DtxPayload::Response(NSObject::Dict(ref d)) => {
             // Some iOS versions wrap the PNG in a dict with "ScreenshotData" key

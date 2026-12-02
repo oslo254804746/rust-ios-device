@@ -36,6 +36,8 @@ pub struct BatteryDiagnostics {
     #[serde(default)]
     pub instant_amperage: Option<i64>,
     #[serde(default)]
+    pub amperage: Option<i64>,
+    #[serde(default)]
     pub temperature: Option<i64>,
     #[serde(default)]
     pub voltage: Option<i64>,
@@ -59,6 +61,14 @@ pub struct BatteryDiagnostics {
     pub at_critical_level: Option<bool>,
     #[serde(default)]
     pub at_warn_level: Option<bool>,
+}
+
+impl BatteryDiagnostics {
+    /// Effective battery current in mA, preferring `InstantAmperage` and falling
+    /// back to `Amperage` when `InstantAmperage` is unavailable.
+    pub fn effective_amperage(&self) -> Option<i64> {
+        self.instant_amperage.or(self.amperage)
+    }
 }
 
 #[derive(Serialize)]
@@ -561,42 +571,47 @@ fn dict_u64(dict: &plist::Dictionary, key: &str) -> Option<u64> {
 }
 
 fn merge_battery_data_fields(battery: &mut BatteryDiagnostics, io_registry: &plist::Dictionary) {
-    let Some(battery_data) = io_registry
+    if let Some(battery_data) = io_registry
         .get("BatteryData")
         .and_then(plist::Value::as_dictionary)
-    else {
-        return;
-    };
-    battery.instant_amperage = battery
-        .instant_amperage
-        .or_else(|| dict_i64(battery_data, "InstantAmperage"));
-    battery.temperature = battery
-        .temperature
-        .or_else(|| dict_i64(battery_data, "Temperature"));
-    battery.voltage = battery
-        .voltage
-        .or_else(|| dict_i64(battery_data, "Voltage"));
-    battery.current_capacity = battery
-        .current_capacity
-        .or_else(|| dict_i64(battery_data, "CurrentCapacity"));
-    battery.design_capacity = battery
-        .design_capacity
-        .or_else(|| dict_u64(battery_data, "DesignCapacity"));
-    battery.nominal_charge_capacity = battery
-        .nominal_charge_capacity
-        .or_else(|| dict_u64(battery_data, "NominalChargeCapacity"));
-    battery.absolute_capacity = battery
-        .absolute_capacity
-        .or_else(|| dict_u64(battery_data, "AbsoluteCapacity"));
-    battery.apple_raw_current_capacity = battery
-        .apple_raw_current_capacity
-        .or_else(|| dict_u64(battery_data, "AppleRawCurrentCapacity"));
-    battery.apple_raw_max_capacity = battery
-        .apple_raw_max_capacity
-        .or_else(|| dict_u64(battery_data, "AppleRawMaxCapacity"));
-    battery.cycle_count = battery
-        .cycle_count
-        .or_else(|| dict_u64(battery_data, "CycleCount"));
+    {
+        battery.instant_amperage = battery
+            .instant_amperage
+            .or_else(|| dict_i64(battery_data, "InstantAmperage"));
+        battery.amperage = battery
+            .amperage
+            .or_else(|| dict_i64(battery_data, "Amperage"));
+        battery.temperature = battery
+            .temperature
+            .or_else(|| dict_i64(battery_data, "Temperature"));
+        battery.voltage = battery
+            .voltage
+            .or_else(|| dict_i64(battery_data, "Voltage"));
+        battery.current_capacity = battery
+            .current_capacity
+            .or_else(|| dict_i64(battery_data, "CurrentCapacity"));
+        battery.design_capacity = battery
+            .design_capacity
+            .or_else(|| dict_u64(battery_data, "DesignCapacity"));
+        battery.nominal_charge_capacity = battery
+            .nominal_charge_capacity
+            .or_else(|| dict_u64(battery_data, "NominalChargeCapacity"));
+        battery.absolute_capacity = battery
+            .absolute_capacity
+            .or_else(|| dict_u64(battery_data, "AbsoluteCapacity"));
+        battery.apple_raw_current_capacity = battery
+            .apple_raw_current_capacity
+            .or_else(|| dict_u64(battery_data, "AppleRawCurrentCapacity"));
+        battery.apple_raw_max_capacity = battery
+            .apple_raw_max_capacity
+            .or_else(|| dict_u64(battery_data, "AppleRawMaxCapacity"));
+        battery.cycle_count = battery
+            .cycle_count
+            .or_else(|| dict_u64(battery_data, "CycleCount"));
+    }
+    // Some iOS devices/versions omit `InstantAmperage` in both `IOPMPowerSource`
+    // and `BatteryData` and only expose `Amperage`.
+    battery.instant_amperage = battery.instant_amperage.or(battery.amperage);
 }
 
 fn extract_pack_temperature(pack: &plist::Dictionary) -> Option<i64> {
@@ -1138,6 +1153,97 @@ mod tests {
         assert_eq!(battery.absolute_capacity, Some(3449));
         assert_eq!(battery.apple_raw_current_capacity, Some(3381));
         assert_eq!(battery.apple_raw_max_capacity, Some(3626));
+        assert_eq!(battery.effective_amperage(), Some(336));
+    }
+
+    #[tokio::test]
+    async fn query_battery_falls_back_to_top_level_and_battery_data_amperage() {
+        // 1. Top-level Amperage only (no InstantAmperage, no BatteryData)
+        let mut stream =
+            MockStream::with_response(plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                "Diagnostics".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                    "IORegistry".to_string(),
+                    plist::Value::Dictionary(plist::Dictionary::from_iter([
+                        ("Voltage".to_string(), plist::Value::Integer(4150.into())),
+                        ("Amperage".to_string(), plist::Value::Integer((-420).into())),
+                        (
+                            "Temperature".to_string(),
+                            plist::Value::Integer(3010.into()),
+                        ),
+                    ])),
+                )])),
+            )])));
+        let battery = query_battery(&mut stream).await.unwrap();
+        assert_eq!(battery.amperage, Some(-420));
+        assert_eq!(battery.instant_amperage, Some(-420));
+        assert_eq!(battery.effective_amperage(), Some(-420));
+
+        // 2. BatteryData.Amperage only (no top-level InstantAmperage or Amperage)
+        let mut stream =
+            MockStream::with_response(plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                "Diagnostics".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                    "IORegistry".to_string(),
+                    plist::Value::Dictionary(plist::Dictionary::from_iter([
+                        ("Voltage".to_string(), plist::Value::Integer(4100.into())),
+                        (
+                            "Temperature".to_string(),
+                            plist::Value::Integer(2990.into()),
+                        ),
+                        (
+                            "BatteryData".to_string(),
+                            plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                                "Amperage".to_string(),
+                                plist::Value::Integer((-380).into()),
+                            )])),
+                        ),
+                    ])),
+                )])),
+            )])));
+        let battery = query_battery(&mut stream).await.unwrap();
+        assert_eq!(battery.amperage, Some(-380));
+        assert_eq!(battery.instant_amperage, Some(-380));
+        assert_eq!(battery.effective_amperage(), Some(-380));
+
+        // 3. BatteryData.InstantAmperage takes precedence over top-level Amperage
+        let mut stream =
+            MockStream::with_response(plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                "Diagnostics".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                    "IORegistry".to_string(),
+                    plist::Value::Dictionary(plist::Dictionary::from_iter([
+                        ("Voltage".to_string(), plist::Value::Integer(4180.into())),
+                        ("Amperage".to_string(), plist::Value::Integer((-400).into())),
+                        (
+                            "Temperature".to_string(),
+                            plist::Value::Integer(3000.into()),
+                        ),
+                        (
+                            "BatteryData".to_string(),
+                            plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                                "InstantAmperage".to_string(),
+                                plist::Value::Integer((-520).into()),
+                            )])),
+                        ),
+                    ])),
+                )])),
+            )])));
+        let battery = query_battery(&mut stream).await.unwrap();
+        assert_eq!(battery.amperage, Some(-400));
+        assert_eq!(battery.instant_amperage, Some(-520));
+        assert_eq!(battery.effective_amperage(), Some(-520));
+
+        // 4. Direct deserialization of BatteryDiagnostics uses effective_amperage fallback
+        let direct: BatteryDiagnostics =
+            plist::from_value(&plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                "Amperage".to_string(),
+                plist::Value::Integer((-250).into()),
+            )])))
+            .unwrap();
+        assert_eq!(direct.instant_amperage, None);
+        assert_eq!(direct.amperage, Some(-250));
+        assert_eq!(direct.effective_amperage(), Some(-250));
     }
 
     #[tokio::test]

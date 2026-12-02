@@ -1,5 +1,6 @@
 //! ios-cli: Command-line interface for iOS device management.
 #![allow(
+    unknown_lints,
     clippy::duplicate_mod,
     clippy::result_large_err,
     clippy::unnecessary_unwrap,

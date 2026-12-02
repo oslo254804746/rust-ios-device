@@ -6,6 +6,7 @@ use tokio::time::{timeout, Duration};
 use super::{unarchive_raw_payload, MachTimeInfo, DEVICE_INFO_SVC};
 use crate::services::dtx::codec::{DtxConnection, DtxError};
 use crate::services::dtx::primitive_enc::archived_object;
+use crate::services::dtx::shared::{DtxChannelHandle, SharedDtxConnection};
 use crate::services::dtx::types::{DtxPayload, NSObject};
 
 pub const CORE_PROFILE_SESSION_SVC: &str =
@@ -24,6 +25,11 @@ pub struct CoreProfileConfig {
 }
 
 impl CoreProfileConfig {
+    /// Full kdebug CoreProfile preset capturing all kdebug classes (`u32::MAX`)
+    /// with 128-frame callstack depth and default trigger actions.
+    ///
+    /// Prefer [`Self::lightweight_fps`] when only FPS / frame-commit timestamps are needed,
+    /// to avoid full kdebug and callstack capture overhead on the device.
     pub fn fps_defaults() -> Self {
         Self {
             update_rate: 500,
@@ -34,6 +40,25 @@ impl CoreProfileConfig {
             callstack_depth: Some(128),
             actions: Some(vec![vec![3], vec![0], vec![2], vec![1, 1, 0]]),
             uuid: default_config_uuid(),
+        }
+    }
+
+    /// Lightweight CoreProfile preset for FPS-only collection without callstack capture.
+    ///
+    /// Filters strictly to the
+    /// frame-commit kdebug codes (`630784000`, `833617920`, `830472456`), disables
+    /// callstack capture (`callstack_depth: None`) and extra trigger actions, and uses
+    /// low `recording_priority: 10`.
+    pub fn lightweight_fps() -> Self {
+        Self {
+            update_rate: 500,
+            recording_priority: 10,
+            buffer_mode: None,
+            kind: 3,
+            filters: vec![630_784_000, 833_617_920, 830_472_456],
+            callstack_depth: None,
+            actions: None,
+            uuid: default_config_uuid().to_uppercase(),
         }
     }
 }
@@ -214,6 +239,114 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> CoreProfileSessionClient<S> {
         }
         let channel = msg.channel_code;
         Ok(decode_core_profile_payload(msg.payload)?.map(|event| (channel, event)))
+    }
+}
+
+/// CoreProfile session client running on a multiplexed [`SharedDtxConnection`].
+pub struct SharedCoreProfileSessionClient {
+    _device_info_channel: DtxChannelHandle,
+    core_profile_channel: DtxChannelHandle,
+    mach_time_info: MachTimeInfo,
+    pending_event: Option<CoreProfileEvent>,
+}
+
+impl SharedCoreProfileSessionClient {
+    pub async fn connect(conn: &SharedDtxConnection) -> Result<Self, DtxError> {
+        let device_info_channel = conn.request_channel(DEVICE_INFO_SVC).await?;
+        let core_profile_channel = conn.request_channel(CORE_PROFILE_SESSION_SVC).await?;
+        let response = device_info_channel.method_call("machTimeInfo", &[]).await?;
+        let mach_time_info = super::deviceinfo::parse_mach_time_info_payload(response.payload)?;
+
+        Ok(Self {
+            _device_info_channel: device_info_channel,
+            core_profile_channel,
+            mach_time_info,
+            pending_event: None,
+        })
+    }
+
+    pub fn mach_time_info(&self) -> &MachTimeInfo {
+        &self.mach_time_info
+    }
+
+    pub fn device_info_channel(&self) -> i32 {
+        self._device_info_channel.channel_code()
+    }
+
+    pub fn core_profile_channel(&self) -> i32 {
+        self.core_profile_channel.channel_code()
+    }
+
+    pub async fn start(&mut self, config: &CoreProfileConfig) -> Result<(), DtxError> {
+        let archived = archive_core_profile_config(config);
+        self.core_profile_channel
+            .method_call_async("setConfig:", &[archived_object(archived)])
+            .await?;
+        self.core_profile_channel
+            .method_call_async("start", &[])
+            .await?;
+
+        match timeout(Duration::from_millis(500), self.recv_next_event()).await {
+            Ok(Ok(event)) => {
+                self.pending_event = Some(event);
+                Ok(())
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) if self.core_profile_channel.is_usable() => Ok(()),
+            Err(elapsed) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, elapsed).into()),
+        }
+    }
+
+    pub async fn next_event(&mut self) -> Result<CoreProfileEvent, DtxError> {
+        loop {
+            if let Some(event) = self.next_event_step().await? {
+                return Ok(event);
+            }
+        }
+    }
+
+    pub async fn next_event_step(&mut self) -> Result<Option<CoreProfileEvent>, DtxError> {
+        if let Some(event) = self.pending_event.take() {
+            return Ok(Some(event));
+        }
+        self.recv_event_step().await
+    }
+
+    pub async fn stop(&mut self) -> Result<(), DtxError> {
+        self.core_profile_channel
+            .method_call_async("stop", &[])
+            .await
+    }
+
+    pub async fn stop_and_wait_for_end_notice(&mut self) -> Result<(), DtxError> {
+        let _ = self.pending_event.take();
+        self.stop().await?;
+        loop {
+            if let Some(CoreProfileEvent::Notice(NSObject::Dict(dict))) =
+                self.recv_event_step().await?
+            {
+                if matches!(dict.get("k"), Some(NSObject::Int(5) | NSObject::Uint(5))) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    async fn recv_next_event(&mut self) -> Result<CoreProfileEvent, DtxError> {
+        loop {
+            if let Some(event) = self.recv_event_step().await? {
+                return Ok(event);
+            }
+        }
+    }
+
+    async fn recv_event_step(&mut self) -> Result<Option<CoreProfileEvent>, DtxError> {
+        let msg =
+            crate::services::dtx::codec::checked_reply(self.core_profile_channel.recv().await?)?;
+        if msg.expects_reply {
+            self.core_profile_channel.send_ack(&msg).await?;
+        }
+        decode_core_profile_payload(msg.payload)
     }
 }
 
@@ -824,6 +957,67 @@ mod tests {
         });
 
         assert_eq!(kdf2_classname.as_deref(), Some("NSSet"));
+    }
+
+    #[test]
+    fn lightweight_fps_config_matches_minimal_preset_and_archives_nsset() {
+        let config = CoreProfileConfig::lightweight_fps();
+        assert_eq!(config.filters, vec![630_784_000, 833_617_920, 830_472_456]);
+        assert_eq!(config.callstack_depth, None);
+        assert_eq!(config.recording_priority, 10);
+        assert_eq!(config.actions, None);
+        assert_eq!(config.buffer_mode, None);
+        assert_eq!(config.kind, 3);
+        assert!(uuid::Uuid::parse_str(&config.uuid).is_ok());
+        assert_eq!(config.uuid, config.uuid.to_uppercase());
+
+        let dict = build_config_dict(&config);
+        assert!(dict.iter().any(|(key, value)| key == "rp"
+            && matches!(value, Value::Integer(v) if v.as_signed() == Some(10))));
+        assert!(!dict.iter().any(|(key, _)| key == "bm"));
+        assert!(!dict.iter().any(|(key, _)| key == "ur"));
+
+        let trigger = dict
+            .iter()
+            .find_map(|(key, value)| match (key.as_str(), value) {
+                ("tc", Value::Array(items)) => match items.first() {
+                    Some(Value::Dictionary(trigger)) => Some(trigger),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("trigger config");
+        assert!(!trigger.contains_key("csd"));
+        assert!(!trigger.contains_key("ta"));
+        assert!(matches!(
+            trigger.get("tk"),
+            Some(Value::Integer(value)) if value.as_signed() == Some(3)
+        ));
+        assert!(matches!(
+            trigger.get("kdf2"),
+            Some(Value::Array(values))
+                if values.iter().filter_map(|v| v.as_unsigned_integer()).collect::<Vec<_>>()
+                    == vec![630_784_000, 833_617_920, 830_472_456]
+        ));
+
+        // Verify archived binary plist encodes kdf2 as NSSet with all 3 filter codes
+        let data = archive_core_profile_config(&config);
+        let decoded = crate::proto::nskeyedarchiver::unarchive(&data).expect("valid archive");
+        let root = decoded.as_dict().expect("root dict");
+        assert_eq!(root.get("rp").and_then(|v| v.as_int()), Some(10));
+        assert!(!root.contains_key("bm"));
+        let tc = root.get("tc").and_then(|v| v.as_array()).expect("tc array");
+        let trigger_obj = tc[0].as_dict().expect("trigger dict");
+        assert!(!trigger_obj.contains_key("csd"));
+        assert!(!trigger_obj.contains_key("ta"));
+        let filters: Vec<i64> = trigger_obj
+            .get("kdf2")
+            .and_then(|v| v.as_array())
+            .expect("kdf2 set decoded to array")
+            .iter()
+            .filter_map(|v| v.as_int())
+            .collect();
+        assert_eq!(filters, vec![630_784_000, 833_617_920, 830_472_456]);
     }
 
     #[test]

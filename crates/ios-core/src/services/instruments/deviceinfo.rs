@@ -3,7 +3,9 @@
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::services::dtx::codec::{DtxConnection, DtxError};
+use crate::services::dtx::shared::{DtxChannelHandle, SharedDtxConnection};
 use crate::services::dtx::types::{DtxPayload, NSObject};
+use crate::services::instruments::fps::MachTimeInfo;
 
 /// Info about a running process from `runningProcesses`.
 #[derive(Debug, Clone)]
@@ -38,6 +40,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DeviceInfoClient<S> {
         self.get_attrs("sysmonProcessAttributes").await
     }
 
+    /// Query the Mach timebase numerator/denominator (`machTimeInfo`).
+    pub async fn mach_time_info(&mut self) -> Result<MachTimeInfo, DtxError> {
+        let msg = self
+            .conn
+            .method_call(self.channel_code, "machTimeInfo", &[])
+            .await?;
+        parse_mach_time_info_payload(msg.payload)
+    }
+
     /// List all running processes on the device.
     pub async fn running_processes(&mut self) -> Result<Vec<RunningProcess>, DtxError> {
         let msg = self
@@ -48,33 +59,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DeviceInfoClient<S> {
             identifier = msg.identifier,
             "runningProcesses response received"
         );
-
-        let arr = match &msg.payload {
-            DtxPayload::Response(NSObject::Array(a)) => a.clone(),
-            DtxPayload::MethodInvocation { args, .. } => {
-                // Some iOS versions return it as a method invocation arg
-                args.iter()
-                    .find_map(|a| {
-                        if let NSObject::Array(arr) = a {
-                            Some(arr.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .ok_or_else(|| {
-                        DtxError::Protocol(
-                            "runningProcesses: expected an array payload argument".into(),
-                        )
-                    })?
-            }
-            _ => {
-                return Err(DtxError::Protocol(
-                    "runningProcesses: expected array payload".into(),
-                ));
-            }
-        };
-
-        parse_running_processes(&arr)
+        parse_running_processes_payload(&msg.payload)
     }
 
     async fn get_attrs(&mut self, method: &str) -> Result<Vec<plist::Value>, DtxError> {
@@ -87,19 +72,147 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DeviceInfoClient<S> {
             method,
             "deviceinfo response received"
         );
-        match &msg.payload {
-            DtxPayload::Response(NSObject::Array(arr)) => Ok(arr
-                .iter()
-                .map(|v| match v {
-                    NSObject::String(s) => plist::Value::String(s.clone()),
-                    NSObject::Int(n) => plist::Value::Integer((*n).into()),
-                    NSObject::Uint(n) => plist::Value::Integer((*n as i64).into()),
-                    _ => plist::Value::String(format!("{v:?}")),
-                })
-                .collect()),
-            _ => Ok(vec![]),
-        }
+        Ok(parse_attrs_payload(&msg.payload))
     }
+}
+
+/// DeviceInfo client running on a multiplexed [`SharedDtxConnection`].
+pub struct SharedDeviceInfoClient {
+    channel: DtxChannelHandle,
+}
+
+impl SharedDeviceInfoClient {
+    pub async fn connect(conn: &SharedDtxConnection) -> Result<Self, DtxError> {
+        let channel = conn.request_channel(super::DEVICE_INFO_SVC).await?;
+        Ok(Self { channel })
+    }
+
+    pub fn channel_code(&self) -> i32 {
+        self.channel.channel_code()
+    }
+
+    pub async fn system_attributes(&self) -> Result<Vec<plist::Value>, DtxError> {
+        self.get_attrs("sysmonSystemAttributes").await
+    }
+
+    pub async fn process_attributes(&self) -> Result<Vec<plist::Value>, DtxError> {
+        self.get_attrs("sysmonProcessAttributes").await
+    }
+
+    pub async fn mach_time_info(&self) -> Result<MachTimeInfo, DtxError> {
+        let msg = self.channel.method_call("machTimeInfo", &[]).await?;
+        parse_mach_time_info_payload(msg.payload)
+    }
+
+    pub async fn running_processes(&self) -> Result<Vec<RunningProcess>, DtxError> {
+        let msg = self.channel.method_call("runningProcesses", &[]).await?;
+        tracing::debug!(
+            identifier = msg.identifier,
+            "runningProcesses response received"
+        );
+        parse_running_processes_payload(&msg.payload)
+    }
+
+    async fn get_attrs(&self, method: &str) -> Result<Vec<plist::Value>, DtxError> {
+        let msg = self.channel.method_call(method, &[]).await?;
+        tracing::debug!(
+            identifier = msg.identifier,
+            method,
+            "deviceinfo response received"
+        );
+        Ok(parse_attrs_payload(&msg.payload))
+    }
+}
+
+fn parse_attrs_payload(payload: &DtxPayload) -> Vec<plist::Value> {
+    match payload {
+        DtxPayload::Response(NSObject::Array(arr)) => arr
+            .iter()
+            .map(|v| match v {
+                NSObject::String(s) => plist::Value::String(s.clone()),
+                NSObject::Int(n) => plist::Value::Integer((*n).into()),
+                NSObject::Uint(n) => plist::Value::Integer((*n as i64).into()),
+                _ => plist::Value::String(format!("{v:?}")),
+            })
+            .collect(),
+        _ => vec![],
+    }
+}
+
+fn parse_running_processes_payload(payload: &DtxPayload) -> Result<Vec<RunningProcess>, DtxError> {
+    let arr = match payload {
+        DtxPayload::Response(NSObject::Array(a)) => a.clone(),
+        DtxPayload::MethodInvocation { args, .. } => {
+            // Some iOS versions return it as a method invocation arg
+            args.iter()
+                .find_map(|a| {
+                    if let NSObject::Array(arr) = a {
+                        Some(arr.clone())
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    DtxError::Protocol(
+                        "runningProcesses: expected an array payload argument".into(),
+                    )
+                })?
+        }
+        _ => {
+            return Err(DtxError::Protocol(
+                "runningProcesses: expected array payload".into(),
+            ));
+        }
+    };
+
+    parse_running_processes(&arr)
+}
+
+pub(crate) fn parse_mach_time_info_payload(payload: DtxPayload) -> Result<MachTimeInfo, DtxError> {
+    let values = match payload {
+        DtxPayload::Response(NSObject::Array(values)) => values,
+        DtxPayload::MethodInvocation { args, .. } => args
+            .into_iter()
+            .find_map(|arg| match arg {
+                NSObject::Array(values) => Some(values),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                DtxError::Protocol("machTimeInfo response did not contain an array".into())
+            })?,
+        other => {
+            return Err(DtxError::Protocol(format!(
+                "unexpected machTimeInfo payload: {other:?}"
+            )))
+        }
+    };
+
+    if values.len() < 3 {
+        return Err(DtxError::Protocol(
+            "machTimeInfo response did not contain three values".into(),
+        ));
+    }
+
+    let numer = match &values[1] {
+        NSObject::Uint(v) => *v,
+        NSObject::Int(v) if *v >= 0 => *v as u64,
+        _ => {
+            return Err(DtxError::Protocol(
+                "machTimeInfo numer was not an integer".into(),
+            ))
+        }
+    };
+    let denom = match &values[2] {
+        NSObject::Uint(v) => *v,
+        NSObject::Int(v) if *v >= 0 => *v as u64,
+        _ => {
+            return Err(DtxError::Protocol(
+                "machTimeInfo denom was not an integer".into(),
+            ))
+        }
+    };
+
+    Ok(MachTimeInfo { numer, denom })
 }
 
 /// Decode the required process dictionary fields. The go-ios DeviceInfo

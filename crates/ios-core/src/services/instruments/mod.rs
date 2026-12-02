@@ -37,25 +37,28 @@ pub use activity_trace::{
 };
 pub use application_listing::ApplicationListingClient;
 pub use core_profile_session::{
-    CoreProfileConfig, CoreProfileEvent, CoreProfileSessionClient, CORE_PROFILE_SESSION_SVC,
+    CoreProfileConfig, CoreProfileEvent, CoreProfileSessionClient, SharedCoreProfileSessionClient,
+    CORE_PROFILE_SESSION_SVC,
 };
-pub use deviceinfo::{DeviceInfoClient, RunningProcess};
+pub use deviceinfo::{DeviceInfoClient, RunningProcess, SharedDeviceInfoClient};
 pub use devicestate::{ConditionProfile, ConditionProfileType, DeviceStateClient};
 pub use energy::EnergyMonitorClient;
 pub use fps::{
-    iter_frame_commit_timestamps, parse_frame_commit_timestamps, FpsSample, FpsWindowCalculator,
-    MachTimeInfo,
+    calculate_smooth, iter_frame_commit_timestamps, parse_frame_commit_timestamps, FpsSample,
+    FpsWindowCalculator, MachTimeInfo,
 };
-pub use graphics::GraphicsMonitorClient;
+pub use graphics::{GraphicsMonitorClient, SharedGraphicsMonitorClient};
 pub use location_simulation::LocationSimulationClient;
 pub use network::{
     ConnectionDetectionEvent, ConnectionUpdateEvent, InterfaceDetectionEvent, NetworkMonitorClient,
-    NetworkMonitorEvent, SocketAddress,
+    NetworkMonitorConfig, NetworkMonitorEvent, SharedNetworkMonitorClient, SocketAddress,
 };
 pub use notifications::{NotificationClient, NotificationEvent};
 pub use process_control::{ProcessControl, ProcessInfo};
-pub use screenshot::take_screenshot_dtx;
-pub use screenshot::take_screenshot_dtx as start_screenshot;
+pub use screenshot::{
+    take_screenshot_dtx, take_screenshot_dtx as start_screenshot, take_screenshot_dtx_shared,
+    SharedScreenshotClient,
+};
 pub use tap::TapClient;
 
 // ── Service name constants ────────────────────────────────────────────────────
@@ -79,7 +82,7 @@ pub const NETWORK_MONITOR_SVC: &str = "com.apple.instruments.server.services.net
 // ── CPU sample types ──────────────────────────────────────────────────────────
 
 /// A CPU usage sample from sysmontap.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct CpuSample {
     pub cpu_count: u64,
     pub enabled_cpus: u64,
@@ -89,19 +92,23 @@ pub struct CpuSample {
 }
 
 /// A memory usage sample from sysmontap.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct MemSample {
     pub memory_used: u64,  // bytes
     pub memory_total: u64, // bytes
 }
 
-/// Per-process stats from a sysmontap snapshot.
-#[derive(Debug, Clone)]
+/// Per-process and system stats from a sysmontap snapshot.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ProcessSample {
     /// Process attribute values keyed by attribute name.
     pub processes: Vec<serde_json::Map<String, serde_json::Value>>,
     /// System CPU usage (if present in this sample).
     pub system_cpu: Option<CpuSample>,
+    /// System-level attributes keyed by `sysAttrs` name (if present in this sample).
+    pub system: Option<serde_json::Map<String, serde_json::Value>>,
+    /// System memory summary derived from `System` attributes (if present in this sample).
+    pub system_memory: Option<MemSample>,
 }
 
 // ── SysmontapConfig ───────────────────────────────────────────────────────────
@@ -136,14 +143,16 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::services::dtx::codec::{DtxConnection, DtxError};
 use crate::services::dtx::primitive_enc::archived_object;
+use crate::services::dtx::shared::{DtxChannelHandle, SharedDtxConnection};
 use crate::services::dtx::types::{DtxMessage, DtxPayload, NSObject};
 
 /// Connect and start a sysmontap CPU monitoring session.
 ///
-/// Returns an async stream of `CpuSample` values.
+/// Returns an async stream of `CpuSample` / `MemSample` / `ProcessSample` values.
 pub struct SysmontapService<S> {
     conn: DtxConnection<S>,
     channel_code: i32,
+    sys_attr_names: Vec<String>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> SysmontapService<S> {
@@ -161,20 +170,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> SysmontapService<S> {
 
         // Request sysmontap channel
         let ch = conn.request_channel(SYSMONTAP).await?;
+        let sys_attr_names = plist_attr_names(sys_attrs.as_deref());
 
-        // Build config dict (matches go-ios exactly)
-        let mut config_dict = build_sysmontap_config(config);
-        if let Some(attrs) = sys_attrs {
-            if !attrs.is_empty() {
-                config_dict.push(("sysAttrs".to_string(), plist::Value::Array(attrs)));
-            }
-        }
-        if let Some(attrs) = proc_attrs {
-            if !attrs.is_empty() {
-                config_dict.push(("procAttrs".to_string(), plist::Value::Array(attrs)));
-            }
-        }
-        let archived = nskeyedarchiver_encode::archive_dict(config_dict);
+        let archived = archive_sysmontap_config(config, sys_attrs, proc_attrs);
 
         // setConfig:
         let cfg_resp = conn
@@ -191,7 +189,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> SysmontapService<S> {
         Ok(Self {
             conn,
             channel_code: ch,
+            sys_attr_names,
         })
+    }
+
+    pub fn channel_code(&self) -> i32 {
+        self.channel_code
+    }
+
+    pub fn sys_attr_names(&self) -> &[String] {
+        &self.sys_attr_names
     }
 
     /// Receive the next CPU sample from the device.
@@ -229,11 +236,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> SysmontapService<S> {
         }
     }
 
-    /// Receive the next per-process snapshot from sysmontap.
+    /// Receive the next system memory sample from sysmontap.
+    pub async fn next_mem_sample(&mut self) -> Result<Option<MemSample>, DtxError> {
+        loop {
+            let msg = checked_sysmontap_message(self.conn.recv().await?)?;
+            if msg.expects_reply {
+                self.conn.send_ack(&msg).await?;
+            }
+            if msg.channel_code != self.channel_code && msg.channel_code != -1 {
+                continue;
+            }
+            if let Some(sample) = parse_process_snapshot(&msg, &self.sys_attr_names, &[]) {
+                if let Some(mem) = sample.system_memory {
+                    return Ok(Some(mem));
+                }
+            }
+        }
+    }
+
+    /// Receive the next sysmontap snapshot (per-process, system CPU, and/or system memory).
     ///
     /// `proc_attr_names` should be the ordered list of attribute names matching
     /// the `procAttrs` config (e.g. from `DeviceInfoClient::process_attributes()`).
-    /// Each process's values array is zipped with these names.
+    /// System attributes are zipped using the `sys_attrs` passed to [`Self::start`].
+    ///
+    /// Standalone system-level frames carrying `SystemCPUUsage` or `System` without
+    /// a `Processes` dictionary are yielded rather than dropped.
     pub async fn next_process_snapshot(
         &mut self,
         proc_attr_names: &[String],
@@ -246,10 +274,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> SysmontapService<S> {
             if msg.channel_code != self.channel_code && msg.channel_code != -1 {
                 continue;
             }
-            if let Some(sample) = parse_process_snapshot(&msg, proc_attr_names) {
-                if !sample.processes.is_empty() {
-                    return Ok(Some(sample));
-                }
+            if let Some(sample) =
+                parse_process_snapshot(&msg, &self.sys_attr_names, proc_attr_names)
+            {
+                return Ok(Some(sample));
+            }
+        }
+    }
+
+    /// Receive the next sysmontap snapshot using explicit `sys_attr_names` and `proc_attr_names`.
+    pub async fn next_snapshot(
+        &mut self,
+        sys_attr_names: &[String],
+        proc_attr_names: &[String],
+    ) -> Result<Option<ProcessSample>, DtxError> {
+        loop {
+            let msg = checked_sysmontap_message(self.conn.recv().await?)?;
+            if msg.expects_reply {
+                self.conn.send_ack(&msg).await?;
+            }
+            if msg.channel_code != self.channel_code && msg.channel_code != -1 {
+                continue;
+            }
+            if let Some(sample) = parse_process_snapshot(&msg, sys_attr_names, proc_attr_names) {
+                return Ok(Some(sample));
             }
         }
     }
@@ -262,7 +310,140 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> SysmontapService<S> {
     }
 }
 
+/// Sysmontap performance monitor running on a multiplexed [`SharedDtxConnection`].
+pub struct SharedSysmontapService {
+    channel: DtxChannelHandle,
+    sys_attr_names: Vec<String>,
+}
+
+impl SharedSysmontapService {
+    /// Start sysmontap on a shared multiplexed Instruments DTX connection.
+    pub async fn start(
+        conn: &SharedDtxConnection,
+        config: &SysmontapConfig,
+        sys_attrs: Option<Vec<plist::Value>>,
+        proc_attrs: Option<Vec<plist::Value>>,
+    ) -> Result<Self, DtxError> {
+        let channel = conn.request_channel(SYSMONTAP).await?;
+        let sys_attr_names = plist_attr_names(sys_attrs.as_deref());
+        let archived = archive_sysmontap_config(config, sys_attrs, proc_attrs);
+
+        let cfg_resp = channel
+            .method_call("setConfig:", &[archived_object(archived)])
+            .await?;
+        tracing::debug!(
+            identifier = cfg_resp.identifier,
+            "shared sysmontap setConfig response received"
+        );
+
+        channel.method_call_async("start", &[]).await?;
+
+        Ok(Self {
+            channel,
+            sys_attr_names,
+        })
+    }
+
+    pub fn channel_code(&self) -> i32 {
+        self.channel.channel_code()
+    }
+
+    pub fn sys_attr_names(&self) -> &[String] {
+        &self.sys_attr_names
+    }
+
+    pub async fn next_cpu_sample(&mut self) -> Result<Option<CpuSample>, DtxError> {
+        loop {
+            let msg = checked_sysmontap_message(self.channel.recv().await?)?;
+            if msg.expects_reply {
+                self.channel.send_ack(&msg).await?;
+            }
+            if let Some(sample) = parse_cpu_sample(&msg) {
+                return Ok(Some(sample));
+            }
+        }
+    }
+
+    pub async fn next_mem_sample(&mut self) -> Result<Option<MemSample>, DtxError> {
+        loop {
+            let msg = checked_sysmontap_message(self.channel.recv().await?)?;
+            if msg.expects_reply {
+                self.channel.send_ack(&msg).await?;
+            }
+            if let Some(sample) = parse_process_snapshot(&msg, &self.sys_attr_names, &[]) {
+                if let Some(mem) = sample.system_memory {
+                    return Ok(Some(mem));
+                }
+            }
+        }
+    }
+
+    pub async fn next_process_snapshot(
+        &mut self,
+        proc_attr_names: &[String],
+    ) -> Result<Option<ProcessSample>, DtxError> {
+        loop {
+            let msg = checked_sysmontap_message(self.channel.recv().await?)?;
+            if msg.expects_reply {
+                self.channel.send_ack(&msg).await?;
+            }
+            if let Some(sample) =
+                parse_process_snapshot(&msg, &self.sys_attr_names, proc_attr_names)
+            {
+                return Ok(Some(sample));
+            }
+        }
+    }
+
+    pub async fn next_snapshot(
+        &mut self,
+        sys_attr_names: &[String],
+        proc_attr_names: &[String],
+    ) -> Result<Option<ProcessSample>, DtxError> {
+        loop {
+            let msg = checked_sysmontap_message(self.channel.recv().await?)?;
+            if msg.expects_reply {
+                self.channel.send_ack(&msg).await?;
+            }
+            if let Some(sample) = parse_process_snapshot(&msg, sys_attr_names, proc_attr_names) {
+                return Ok(Some(sample));
+            }
+        }
+    }
+
+    pub async fn stop(&mut self) -> Result<(), DtxError> {
+        self.channel.method_call_async("stop", &[]).await
+    }
+}
+
 // ── Config builder ────────────────────────────────────────────────────────────
+
+fn plist_attr_names(attrs: Option<&[plist::Value]>) -> Vec<String> {
+    attrs
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|value| value.as_string().map(ToOwned::to_owned))
+        .collect()
+}
+
+fn archive_sysmontap_config(
+    config: &SysmontapConfig,
+    sys_attrs: Option<Vec<plist::Value>>,
+    proc_attrs: Option<Vec<plist::Value>>,
+) -> Vec<u8> {
+    let mut config_dict = build_sysmontap_config(config);
+    if let Some(attrs) = sys_attrs {
+        if !attrs.is_empty() {
+            config_dict.push(("sysAttrs".to_string(), plist::Value::Array(attrs)));
+        }
+    }
+    if let Some(attrs) = proc_attrs {
+        if !attrs.is_empty() {
+            config_dict.push(("procAttrs".to_string(), plist::Value::Array(attrs)));
+        }
+    }
+    nskeyedarchiver_encode::archive_dict(config_dict)
+}
 
 fn build_sysmontap_config(cfg: &SysmontapConfig) -> Vec<(String, plist::Value)> {
     vec![
@@ -351,46 +532,80 @@ fn parse_from_array(arr: &[NSObject]) -> Option<CpuSample> {
 
 // ── Per-process snapshot parser ──────────────────────────────────────────────
 
-/// Parse per-process data from a sysmontap message.
+/// Parse per-process and system data from a sysmontap message.
 ///
 /// The sysmontap sends data as NSKeyedArchiver-encoded arrays of dicts.
-/// The data list contains multiple dicts:
-///   - One with SystemCPUUsage (system-level CPU stats)
-///   - One with Processes (per-process data, keyed by PID)
+/// The data list may contain one or more dicts:
+///   - One with `SystemCPUUsage` (system-level CPU stats)
+///   - One with `System` (system-level metrics in `sysAttrs` order, or a dictionary)
+///   - One with `Processes` (per-process data, keyed by PID)
 ///
-/// The "Processes" dict maps PID (as string key) → Array of values
+/// The `Processes` dict maps PID (as string key) -> Array of values
 /// in the same order as the `procAttrs` config.
-fn parse_process_snapshot(msg: &DtxMessage, attr_names: &[String]) -> Option<ProcessSample> {
+fn parse_process_snapshot(
+    msg: &DtxMessage,
+    sys_attr_names: &[String],
+    attr_names: &[String],
+) -> Option<ProcessSample> {
     match &msg.payload {
         DtxPayload::MethodInvocation { args, .. } => {
             for arg in args {
-                if let NSObject::Array(arr) = arg {
-                    return parse_process_from_array(arr, attr_names);
+                match arg {
+                    NSObject::Array(arr) => {
+                        if let Some(sample) =
+                            parse_process_from_array(arr, sys_attr_names, attr_names)
+                        {
+                            return Some(sample);
+                        }
+                    }
+                    NSObject::Dict(d) => {
+                        if let Some(sample) = parse_process_from_array(
+                            std::slice::from_ref(&NSObject::Dict(d.clone())),
+                            sys_attr_names,
+                            attr_names,
+                        ) {
+                            return Some(sample);
+                        }
+                    }
+                    _ => {}
                 }
             }
             None
         }
-        DtxPayload::Response(NSObject::Array(arr)) => parse_process_from_array(arr, attr_names),
+        DtxPayload::Response(NSObject::Array(arr)) => {
+            parse_process_from_array(arr, sys_attr_names, attr_names)
+        }
         DtxPayload::Response(NSObject::Dict(d)) => {
             // Some iOS versions wrap in a single dict
-            parse_process_from_array(&[NSObject::Dict(d.clone())], attr_names)
+            parse_process_from_array(&[NSObject::Dict(d.clone())], sys_attr_names, attr_names)
         }
         DtxPayload::Raw(bytes) => match unarchive_raw_payload(bytes) {
-            Some(NSObject::Array(arr)) => parse_process_from_array(&arr, attr_names),
+            Some(NSObject::Array(arr)) => {
+                parse_process_from_array(&arr, sys_attr_names, attr_names)
+            }
+            Some(NSObject::Dict(d)) => {
+                parse_process_from_array(&[NSObject::Dict(d)], sys_attr_names, attr_names)
+            }
             _ => None,
         },
         DtxPayload::RawWithAux { payload, aux } => {
             // Try aux args first (process data may come via auxiliary)
             for arg in aux {
                 if let NSObject::Array(arr) = arg {
-                    if let Some(sample) = parse_process_from_array(arr, attr_names) {
+                    if let Some(sample) = parse_process_from_array(arr, sys_attr_names, attr_names)
+                    {
                         return Some(sample);
                     }
                 }
             }
             // Fall back to payload
             match unarchive_raw_payload(payload) {
-                Some(NSObject::Array(arr)) => parse_process_from_array(&arr, attr_names),
+                Some(NSObject::Array(arr)) => {
+                    parse_process_from_array(&arr, sys_attr_names, attr_names)
+                }
+                Some(NSObject::Dict(d)) => {
+                    parse_process_from_array(&[NSObject::Dict(d)], sys_attr_names, attr_names)
+                }
                 _ => None,
             }
         }
@@ -398,11 +613,18 @@ fn parse_process_snapshot(msg: &DtxMessage, attr_names: &[String]) -> Option<Pro
     }
 }
 
-fn parse_process_from_array(arr: &[NSObject], attr_names: &[String]) -> Option<ProcessSample> {
-    // The array contains multiple dicts. We need to find the one with "Processes" key
-    // and optionally the one with "SystemCPUUsage".
+const DEFAULT_IOS_VM_PAGE_SIZE: u64 = 16_384;
+
+fn parse_process_from_array(
+    arr: &[NSObject],
+    sys_attr_names: &[String],
+    attr_names: &[String],
+) -> Option<ProcessSample> {
+    // The array may contain multiple dicts carrying `Processes`, `SystemCPUUsage`,
+    // and/or `System` metrics (either together or as standalone packets).
     let mut processes = Vec::new();
     let mut system_cpu = None;
+    let mut system_map = serde_json::Map::new();
 
     for item in arr {
         if let NSObject::Dict(d) = item {
@@ -417,6 +639,36 @@ fn parse_process_from_array(arr: &[NSObject], attr_names: &[String]) -> Option<P
                         sample_type: get_uint(d, "Type").unwrap_or(0),
                     });
                 }
+            }
+
+            // Extract system-level attributes: look for "System" key
+            // (either an NSArray aligned with `sysAttrs` or an NSDictionary)
+            match d.get("System") {
+                Some(NSObject::Array(vals)) if !vals.is_empty() => {
+                    for (i, val) in vals.iter().enumerate() {
+                        let key = sys_attr_names
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| format!("sys_attr_{i}"));
+                        system_map.insert(key, nsobject_to_json(val));
+                    }
+                    if !system_map.contains_key("vmPageSize") {
+                        if let Some(page_size) = get_uint(d, "vmPageSize") {
+                            system_map.insert("vmPageSize".to_string(), page_size.into());
+                        }
+                    }
+                }
+                Some(NSObject::Dict(sys_dict)) if !sys_dict.is_empty() => {
+                    for (k, val) in sys_dict {
+                        system_map.insert(k.clone(), nsobject_to_json(val));
+                    }
+                    if !system_map.contains_key("vmPageSize") {
+                        if let Some(page_size) = get_uint(d, "vmPageSize") {
+                            system_map.insert("vmPageSize".to_string(), page_size.into());
+                        }
+                    }
+                }
+                _ => {}
             }
 
             // Extract per-process data: look for "Processes" key
@@ -439,20 +691,120 @@ fn parse_process_from_array(arr: &[NSObject], attr_names: &[String]) -> Option<P
         }
     }
 
-    if !processes.is_empty() || system_cpu.is_some() {
+    let system = (!system_map.is_empty()).then_some(system_map);
+    let system_memory = system.as_ref().and_then(parse_mem_sample);
+
+    if !processes.is_empty() || system_cpu.is_some() || system.is_some() || system_memory.is_some()
+    {
         Some(ProcessSample {
             processes,
             system_cpu,
+            system,
+            system_memory,
         })
     } else {
         None
     }
 }
 
+fn parse_mem_sample(system: &serde_json::Map<String, serde_json::Value>) -> Option<MemSample> {
+    let direct_used = json_u64(system, "memoryUsed").or_else(|| json_u64(system, "memory_used"));
+    let direct_total = json_u64(system, "memoryTotal").or_else(|| json_u64(system, "memory_total"));
+    if direct_used.is_some() || direct_total.is_some() {
+        return Some(MemSample {
+            memory_used: direct_used.unwrap_or(0),
+            memory_total: direct_total.unwrap_or(0),
+        });
+    }
+
+    let page_size = json_u64(system, "vmPageSize")
+        .filter(|&size| size > 0)
+        .unwrap_or(DEFAULT_IOS_VM_PAGE_SIZE);
+
+    let free_pages = json_u64(system, "vmFreeCount");
+    let used_pages = if let Some(used) = json_u64(system, "vmUsedCount") {
+        Some(used)
+    } else {
+        let active = json_u64(system, "vmActiveCount");
+        let inactive = json_u64(system, "vmInactiveCount");
+        let wire = json_u64(system, "vmWireCount");
+        let compressor = json_u64(system, "vmCompressorPageCount");
+        if active.is_some() || inactive.is_some() {
+            Some(
+                active
+                    .unwrap_or(0)
+                    .saturating_add(inactive.unwrap_or(0))
+                    .saturating_add(wire.unwrap_or(0))
+                    .saturating_add(compressor.unwrap_or(0)),
+            )
+        } else {
+            let int_pages = json_u64(system, "vmIntPageCount");
+            let ext_pages = json_u64(system, "vmExtPageCount");
+            if int_pages.is_some() || ext_pages.is_some() || wire.is_some() {
+                Some(
+                    int_pages
+                        .unwrap_or(0)
+                        .saturating_add(ext_pages.unwrap_or(0))
+                        .saturating_add(wire.unwrap_or(0)),
+                )
+            } else {
+                None
+            }
+        }
+    };
+
+    // On Darwin/iOS sysmontap, `physMemSize` is reported in VM pages (equal to
+    // `vmUsedCount + vmFreeCount`, e.g. 489,953 pages = ~7.48 GiB on 8 GB iOS 27).
+    // Convert page-count values to bytes while still accepting pre-scaled byte
+    // values if a platform ever reports `>= 64 MiB` directly.
+    const PAGE_COUNT_VS_BYTES_THRESHOLD: u64 = 64 * 1024 * 1024;
+    let phys_mem_bytes = json_u64(system, "physMemSize")
+        .or_else(|| json_u64(system, "vmPhysicalMemory"))
+        .map(|raw| {
+            if raw < PAGE_COUNT_VS_BYTES_THRESHOLD {
+                raw.saturating_mul(page_size)
+            } else {
+                raw
+            }
+        });
+
+    if used_pages.is_none() && free_pages.is_none() && phys_mem_bytes.is_none() {
+        return None;
+    }
+
+    let used = used_pages.unwrap_or(0);
+    let memory_used = used.saturating_mul(page_size);
+    let memory_total = if let Some(total) = phys_mem_bytes {
+        total
+    } else if let Some(free) = free_pages {
+        used.saturating_add(free).saturating_mul(page_size)
+    } else {
+        0
+    };
+
+    Some(MemSample {
+        memory_used,
+        memory_total,
+    })
+}
+
+fn json_u64(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<u64> {
+    let value = map.get(key)?;
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v.round() as u64)
+        })
+}
+
 fn get_uint(d: &indexmap::IndexMap<String, NSObject>, key: &str) -> Option<u64> {
     match d.get(key) {
         Some(NSObject::Uint(n)) => Some(*n),
-        Some(NSObject::Int(n)) => Some(*n as u64),
+        Some(NSObject::Int(n)) if *n >= 0 => Some(*n as u64),
         _ => None,
     }
 }
@@ -461,6 +813,7 @@ fn get_float(d: &indexmap::IndexMap<String, NSObject>, key: &str) -> Option<f64>
     match d.get(key) {
         Some(NSObject::Double(f)) => Some(*f),
         Some(NSObject::Int(n)) => Some(*n as f64),
+        Some(NSObject::Uint(n)) => Some(*n as f64),
         _ => None,
     }
 }

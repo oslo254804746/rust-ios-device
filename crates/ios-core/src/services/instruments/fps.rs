@@ -26,6 +26,11 @@ pub struct FpsSample {
     pub stutter: f64,
     pub frame_count: u32,
     pub window_ms: f64,
+    /// Per-frame intervals (ms) captured within this window, rounded to 2 decimal places.
+    pub frame_times_ms: Vec<f32>,
+    /// Frame-time stability index (population standard deviation of `frame_times_ms`,
+    /// rounded to 2 decimal places; `0.0` when fewer than 2 frames are present).
+    pub smooth: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +63,8 @@ impl FpsWindowCalculator {
         let mut jank = 0u32;
         let mut big_jank = 0u32;
         let mut jank_time_ns = 0i64;
+        let mut frame_times_ms = Vec::new();
+        let mut frame_times_f64 = Vec::new();
 
         for &timestamp in timestamps_ns {
             if timestamp == PENDING_FENCE_TIMESTAMP {
@@ -82,6 +89,9 @@ impl FpsWindowCalculator {
 
             duration_ns += frame_cost;
             frame_count += 1;
+            let frame_ms = round_to(frame_cost as f64 / NANOS_PER_MILLI, 2);
+            frame_times_f64.push(frame_ms);
+            frame_times_ms.push(frame_ms as f32);
 
             if self.last_three_frame_times.len() > 2 {
                 let last_frame_avg = self.last_three_frame_times.iter().copied().sum::<i64>()
@@ -114,8 +124,12 @@ impl FpsWindowCalculator {
                 stutter: 0.0,
                 frame_count,
                 window_ms: round_to(duration_ns as f64 / NANOS_PER_MILLI, 2),
+                frame_times_ms,
+                smooth: 0.0,
             });
         }
+
+        let smooth = calculate_smooth_f64(&frame_times_f64);
 
         Some(FpsSample {
             fps: round_to(
@@ -127,8 +141,33 @@ impl FpsWindowCalculator {
             stutter: round_to(jank_time_ns as f64 / duration_ns as f64, 2),
             frame_count,
             window_ms: round_to(duration_ns as f64 / NANOS_PER_MILLI, 2),
+            frame_times_ms,
+            smooth,
         })
     }
+}
+
+/// Compute the smoothness index (population standard deviation of per-frame
+/// intervals in milliseconds, rounded to 2 decimal places).
+///
+/// Returns `0.0` when fewer than 2 frames are supplied.
+pub fn calculate_smooth(frame_times_ms: &[f32]) -> f64 {
+    let values: Vec<f64> = frame_times_ms.iter().map(|&v| f64::from(v)).collect();
+    calculate_smooth_f64(&values)
+}
+
+fn calculate_smooth_f64(frame_times_ms: &[f64]) -> f64 {
+    let n = frame_times_ms.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mean = frame_times_ms.iter().copied().sum::<f64>() / (n as f64);
+    let variance = frame_times_ms
+        .iter()
+        .map(|&x| (x - mean).powi(2))
+        .sum::<f64>()
+        / (n as f64);
+    round_to(variance.sqrt(), 2)
 }
 
 pub fn parse_frame_commit_timestamps(chunk: &[u8], time_info: &MachTimeInfo) -> Vec<i64> {
@@ -254,11 +293,51 @@ mod tests {
         assert_eq!(sample.window_ms, 180.0);
         assert_eq!(sample.jank, 1);
         assert_eq!(sample.big_jank, 0);
+        assert_eq!(sample.frame_times_ms, vec![16.0, 16.0, 16.0, 16.0, 116.0]);
+        assert_eq!(sample.smooth, 40.0);
         assert!(
             (sample.fps - 27.8).abs() < 0.1,
             "unexpected fps: {}",
             sample.fps
         );
         assert!(sample.stutter > 0.60 && sample.stutter < 0.70);
+    }
+
+    #[test]
+    fn smooth_and_frame_times_handle_zero_one_constant_and_varying_frames() {
+        // 0 frames (only baseline timestamp)
+        let mut calc = FpsWindowCalculator::new();
+        let zero = calc.push_timestamps(&[1_000_000]).unwrap();
+        assert_eq!(zero.frame_count, 0);
+        assert!(zero.frame_times_ms.is_empty());
+        assert_eq!(zero.smooth, 0.0);
+
+        // 1 frame (needs >= 2 frames for std dev)
+        let one = calc.push_timestamps(&[17_670_000]).unwrap();
+        assert_eq!(one.frame_count, 1);
+        assert_eq!(one.frame_times_ms, vec![16.67]);
+        assert_eq!(one.smooth, 0.0);
+
+        // Constant frames -> smooth == 0.0
+        let constant = calc
+            .push_timestamps(&[34_340_000, 51_010_000, 67_680_000])
+            .unwrap();
+        assert_eq!(constant.frame_count, 3);
+        assert_eq!(constant.frame_times_ms, vec![16.67, 16.67, 16.67]);
+        assert_eq!(constant.smooth, 0.0);
+
+        // Varying frames: population std dev of [16.67, 16.67, 33.33] rounded to 2 decimals == 7.85
+        let mut calc2 = FpsWindowCalculator::new();
+        let varying = calc2
+            .push_timestamps(&[0, 16_670_000, 33_340_000, 66_670_000])
+            .unwrap();
+        assert_eq!(varying.frame_times_ms, vec![16.67, 16.67, 33.33]);
+        assert_eq!(varying.smooth, 7.85);
+
+        // Standalone helper edge cases
+        assert_eq!(calculate_smooth(&[]), 0.0);
+        assert_eq!(calculate_smooth(&[16.67]), 0.0);
+        assert_eq!(calculate_smooth(&[10.0, 20.0]), 5.0);
+        assert_eq!(calculate_smooth(&[16.67, 16.67, 33.33]), 7.85);
     }
 }

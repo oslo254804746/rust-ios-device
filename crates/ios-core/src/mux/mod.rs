@@ -8,7 +8,10 @@ pub mod connection;
 pub mod listener;
 pub mod protocol;
 
-pub use client::MuxClient;
+pub use client::{
+    probe_listening_ports, probe_listening_ports_at, probe_listening_ports_with_concurrency,
+    MuxClient, DEFAULT_PORT_PROBE_CONCURRENCY,
+};
 pub use listener::MuxEvent;
 
 use crate::mux::protocol::DeviceEntryRaw;

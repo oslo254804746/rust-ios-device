@@ -254,6 +254,26 @@ impl ConnectedDevice {
             .ok_or_else(|| CoreError::Unsupported("no pair record loaded".into()))
     }
 
+    /// Probe a range/collection of TCP ports on this device via usbmuxd using bounded
+    /// concurrency ([`crate::DEFAULT_PORT_PROBE_CONCURRENCY`]).
+    pub async fn probe_listening_ports(
+        &self,
+        port_range: impl IntoIterator<Item = u16>,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<u16>, CoreError> {
+        if !matches!(
+            self.lockdown_transport,
+            super::LockdownTransport::Usbmux { .. }
+        ) {
+            return Err(CoreError::Unsupported(
+                "usbmuxd port probing requires an existing usbmux route".into(),
+            ));
+        }
+        crate::mux::probe_listening_ports(&self.info.udid, port_range, timeout)
+            .await
+            .map_err(CoreError::from)
+    }
+
     /// Connect to a raw Lockdown-started service port over the device's transport (USB or WiFi).
     pub async fn connect_lockdown_port(
         &self,

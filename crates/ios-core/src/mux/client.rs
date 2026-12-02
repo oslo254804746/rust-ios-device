@@ -1,6 +1,16 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
 use crate::mux::connection::{usbmuxd_socket_address, UsbmuxStream};
 use crate::mux::protocol::*;
 use crate::mux::{MuxDevice, MuxError};
+
+/// Default maximum number of concurrent usbmuxd `Connect` probes issued by
+/// [`probe_listening_ports`].
+pub const DEFAULT_PORT_PROBE_CONCURRENCY: usize = 24;
 
 /// usbmuxd client for device discovery and connection.
 pub struct MuxClient {
@@ -12,7 +22,13 @@ impl MuxClient {
     /// Connect to the local usbmuxd daemon.
     pub async fn connect() -> Result<Self, MuxError> {
         let addr = usbmuxd_socket_address();
-        let stream = UsbmuxStream::connect(&addr).await?;
+        Self::connect_at(&addr).await
+    }
+
+    /// Connect to a specific usbmuxd endpoint address (e.g. `tcp://127.0.0.1:27015`
+    /// or `unix:///var/run/usbmuxd`).
+    pub async fn connect_at(addr: &str) -> Result<Self, MuxError> {
+        let stream = UsbmuxStream::connect(addr).await?;
         Ok(Self { stream, tag: 1 })
     }
 
@@ -94,11 +110,175 @@ impl MuxClient {
         Ok(self.stream)
     }
 
+    /// Probe a range/collection of TCP ports on the target device via usbmuxd
+    /// using bounded concurrency ([`DEFAULT_PORT_PROBE_CONCURRENCY`]).
+    ///
+    /// Returns the sorted list of ports that accepted a usbmuxd `Connect`.
+    pub async fn probe_listening_ports(
+        udid: &str,
+        port_range: impl IntoIterator<Item = u16>,
+        timeout: Duration,
+    ) -> Result<Vec<u16>, MuxError> {
+        probe_listening_ports(udid, port_range, timeout).await
+    }
+
+    /// Probe a range/collection of TCP ports on the target device with an explicit
+    /// concurrency bound.
+    pub async fn probe_listening_ports_with_concurrency(
+        udid: &str,
+        port_range: impl IntoIterator<Item = u16>,
+        timeout: Duration,
+        max_concurrency: usize,
+    ) -> Result<Vec<u16>, MuxError> {
+        probe_listening_ports_with_concurrency(udid, port_range, timeout, max_concurrency).await
+    }
+
+    /// Probe a range/collection of TCP ports against an explicit usbmuxd endpoint.
+    pub async fn probe_listening_ports_at(
+        usbmux_addr: &str,
+        udid: &str,
+        port_range: impl IntoIterator<Item = u16>,
+        timeout: Duration,
+        max_concurrency: usize,
+    ) -> Result<Vec<u16>, MuxError> {
+        probe_listening_ports_at(usbmux_addr, udid, port_range, timeout, max_concurrency).await
+    }
+
     fn next_tag(&mut self) -> u32 {
         let t = self.tag;
         self.tag += 1;
         t
     }
+}
+
+/// Concurrency-bounded async port prober over usbmuxd for detecting listening
+/// device TCP ports (e.g. Unity profiler ports `55000..55510`).
+///
+/// Resolves `udid` once via `ListDevices`, then probes each port concurrently
+/// bounded by a [`Semaphore`] ([`DEFAULT_PORT_PROBE_CONCURRENCY`] permits),
+/// enforcing `timeout` per port probe. Returns listening ports sorted ascending.
+pub async fn probe_listening_ports(
+    udid: &str,
+    port_range: impl IntoIterator<Item = u16>,
+    timeout: Duration,
+) -> Result<Vec<u16>, MuxError> {
+    let addr = usbmuxd_socket_address();
+    probe_listening_ports_at(
+        &addr,
+        udid,
+        port_range,
+        timeout,
+        DEFAULT_PORT_PROBE_CONCURRENCY,
+    )
+    .await
+}
+
+/// Concurrency-bounded async port prober over usbmuxd with a caller-specified
+/// semaphore concurrency limit.
+pub async fn probe_listening_ports_with_concurrency(
+    udid: &str,
+    port_range: impl IntoIterator<Item = u16>,
+    timeout: Duration,
+    max_concurrency: usize,
+) -> Result<Vec<u16>, MuxError> {
+    let addr = usbmuxd_socket_address();
+    probe_listening_ports_at(&addr, udid, port_range, timeout, max_concurrency).await
+}
+
+/// Concurrency-bounded async port prober against an explicit usbmuxd endpoint
+/// (e.g. `tcp://127.0.0.1:27015` or a loopback mock server in tests).
+pub async fn probe_listening_ports_at(
+    usbmux_addr: &str,
+    udid: &str,
+    port_range: impl IntoIterator<Item = u16>,
+    timeout: Duration,
+    max_concurrency: usize,
+) -> Result<Vec<u16>, MuxError> {
+    if timeout.is_zero() {
+        return Err(MuxError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "port probe timeout must be greater than zero",
+        )));
+    }
+    if max_concurrency == 0 {
+        return Err(MuxError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "port probe max_concurrency must be at least 1",
+        )));
+    }
+
+    let mut discovery = MuxClient::connect_at(usbmux_addr).await?;
+    let devices = discovery.list_devices().await?;
+    let device = select_mux_device_by_udid(devices, udid)
+        .ok_or_else(|| MuxError::DeviceNotFound(udid.to_string()))?;
+    let device_id = device.device_id;
+    drop(discovery);
+
+    let semaphore = Arc::new(Semaphore::new(max_concurrency));
+    let mut join_set = JoinSet::new();
+    let mut listening = Vec::new();
+
+    for port in port_range {
+        while let Some(completed) = join_set.try_join_next() {
+            if let Ok(Some(open_port)) = completed {
+                listening.push(open_port);
+            }
+        }
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| MuxError::Protocol("port probe semaphore closed".into()))?;
+        let addr = usbmux_addr.to_string();
+        join_set.spawn(async move {
+            let _permit = permit;
+            probe_single_port(&addr, device_id, port, timeout).await
+        });
+    }
+
+    while let Some(completed) = join_set.join_next().await {
+        if let Ok(Some(open_port)) = completed {
+            listening.push(open_port);
+        }
+    }
+
+    listening.sort_unstable();
+    listening.dedup();
+    Ok(listening)
+}
+
+fn select_mux_device_by_udid(devices: Vec<MuxDevice>, udid: &str) -> Option<MuxDevice> {
+    let mut fallback = None;
+    for device in devices {
+        if device.serial_number != udid {
+            continue;
+        }
+        if device.connection_type == "USB" {
+            return Some(device);
+        }
+        if fallback.is_none() {
+            fallback = Some(device);
+        }
+    }
+    fallback
+}
+
+async fn probe_single_port(
+    usbmux_addr: &str,
+    device_id: u32,
+    port: u16,
+    per_port_timeout: Duration,
+) -> Option<u16> {
+    let probe = async {
+        let client = MuxClient::connect_at(usbmux_addr).await.ok()?;
+        let stream = client.connect_to_port(device_id, port).await.ok()?;
+        drop(stream);
+        Some(port)
+    };
+    tokio::time::timeout(per_port_timeout, probe)
+        .await
+        .ok()
+        .flatten()
 }
 
 #[cfg(test)]
@@ -165,5 +345,198 @@ mod tests {
         })
         .await
         .expect("bounded owned public BUID exchange");
+    }
+
+    #[tokio::test]
+    async fn probe_listening_ports_detects_open_ports_respects_semaphore_and_isolates_timeouts() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+
+        let open_ports: Arc<HashSet<u16>> = Arc::new([55003, 55017, 55042].into_iter().collect());
+        let stall_port: u16 = 55025;
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active_srv = Arc::clone(&active);
+        let peak_srv = Arc::clone(&peak);
+        let open_srv = Arc::clone(&open_ports);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut peer, _)) = listener.accept().await else {
+                    break;
+                };
+                let active_conn = Arc::clone(&active_srv);
+                let peak_conn = Arc::clone(&peak_srv);
+                let open_conn = Arc::clone(&open_srv);
+                tokio::spawn(async move {
+                    let Ok(req): Result<plist::Dictionary, _> = recv_plist(&mut peer).await else {
+                        return;
+                    };
+                    match req.get("MessageType").and_then(plist::Value::as_string) {
+                        Some("ListDevices") => {
+                            let resp = plist::Dictionary::from_iter([(
+                                "DeviceList".to_string(),
+                                plist::Value::Array(vec![
+                                    // Put Network entry first to verify USB preference (DeviceID 77)
+                                    plist::Value::Dictionary(plist::Dictionary::from_iter([
+                                        ("DeviceID".to_string(), plist::Value::Integer(11.into())),
+                                        (
+                                            "Properties".to_string(),
+                                            plist::Value::Dictionary(plist::Dictionary::from_iter(
+                                                [
+                                                    (
+                                                        "SerialNumber".to_string(),
+                                                        plist::Value::String("target-udid".into()),
+                                                    ),
+                                                    (
+                                                        "ConnectionType".to_string(),
+                                                        plist::Value::String("Network".into()),
+                                                    ),
+                                                ],
+                                            )),
+                                        ),
+                                    ])),
+                                    plist::Value::Dictionary(plist::Dictionary::from_iter([
+                                        ("DeviceID".to_string(), plist::Value::Integer(77.into())),
+                                        (
+                                            "Properties".to_string(),
+                                            plist::Value::Dictionary(plist::Dictionary::from_iter(
+                                                [
+                                                    (
+                                                        "SerialNumber".to_string(),
+                                                        plist::Value::String("target-udid".into()),
+                                                    ),
+                                                    (
+                                                        "ConnectionType".to_string(),
+                                                        plist::Value::String("USB".into()),
+                                                    ),
+                                                ],
+                                            )),
+                                        ),
+                                    ])),
+                                ]),
+                            )]);
+                            let _ = send_plist(&mut peer, &resp, 1).await;
+                        }
+                        Some("Connect") => {
+                            let now = active_conn.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak_conn.fetch_max(now, Ordering::SeqCst);
+
+                            let dev_id = req
+                                .get("DeviceID")
+                                .and_then(plist::Value::as_unsigned_integer)
+                                .unwrap_or(0);
+                            let raw_port = req
+                                .get("PortNumber")
+                                .and_then(plist::Value::as_unsigned_integer)
+                                .unwrap_or(0) as u16;
+                            let port = raw_port.swap_bytes();
+
+                            if port == stall_port {
+                                let mut discard = [0u8; 1];
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                                    _ = peer.read(&mut discard) => {}
+                                }
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                                let number: u64 = if dev_id == 77 && open_conn.contains(&port) {
+                                    0
+                                } else {
+                                    3
+                                };
+                                let resp = plist::Dictionary::from_iter([
+                                    (
+                                        "MessageType".to_string(),
+                                        plist::Value::String("Result".into()),
+                                    ),
+                                    ("Number".to_string(), plist::Value::Integer(number.into())),
+                                ]);
+                                let _ = send_plist(&mut peer, &resp, 1).await;
+                            }
+
+                            active_conn.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let max_concurrency = 6;
+        let found = MuxClient::probe_listening_ports_at(
+            &endpoint,
+            "target-udid",
+            55000..55050,
+            Duration::from_millis(150),
+            max_concurrency,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(found, vec![55003, 55017, 55042]);
+        let observed_peak = peak.load(Ordering::SeqCst);
+        assert!(
+            observed_peak <= max_concurrency,
+            "peak concurrency {observed_peak} exceeded semaphore bound {max_concurrency}"
+        );
+        assert!(
+            observed_peak >= 2,
+            "expected concurrent port probes, observed peak {observed_peak}"
+        );
+
+        // Empty range returns empty after resolving device
+        let empty = probe_listening_ports_at(
+            &endpoint,
+            "target-udid",
+            std::iter::empty(),
+            Duration::from_millis(150),
+            max_concurrency,
+        )
+        .await
+        .unwrap();
+        assert!(empty.is_empty());
+
+        // Unknown UDID returns DeviceNotFound
+        let missing = probe_listening_ports_at(
+            &endpoint,
+            "missing-udid",
+            55000..55002,
+            Duration::from_millis(150),
+            max_concurrency,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(missing, MuxError::DeviceNotFound(_)));
+        assert_eq!(classify_error(&missing), ErrorClass::DeviceNotFound);
+
+        // Zero timeout and zero concurrency fail with InvalidInput
+        let zero_timeout = probe_listening_ports_at(
+            &endpoint,
+            "target-udid",
+            55000..55002,
+            Duration::ZERO,
+            max_concurrency,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(classify_error(&zero_timeout), ErrorClass::InvalidInput);
+
+        let zero_conc = probe_listening_ports_at(
+            &endpoint,
+            "target-udid",
+            55000..55002,
+            Duration::from_millis(150),
+            0,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(classify_error(&zero_conc), ErrorClass::InvalidInput);
+
+        server.abort();
     }
 }

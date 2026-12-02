@@ -34,7 +34,7 @@ const MAX_DTX_HEADER_SIZE: usize = 64 * 1024;
 /// MiB) plus another 128 GiB of queued messages (1024 × 128 MiB). 512 MiB is
 /// enough for a large Instruments transfer and a few concurrent notifications,
 /// while keeping an unresponsive peer well below those bounds.
-const DEFAULT_DTX_MEMORY_BUDGET: usize = 512 * 1024 * 1024;
+pub(crate) const DEFAULT_DTX_MEMORY_BUDGET: usize = 512 * 1024 * 1024;
 /// Bound the number of fragmented messages whose first header has arrived but
 /// whose body fragments have not all been received yet. A first fragment only
 /// costs a small amount of state, so without a connection-wide cap a peer could
@@ -51,7 +51,7 @@ const MAX_PENDING_REPLIES: usize = 1024;
 
 const MSG_OK: u32 = 0;
 const MSG_UNKNOWN_TYPE_ONE: u32 = 1; // sysmontap data messages
-const MSG_METHOD_INVOCATION: u32 = 2;
+pub(crate) const MSG_METHOD_INVOCATION: u32 = 2;
 const MSG_RESPONSE: u32 = 3;
 const MSG_ERROR: u32 = 4;
 const MSG_BARRIER: u32 = 5;
@@ -156,13 +156,13 @@ pub(crate) fn combine_close_results(
 /// peer cannot turn the independent message/count limits into an unbounded
 /// connection-wide allocation.
 #[derive(Debug)]
-struct DtxMemoryBudget {
+pub(crate) struct DtxMemoryBudget {
     limit: usize,
     used: usize,
 }
 
 impl DtxMemoryBudget {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self { limit, used: 0 }
     }
 
@@ -708,7 +708,7 @@ fn archive_to_ns(v: crate::proto::nskeyedarchiver::ArchiveValue) -> NSObject {
 // ── Fragment reassembly state ─────────────────────────────────────────────────
 
 /// In-progress multi-fragment message accumulator.
-struct FragmentAccum {
+pub(crate) struct FragmentAccum {
     /// Header fields from the first fragment (index=0).
     header: DtxHeader,
     /// Body fragments keyed by fragment index - 1.
@@ -896,7 +896,7 @@ impl<S> DtxConnection<S> {
     }
 }
 
-async fn operation_with_timeout<T>(
+pub(crate) async fn operation_with_timeout<T>(
     budget: Duration,
     operation: impl std::future::Future<Output = Result<T, DtxError>>,
 ) -> Result<T, DtxError> {
@@ -1169,256 +1169,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DtxConnection<S> {
         })
     }
 
-    fn clear_fragments(&mut self) {
-        for (_, accumulator) in self.fragments.drain() {
-            self.memory_budget.release(accumulator.reserved_bytes);
-        }
-    }
-
     fn is_reply_message(&self, msg: &DtxMessage) -> bool {
         msg.conversation_idx > 0 && self.outstanding_reply_ids.contains(&msg.identifier)
     }
 
     async fn recv_from_stream(&mut self) -> Result<DtxMessage, DtxError> {
-        let result = self.recv_from_stream_inner().await;
-        if result.is_err() {
-            // A protocol or I/O failure makes any partially assembled frame
-            // unusable. Drop all of it before returning so a caller that
-            // reports the error cannot keep its budget pinned indefinitely.
-            self.clear_fragments();
-        }
-        result
-    }
-
-    async fn recv_from_stream_inner(&mut self) -> Result<DtxMessage, DtxError> {
-        loop {
-            let h = read_dtx_header(&mut self.stream).await?;
-            tracing::trace!(
-                "recv: frag_idx={} frag_cnt={} msg_len={} id={}",
-                h.frag_idx,
-                h.frag_cnt,
-                h.msg_len,
-                h.identifier
-            );
-
-            if h.frag_cnt <= 1 {
-                // Single-fragment message
-                if h.msg_len == 0 {
-                    return Ok(DtxMessage {
-                        identifier: h.identifier,
-                        conversation_idx: h.conv_idx,
-                        channel_code: normalize_incoming_channel_code(h.channel_code, h.conv_idx)?,
-                        expects_reply: h.expects_reply,
-                        payload: DtxPayload::Empty,
-                    });
-                }
-                // Reserve before read_dtx_body allocates its body Vec. The
-                // reservation is transient because a message returned to the
-                // caller is no longer retained by this connection.
-                self.memory_budget
-                    .try_reserve(h.msg_len, "single-fragment body")?;
-                let result = read_dtx_body(&mut self.stream, &h, &[]).await;
-                self.memory_budget.release(h.msg_len);
-                let mut msg = result?;
-                msg.channel_code =
-                    normalize_incoming_channel_code(msg.channel_code, msg.conversation_idx)?;
-                return Ok(msg);
-            }
-
-            if h.frag_idx == 0 {
-                // First fragment: no body, just announces total size
-                if self.fragments.contains_key(&h.identifier) {
-                    return Err(DtxError::Protocol(format!(
-                        "duplicate first fragment for id={}",
-                        h.identifier
-                    )));
-                }
-                if self.fragments.len() >= MAX_IN_FLIGHT_FRAGMENTED_MESSAGES {
-                    return Err(DtxError::Protocol(format!(
-                        "too many in-flight fragmented DTX messages: {} exceeds {}",
-                        self.fragments.len(),
-                        MAX_IN_FLIGHT_FRAGMENTED_MESSAGES
-                    )));
-                }
-                self.fragments.insert(
-                    h.identifier,
-                    FragmentAccum {
-                        fragments: vec![None; (h.frag_cnt - 1) as usize],
-                        remaining: h.frag_cnt - 1,
-                        received: 0,
-                        reserved_bytes: 0,
-                        header: h,
-                    },
-                );
-                continue;
-            }
-
-            // Subsequent fragment: read msg_len bytes of body.
-            //
-            // Check the running total against the announced size *before*
-            // allocating: each fragment may declare up to MAX_DTX_MESSAGE_SIZE
-            // on its own, and there can be MAX_DTX_FRAGMENTS of them, so
-            // validating only the assembled total lets a crafted stream buffer
-            // orders of magnitude more than one message is allowed to be.
-            let id = h.identifier;
-            let slot_idx = h
-                .frag_idx
-                .checked_sub(1)
-                .map(|idx| idx as usize)
-                .ok_or_else(|| {
-                    DtxError::Protocol(format!("invalid fragment index {} for id={id}", h.frag_idx))
-                })?;
-            {
-                let accum = self.fragments.get(&id).ok_or_else(|| {
-                    DtxError::Protocol(format!(
-                        "fragment id={id} frag_idx={} without first fragment",
-                        h.frag_idx
-                    ))
-                })?;
-                if h.frag_cnt != accum.header.frag_cnt {
-                    return Err(DtxError::Protocol(format!(
-                        "fragment count mismatch for id={id}: got={} expected={}",
-                        h.frag_cnt, accum.header.frag_cnt
-                    )));
-                }
-                if h.conv_idx != accum.header.conv_idx
-                    || h.channel_code != accum.header.channel_code
-                    || h.expects_reply != accum.header.expects_reply
-                {
-                    return Err(DtxError::Protocol(format!(
-                        "fragment metadata mismatch for id={id}"
-                    )));
-                }
-                if accum.fragments.get(slot_idx).is_none() {
-                    return Err(DtxError::Protocol(format!(
-                        "fragment index {} out of range for id={id}",
-                        h.frag_idx
-                    )));
-                }
-                if accum.fragments[slot_idx].is_some() {
-                    return Err(DtxError::Protocol(format!(
-                        "duplicate fragment {} for id={id}",
-                        h.frag_idx
-                    )));
-                }
-                let announced = accum.header.msg_len;
-                if h.msg_len > announced.saturating_sub(accum.received) {
-                    return Err(DtxError::Protocol(format!(
-                        "fragmented body for id={id} exceeds announced size {announced}"
-                    )));
-                }
-            }
-
-            // Reserve before allocating the fragment buffer. This is the
-            // precise amount retained by this accumulator; the first fragment
-            // only announces the eventual size and retains no body bytes.
-            self.memory_budget.try_reserve(h.msg_len, "fragment body")?;
-            let mut frag_body = vec![0u8; h.msg_len];
-            if let Err(error) = self.stream.read_exact(&mut frag_body).await {
-                self.memory_budget.release(h.msg_len);
-                return Err(error.into());
-            }
-
-            if let Some(accum) = self.fragments.get_mut(&id) {
-                let received = match accum.received.checked_add(frag_body.len()) {
-                    Some(received) => received,
-                    None => {
-                        self.memory_budget.release(h.msg_len);
-                        return Err(DtxError::Protocol(format!(
-                            "fragmented body byte count overflow for id={id}"
-                        )));
-                    }
-                };
-                let reserved_bytes = match accum.reserved_bytes.checked_add(h.msg_len) {
-                    Some(reserved_bytes) => reserved_bytes,
-                    None => {
-                        self.memory_budget.release(h.msg_len);
-                        return Err(DtxError::Protocol(format!(
-                            "fragment memory accounting overflow for id={id}"
-                        )));
-                    }
-                };
-                accum.received = received;
-                accum.reserved_bytes = reserved_bytes;
-                accum.fragments[slot_idx] = Some(frag_body);
-                accum.remaining -= 1;
-                if accum.remaining == 0 {
-                    let accum = match self.fragments.remove(&id) {
-                        Some(accum) => accum,
-                        None => {
-                            // The just-read fragment was accounted before its
-                            // allocation; no accumulator remains to release
-                            // it through clear_fragments.
-                            self.memory_budget.release(h.msg_len);
-                            return Err(DtxError::Protocol(format!(
-                                "missing fragment accumulator for id={id}"
-                            )));
-                        }
-                    };
-                    if accum.received != accum.header.msg_len {
-                        self.memory_budget.release(accum.reserved_bytes);
-                        return Err(DtxError::Protocol(format!(
-                            "fragmented body size mismatch for id={id}: assembled={} expected={}",
-                            accum.received, accum.header.msg_len
-                        )));
-                    }
-
-                    // Reassembly necessarily coexists briefly with the
-                    // out-of-order fragment buffers. Account for that second
-                    // copy before allocating its Vec.
-                    if let Err(error) = self
-                        .memory_budget
-                        .try_reserve(accum.header.msg_len, "fragment reassembly body")
-                    {
-                        self.memory_budget.release(accum.reserved_bytes);
-                        return Err(error);
-                    }
-                    let mut body = Vec::with_capacity(accum.header.msg_len);
-                    for (index, fragment) in accum.fragments.into_iter().enumerate() {
-                        let fragment = match fragment {
-                            Some(fragment) => fragment,
-                            None => {
-                                self.memory_budget.release(accum.reserved_bytes);
-                                self.memory_budget.release(accum.header.msg_len);
-                                return Err(DtxError::Protocol(format!(
-                                    "missing fragment {} for id={id}",
-                                    index + 1
-                                )));
-                            }
-                        };
-                        body.extend_from_slice(&fragment);
-                    }
-                    if body.len() != accum.header.msg_len {
-                        self.memory_budget.release(accum.reserved_bytes);
-                        self.memory_budget.release(accum.header.msg_len);
-                        return Err(DtxError::Protocol(format!(
-                            "fragmented body size mismatch for id={id}: assembled={} expected={}",
-                            body.len(),
-                            accum.header.msg_len
-                        )));
-                    }
-                    // All fragment Vecs have been consumed into `body`; their
-                    // reservations can be released before decoding the body.
-                    self.memory_budget.release(accum.reserved_bytes);
-                    let result = read_dtx_body(&mut self.stream, &accum.header, &body).await;
-                    drop(body);
-                    self.memory_budget.release(accum.header.msg_len);
-                    let mut msg = result?;
-                    msg.channel_code =
-                        normalize_incoming_channel_code(msg.channel_code, msg.conversation_idx)?;
-                    return Ok(msg);
-                }
-            } else {
-                // The fragment buffer was allocated and accounted before this
-                // lookup. It should be impossible for the map entry to vanish
-                // while borrowed, but keep the error path leak-free.
-                self.memory_budget.release(h.msg_len);
-                return Err(DtxError::Protocol(format!(
-                    "fragment id={id} frag_idx={} without first fragment",
-                    h.frag_idx
-                )));
-            }
-        }
+        read_reassembled_message(
+            &mut self.stream,
+            &mut self.fragments,
+            &mut self.memory_budget,
+        )
+        .await
     }
 
     async fn wait_for_reply(&mut self, id: u32) -> Result<DtxMessage, DtxError> {
@@ -1652,6 +1413,233 @@ impl<S> Drop for DtxConnection<S> {
         // them explicitly as the final accounting checkpoint so the budget's
         // invariant also holds while a connection is being torn down.
         self.clear_receive_state();
+    }
+}
+
+pub(crate) async fn read_reassembled_message<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    fragments: &mut HashMap<u32, FragmentAccum>,
+    memory_budget: &mut DtxMemoryBudget,
+) -> Result<DtxMessage, DtxError> {
+    let result = read_reassembled_message_inner(reader, fragments, memory_budget).await;
+    if result.is_err() {
+        for (_, accumulator) in fragments.drain() {
+            memory_budget.release(accumulator.reserved_bytes);
+        }
+    }
+    result
+}
+
+async fn read_reassembled_message_inner<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    fragments: &mut HashMap<u32, FragmentAccum>,
+    memory_budget: &mut DtxMemoryBudget,
+) -> Result<DtxMessage, DtxError> {
+    loop {
+        let h = read_dtx_header(reader).await?;
+        tracing::trace!(
+            "recv: frag_idx={} frag_cnt={} msg_len={} id={}",
+            h.frag_idx,
+            h.frag_cnt,
+            h.msg_len,
+            h.identifier
+        );
+
+        if h.frag_cnt <= 1 {
+            // Single-fragment message
+            if h.msg_len == 0 {
+                return Ok(DtxMessage {
+                    identifier: h.identifier,
+                    conversation_idx: h.conv_idx,
+                    channel_code: normalize_incoming_channel_code(h.channel_code, h.conv_idx)?,
+                    expects_reply: h.expects_reply,
+                    payload: DtxPayload::Empty,
+                });
+            }
+            // Reserve before read_dtx_body allocates its body Vec. The
+            // reservation is transient because a message returned to the
+            // caller is no longer retained by this connection.
+            memory_budget.try_reserve(h.msg_len, "single-fragment body")?;
+            let result = read_dtx_body(reader, &h, &[]).await;
+            memory_budget.release(h.msg_len);
+            let mut msg = result?;
+            msg.channel_code =
+                normalize_incoming_channel_code(msg.channel_code, msg.conversation_idx)?;
+            return Ok(msg);
+        }
+
+        if h.frag_idx == 0 {
+            // First fragment: no body, just announces total size
+            if fragments.contains_key(&h.identifier) {
+                return Err(DtxError::Protocol(format!(
+                    "duplicate first fragment for id={}",
+                    h.identifier
+                )));
+            }
+            if fragments.len() >= MAX_IN_FLIGHT_FRAGMENTED_MESSAGES {
+                return Err(DtxError::Protocol(format!(
+                    "too many in-flight fragmented DTX messages: {} exceeds {}",
+                    fragments.len(),
+                    MAX_IN_FLIGHT_FRAGMENTED_MESSAGES
+                )));
+            }
+            fragments.insert(
+                h.identifier,
+                FragmentAccum {
+                    fragments: vec![None; (h.frag_cnt - 1) as usize],
+                    remaining: h.frag_cnt - 1,
+                    received: 0,
+                    reserved_bytes: 0,
+                    header: h,
+                },
+            );
+            continue;
+        }
+
+        // Subsequent fragment: read msg_len bytes of body.
+        let id = h.identifier;
+        let slot_idx = h
+            .frag_idx
+            .checked_sub(1)
+            .map(|idx| idx as usize)
+            .ok_or_else(|| {
+                DtxError::Protocol(format!("invalid fragment index {} for id={id}", h.frag_idx))
+            })?;
+        {
+            let accum = fragments.get(&id).ok_or_else(|| {
+                DtxError::Protocol(format!(
+                    "fragment id={id} frag_idx={} without first fragment",
+                    h.frag_idx
+                ))
+            })?;
+            if h.frag_cnt != accum.header.frag_cnt {
+                return Err(DtxError::Protocol(format!(
+                    "fragment count mismatch for id={id}: got={} expected={}",
+                    h.frag_cnt, accum.header.frag_cnt
+                )));
+            }
+            if h.conv_idx != accum.header.conv_idx
+                || h.channel_code != accum.header.channel_code
+                || h.expects_reply != accum.header.expects_reply
+            {
+                return Err(DtxError::Protocol(format!(
+                    "fragment metadata mismatch for id={id}"
+                )));
+            }
+            if accum.fragments.get(slot_idx).is_none() {
+                return Err(DtxError::Protocol(format!(
+                    "fragment index {} out of range for id={id}",
+                    h.frag_idx
+                )));
+            }
+            if accum.fragments[slot_idx].is_some() {
+                return Err(DtxError::Protocol(format!(
+                    "duplicate fragment {} for id={id}",
+                    h.frag_idx
+                )));
+            }
+            let announced = accum.header.msg_len;
+            if h.msg_len > announced.saturating_sub(accum.received) {
+                return Err(DtxError::Protocol(format!(
+                    "fragmented body for id={id} exceeds announced size {announced}"
+                )));
+            }
+        }
+
+        memory_budget.try_reserve(h.msg_len, "fragment body")?;
+        let mut frag_body = vec![0u8; h.msg_len];
+        if let Err(error) = reader.read_exact(&mut frag_body).await {
+            memory_budget.release(h.msg_len);
+            return Err(error.into());
+        }
+
+        if let Some(accum) = fragments.get_mut(&id) {
+            let received = match accum.received.checked_add(frag_body.len()) {
+                Some(received) => received,
+                None => {
+                    memory_budget.release(h.msg_len);
+                    return Err(DtxError::Protocol(format!(
+                        "fragmented body byte count overflow for id={id}"
+                    )));
+                }
+            };
+            let reserved_bytes = match accum.reserved_bytes.checked_add(h.msg_len) {
+                Some(reserved_bytes) => reserved_bytes,
+                None => {
+                    memory_budget.release(h.msg_len);
+                    return Err(DtxError::Protocol(format!(
+                        "fragment memory accounting overflow for id={id}"
+                    )));
+                }
+            };
+            accum.received = received;
+            accum.reserved_bytes = reserved_bytes;
+            accum.fragments[slot_idx] = Some(frag_body);
+            accum.remaining -= 1;
+            if accum.remaining == 0 {
+                let accum = match fragments.remove(&id) {
+                    Some(accum) => accum,
+                    None => {
+                        memory_budget.release(h.msg_len);
+                        return Err(DtxError::Protocol(format!(
+                            "missing fragment accumulator for id={id}"
+                        )));
+                    }
+                };
+                if accum.received != accum.header.msg_len {
+                    memory_budget.release(accum.reserved_bytes);
+                    return Err(DtxError::Protocol(format!(
+                        "fragmented body size mismatch for id={id}: assembled={} expected={}",
+                        accum.received, accum.header.msg_len
+                    )));
+                }
+
+                if let Err(error) =
+                    memory_budget.try_reserve(accum.header.msg_len, "fragment reassembly body")
+                {
+                    memory_budget.release(accum.reserved_bytes);
+                    return Err(error);
+                }
+                let mut body = Vec::with_capacity(accum.header.msg_len);
+                for (index, fragment) in accum.fragments.into_iter().enumerate() {
+                    let fragment = match fragment {
+                        Some(fragment) => fragment,
+                        None => {
+                            memory_budget.release(accum.reserved_bytes);
+                            memory_budget.release(accum.header.msg_len);
+                            return Err(DtxError::Protocol(format!(
+                                "missing fragment {} for id={id}",
+                                index + 1
+                            )));
+                        }
+                    };
+                    body.extend_from_slice(&fragment);
+                }
+                if body.len() != accum.header.msg_len {
+                    memory_budget.release(accum.reserved_bytes);
+                    memory_budget.release(accum.header.msg_len);
+                    return Err(DtxError::Protocol(format!(
+                        "fragmented body size mismatch for id={id}: assembled={} expected={}",
+                        body.len(),
+                        accum.header.msg_len
+                    )));
+                }
+                memory_budget.release(accum.reserved_bytes);
+                let result = read_dtx_body(reader, &accum.header, &body).await;
+                drop(body);
+                memory_budget.release(accum.header.msg_len);
+                let mut msg = result?;
+                msg.channel_code =
+                    normalize_incoming_channel_code(msg.channel_code, msg.conversation_idx)?;
+                return Ok(msg);
+            }
+        } else {
+            memory_budget.release(h.msg_len);
+            return Err(DtxError::Protocol(format!(
+                "fragment id={id} frag_idx={} without first fragment",
+                h.frag_idx
+            )));
+        }
     }
 }
 

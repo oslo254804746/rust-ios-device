@@ -2,6 +2,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::services::dtx::codec::{DtxConnection, DtxError};
 use crate::services::dtx::primitive_enc::archived_object;
+use crate::services::dtx::shared::{DtxChannelHandle, SharedDtxConnection};
 use crate::services::dtx::types::{DtxMessage, DtxPayload};
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -45,6 +46,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> GraphicsMonitorClient<S> {
         self.conn
             .method_call_async(self.channel_code, "stopSampling", &[])
             .await
+    }
+}
+
+/// Graphics monitor client running on a multiplexed [`SharedDtxConnection`].
+pub struct SharedGraphicsMonitorClient {
+    channel: DtxChannelHandle,
+}
+
+impl SharedGraphicsMonitorClient {
+    pub async fn connect(conn: &SharedDtxConnection) -> Result<Self, DtxError> {
+        let channel = conn.request_channel(super::GRAPHICS_MONITOR_SVC).await?;
+        channel
+            .method_call(
+                "startSamplingAtTimeInterval:",
+                &[archived_object(
+                    crate::proto::nskeyedarchiver_encode::archive_float(0.0),
+                )],
+            )
+            .await?;
+        Ok(Self { channel })
+    }
+
+    pub fn channel_code(&self) -> i32 {
+        self.channel.channel_code()
+    }
+
+    pub async fn next_sample(&mut self) -> Result<GraphicsSample, DtxError> {
+        loop {
+            let msg = self.channel.recv().await?;
+            if msg.expects_reply {
+                self.channel.send_ack(&msg).await?;
+            }
+            if let Some(sample) = parse_graphics_message(&msg)? {
+                return Ok(sample);
+            }
+        }
+    }
+
+    pub async fn stop(&mut self) -> Result<(), DtxError> {
+        self.channel.method_call_async("stopSampling", &[]).await
     }
 }
 
