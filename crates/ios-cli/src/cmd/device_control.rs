@@ -6,7 +6,9 @@ use ios_core::configuration::{
     ColorFilterType, ConfigurationServiceClient, DeviceTextSize, UserInterfaceStyle,
 };
 use ios_core::display::{DisplayServiceClient, MediaKind, MediaStreamOptions, MediaStreamSession};
-use ios_core::orientation::{OrientationServiceClient, OrientationState, RotationDirection};
+use ios_core::orientation::{
+    OrientationServiceClient, OrientationState, RotationDirection, TargetOrientation,
+};
 use ios_core::{connect, ConnectOptions, TunMode};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -88,8 +90,16 @@ enum ConfigurationSetting {
 #[derive(clap::Args)]
 struct OrientationCmd {
     /// Rotate 90 degrees counter-clockwise (left) or clockwise (right).
-    #[arg(value_name = "DIRECTION", default_value = "left")]
-    direction: CliRotationDirection,
+    #[arg(value_name = "DIRECTION", conflicts_with = "target")]
+    direction: Option<CliRotationDirection>,
+    /// Set an explicit absolute orientation instead of rotating by 90 degrees.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "ORIENTATION",
+        conflicts_with = "direction"
+    )]
+    target: Option<CliTargetOrientation>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -104,6 +114,26 @@ impl From<CliRotationDirection> for RotationDirection {
         match direction {
             CliRotationDirection::Left => Self::Left,
             CliRotationDirection::Right => Self::Right,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+enum CliTargetOrientation {
+    Portrait,
+    LandscapeLeft,
+    PortraitUpsideDown,
+    LandscapeRight,
+}
+
+impl From<CliTargetOrientation> for TargetOrientation {
+    fn from(target: CliTargetOrientation) -> Self {
+        match target {
+            CliTargetOrientation::Portrait => Self::Portrait,
+            CliTargetOrientation::LandscapeLeft => Self::LandscapeLeft,
+            CliTargetOrientation::PortraitUpsideDown => Self::PortraitUpsideDown,
+            CliTargetOrientation::LandscapeRight => Self::LandscapeRight,
         }
     }
 }
@@ -537,8 +567,24 @@ impl ConfigurationCmd {
 
 impl OrientationCmd {
     async fn run(self, udid: &str, json_output: bool) -> Result<()> {
-        let direction = self.direction.into();
         let (mut client, _device) = connect_orientation(udid).await?;
+        if let Some(target) = self.target {
+            let target: TargetOrientation = target.into();
+            let state = client.change_orientation(target).await?;
+            if json_output {
+                crate::output::outln!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "target": target.to_string(),
+                        "state": state,
+                    }))?
+                );
+            } else {
+                print_target_orientation(target, &state)?;
+            }
+            return Ok(());
+        }
+        let direction = self.direction.unwrap_or(CliRotationDirection::Left).into();
         let state = client.rotate(direction).await?;
         if json_output {
             crate::output::outln!(
@@ -668,6 +714,20 @@ fn print_orientation(direction: RotationDirection, state: &OrientationState) -> 
     Ok(())
 }
 
+fn print_target_orientation(target: TargetOrientation, state: &OrientationState) -> Result<()> {
+    crate::output::outln!("Set orientation to {}", target);
+    crate::output::outln!("orientation: {}", state.current_device_orientation);
+    crate::output::outln!(
+        "non-flat orientation: {}",
+        state.current_device_non_flat_orientation
+    );
+    crate::output::outln!(
+        "orientation locked: {}",
+        state.current_device_orientation_locked
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]
@@ -764,12 +824,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_orientation_direction_and_defaults_left() {
+    fn parses_orientation_direction_and_target_flags() {
         let parsed = TestCli::parse_from(["device-control", "orientation", "right"]);
         assert!(matches!(
             parsed.command,
             DeviceControlSub::Orientation(OrientationCmd {
-                direction: CliRotationDirection::Right
+                direction: Some(CliRotationDirection::Right),
+                target: None,
             })
         ));
 
@@ -777,9 +838,42 @@ mod tests {
         assert!(matches!(
             parsed.command,
             DeviceControlSub::Orientation(OrientationCmd {
-                direction: CliRotationDirection::Left
+                direction: None,
+                target: None,
             })
         ));
+
+        for (flag, expected) in [
+            ("portrait", CliTargetOrientation::Portrait),
+            ("landscape-left", CliTargetOrientation::LandscapeLeft),
+            (
+                "portrait-upside-down",
+                CliTargetOrientation::PortraitUpsideDown,
+            ),
+            ("landscape-right", CliTargetOrientation::LandscapeRight),
+        ] {
+            let parsed = TestCli::parse_from(["device-control", "orientation", "--target", flag]);
+            assert!(matches!(
+                parsed.command,
+                DeviceControlSub::Orientation(OrientationCmd {
+                    direction: None,
+                    target: Some(actual),
+                }) if actual == expected
+            ));
+        }
+
+        assert!(TestCli::try_parse_from([
+            "device-control",
+            "orientation",
+            "right",
+            "--target",
+            "portrait"
+        ])
+        .is_err());
+        assert!(
+            TestCli::try_parse_from(["device-control", "orientation", "--target", "sideways"])
+                .is_err()
+        );
     }
 
     #[test]

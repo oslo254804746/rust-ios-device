@@ -77,6 +77,49 @@ impl fmt::Display for RotationDirection {
     }
 }
 
+/// Absolute orientation target for `changeOrientation` requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetOrientation {
+    Portrait,
+    LandscapeLeft,
+    PortraitUpsideDown,
+    LandscapeRight,
+}
+
+impl TargetOrientation {
+    /// Wire value expected by `com.apple.coredevice.devicecontrol`.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Portrait => "portrait",
+            Self::LandscapeLeft => "landscapeLeft",
+            Self::PortraitUpsideDown => "portraitUpsideDown",
+            Self::LandscapeRight => "landscapeRight",
+        }
+    }
+}
+
+impl FromStr for TargetOrientation {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "portrait" => Ok(Self::Portrait),
+            "landscape-left" | "landscapeleft" => Ok(Self::LandscapeLeft),
+            "portrait-upside-down" | "portraitupsidedown" => Ok(Self::PortraitUpsideDown),
+            "landscape-right" | "landscaperight" => Ok(Self::LandscapeRight),
+            _ => Err(format!(
+                "target orientation must be portrait, landscape-left, portrait-upside-down, or landscape-right; got {value:?}"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for TargetOrientation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_wire_str())
+    }
+}
+
 /// Orientation values returned by the device-control daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceOrientation {
@@ -230,6 +273,20 @@ impl OrientationServiceClient {
         )
         .await
     }
+
+    /// Set the device to an explicit target orientation and return its resulting state.
+    pub async fn change_orientation(
+        &mut self,
+        target: TargetOrientation,
+    ) -> Result<OrientationState, OrientationError> {
+        change_orientation_with_transport(
+            &mut self.client,
+            self.envelope_mode,
+            self.service_features.as_deref(),
+            target,
+        )
+        .await
+    }
 }
 
 async fn rotate_with_transport<T: OrientationTransport>(
@@ -246,6 +303,25 @@ async fn rotate_with_transport<T: OrientationTransport>(
     }
 
     let response = transport.call(build_rotate_request(direction)).await?;
+    parse_orientation_response(response.body)
+}
+
+async fn change_orientation_with_transport<T: OrientationTransport>(
+    transport: &mut T,
+    envelope_mode: CoreDeviceEnvelopeMode,
+    service_features: Option<&[String]>,
+    target: TargetOrientation,
+) -> Result<OrientationState, OrientationError> {
+    ensure_modern(envelope_mode)?;
+    if !orientation_feature_is_advertised(service_features) {
+        return Err(OrientationError::Protocol(format!(
+            "CoreDevice feature {ORIENTATION_FEATURE} is not advertised by RSD"
+        )));
+    }
+
+    let response = transport
+        .call(build_change_orientation_request(target))
+        .await?;
     parse_orientation_response(response.body)
 }
 
@@ -282,6 +358,29 @@ fn build_rotate_request(direction: RotationDirection) -> XpcValue {
                 XpcValue::Dictionary(IndexMap::from([(
                     "_0".to_string(),
                     XpcValue::String(direction.as_str().to_string()),
+                )])),
+            )])),
+        ),
+    ]))
+}
+
+fn build_change_orientation_request(target: TargetOrientation) -> XpcValue {
+    XpcValue::Dictionary(IndexMap::from([
+        (
+            "featureIdentifier".to_string(),
+            XpcValue::String(ORIENTATION_FEATURE.to_string()),
+        ),
+        (
+            "messageType".to_string(),
+            XpcValue::String(MESSAGE_TYPE.to_string()),
+        ),
+        (
+            "payload".to_string(),
+            XpcValue::Dictionary(IndexMap::from([(
+                "changeOrientation".to_string(),
+                XpcValue::Dictionary(IndexMap::from([(
+                    "_0".to_string(),
+                    XpcValue::String(target.as_wire_str().to_string()),
                 )])),
             )])),
         ),
@@ -537,6 +636,92 @@ mod tests {
             CoreDeviceEnvelopeMode::Legacy,
             Some(&features),
             RotationDirection::Left,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(legacy, OrientationError::LegacyUnsupported));
+        assert!(legacy_transport.requests.is_empty());
+    }
+
+    #[test]
+    fn change_orientation_request_and_parsing_match_reference_shape() {
+        assert_eq!(
+            "portrait".parse::<TargetOrientation>().unwrap(),
+            TargetOrientation::Portrait
+        );
+        assert_eq!(
+            "landscape-left".parse::<TargetOrientation>().unwrap(),
+            TargetOrientation::LandscapeLeft
+        );
+        assert_eq!(
+            "landscapeLeft".parse::<TargetOrientation>().unwrap(),
+            TargetOrientation::LandscapeLeft
+        );
+        assert_eq!(
+            "portrait-upside-down".parse::<TargetOrientation>().unwrap(),
+            TargetOrientation::PortraitUpsideDown
+        );
+        assert_eq!(
+            "portraitUpsideDown".parse::<TargetOrientation>().unwrap(),
+            TargetOrientation::PortraitUpsideDown
+        );
+        assert_eq!(
+            "landscape-right".parse::<TargetOrientation>().unwrap(),
+            TargetOrientation::LandscapeRight
+        );
+        assert!("upside".parse::<TargetOrientation>().is_err());
+
+        let request = build_change_orientation_request(TargetOrientation::LandscapeRight);
+        let dict = request.as_dict().unwrap();
+        assert_eq!(
+            dict["featureIdentifier"].as_str(),
+            Some(ORIENTATION_FEATURE)
+        );
+        assert_eq!(dict["messageType"].as_str(), Some(MESSAGE_TYPE));
+        assert_eq!(
+            dict["payload"].as_dict().unwrap()["changeOrientation"]
+                .as_dict()
+                .unwrap()["_0"]
+                .as_str(),
+            Some("landscapeRight")
+        );
+        assert!(!dict.contains_key("CoreDevice.input"));
+    }
+
+    #[tokio::test]
+    async fn mock_transport_round_trip_checks_change_orientation() {
+        let mut transport = FakeOrientationTransport {
+            requests: Vec::new(),
+            response: Some(Ok(orientation_response("landscapeRight"))),
+        };
+        let features = [ORIENTATION_FEATURE.to_string()];
+        let state = change_orientation_with_transport(
+            &mut transport,
+            CoreDeviceEnvelopeMode::Modern,
+            Some(&features),
+            TargetOrientation::LandscapeRight,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.current_device_orientation,
+            DeviceOrientation::LandscapeRight
+        );
+        let request = transport.requests.pop().unwrap();
+        assert_eq!(
+            request,
+            build_change_orientation_request(TargetOrientation::LandscapeRight)
+        );
+
+        let mut legacy_transport = FakeOrientationTransport {
+            requests: Vec::new(),
+            response: Some(Ok(orientation_response("portrait"))),
+        };
+        let legacy = change_orientation_with_transport(
+            &mut legacy_transport,
+            CoreDeviceEnvelopeMode::Legacy,
+            Some(&features),
+            TargetOrientation::Portrait,
         )
         .await
         .unwrap_err();

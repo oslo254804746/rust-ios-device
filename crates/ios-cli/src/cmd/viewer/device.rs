@@ -11,7 +11,9 @@ use ios_core::hid::{
 use ios_core::pasteboard::{DataInclusionPolicy, PasteboardClient, PasteboardLimits};
 
 use super::clipboard::ClipboardPayload;
+use super::media::DisplayTarget;
 use super::vnc::VncInputAction;
+use tokio::sync::watch;
 
 pub const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,6 +35,11 @@ pub struct DeviceInput {
     keys: BTreeSet<u8>,
     buttons: BTreeSet<(u16, u16)>,
     contact: Option<TouchCoordinate>,
+    display_target: Option<watch::Receiver<DisplayTarget>>,
+    touch_service_id: u64,
+    bound_unique_id: Option<String>,
+    touch_service_resolved: bool,
+    pub rotation_degrees: u16,
     pub dimensions: (u16, u16),
     pub share_clipboard: bool,
 }
@@ -60,15 +67,77 @@ impl DeviceInput {
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
             contact: None,
+            display_target: None,
+            touch_service_id: DEFAULT_TOUCHSCREEN_SERVICE_ID,
+            bound_unique_id: None,
+            touch_service_resolved: false,
+            rotation_degrees: 0,
             dimensions: (0, 0),
             share_clipboard,
         }
+    }
+
+    pub fn with_display_target(mut self, display_target: watch::Receiver<DisplayTarget>) -> Self {
+        let initial = display_target.borrow().clone();
+        self.rotation_degrees = initial.rotation_degrees;
+        self.display_target = Some(display_target);
+        self
+    }
+
+    fn sync_display_target(&mut self) -> (u64, Option<String>) {
+        if let Some(rx) = &mut self.display_target {
+            let target = rx.borrow_and_update().clone();
+            self.rotation_degrees = target.rotation_degrees;
+            (target.display_id, target.unique_id)
+        } else {
+            (1, None)
+        }
+    }
+
+    async fn ensure_touchscreen_service(&mut self, unique_id: Option<&str>) -> Result<u64> {
+        if self.touch_service_resolved && self.bound_unique_id.as_deref() == unique_id {
+            return Ok(self.touch_service_id);
+        }
+        if let (Some(client), Some(contact)) = (&mut self.universal, self.contact.take()) {
+            let _ = client
+                .send_touchscreen(TouchPhase::Cancel, contact, self.touch_service_id, None)
+                .await;
+        }
+        let resolved = match self
+            .universal
+            .as_mut()
+            .expect("HID installed")
+            .touchscreen_service_id(unique_id)
+            .await
+        {
+            Ok(service_id) => {
+                tracing::debug!(
+                    service_id,
+                    has_unique_id = unique_id.is_some(),
+                    "viewer bound touchscreen service"
+                );
+                service_id
+            }
+            Err(error) => {
+                tracing::debug!(
+                    error_class = %ios_core::classify_error(&error),
+                    has_unique_id = unique_id.is_some(),
+                    "viewer touchscreen lookup failed; falling back to default service id"
+                );
+                DEFAULT_TOUCHSCREEN_SERVICE_ID
+            }
+        };
+        self.touch_service_id = resolved;
+        self.bound_unique_id = unique_id.map(str::to_owned);
+        self.touch_service_resolved = true;
+        Ok(resolved)
     }
 
     async fn universal(&mut self) -> Result<()> {
         if self.universal.is_some() {
             return Ok(());
         }
+        let (display_id, _unique_id) = self.sync_display_target();
         let device = match self
             .native
             .connect(&self.udid, ios_core::TunMode::Kernel)
@@ -104,6 +173,7 @@ impl DeviceInput {
                 MediaStreamOptions {
                     sender_ip,
                     receiver_ip,
+                    display_id,
                     ..MediaStreamOptions::default()
                 },
             )
@@ -222,6 +292,7 @@ impl DeviceInput {
     pub async fn apply(&mut self, action: &VncInputAction) -> Result<()> {
         match action {
             VncInputAction::Touch { contact, x, y } => {
+                let (_display_id, unique_id) = self.sync_display_target();
                 ensure!(
                     self.dimensions.0 > 0 && self.dimensions.1 > 0,
                     "no device frame available for pointer coordinates"
@@ -230,17 +301,20 @@ impl DeviceInput {
                     *x < self.dimensions.0 && *y < self.dimensions.1,
                     "pointer outside device frame"
                 );
-                let coordinate = TouchCoordinate::new(
-                    *x as f64 / self.dimensions.0.saturating_sub(1).max(1) as f64,
-                    *y as f64 / self.dimensions.1.saturating_sub(1).max(1) as f64,
-                )?;
+                let u = *x as f64 / self.dimensions.0.saturating_sub(1).max(1) as f64;
+                let v = *y as f64 / self.dimensions.1.saturating_sub(1).max(1) as f64;
+                let (nx, ny) = super::media::viewer_to_native_coords(u, v, self.rotation_degrees);
+                let coordinate = TouchCoordinate::new(nx, ny)?;
+                self.universal().await?;
+                let service_id = self
+                    .ensure_touchscreen_service(unique_id.as_deref())
+                    .await?;
                 let phase = match (*contact, self.contact.is_some()) {
                     (true, false) => TouchPhase::Down,
                     (true, true) => TouchPhase::Move,
                     (false, true) => TouchPhase::Up,
                     (false, false) => return Ok(()),
                 };
-                self.universal().await?;
                 // Retain a potentially sent down/move until the release report
                 // is flushed. This one-way HID protocol has no device ACK.
                 if *contact {
@@ -249,7 +323,7 @@ impl DeviceInput {
                 self.universal
                     .as_mut()
                     .expect("HID installed")
-                    .send_touchscreen(phase, coordinate, DEFAULT_TOUCHSCREEN_SERVICE_ID, None)
+                    .send_touchscreen(phase, coordinate, service_id, None)
                     .await?;
                 self.contact = contact.then_some(coordinate);
             }
@@ -331,12 +405,7 @@ impl DeviceInput {
             VncInputAction::Rotate { direction } => {
                 if let (Some(client), Some(contact)) = (&mut self.universal, self.contact.take()) {
                     client
-                        .send_touchscreen(
-                            TouchPhase::Cancel,
-                            contact,
-                            DEFAULT_TOUCHSCREEN_SERVICE_ID,
-                            None,
-                        )
+                        .send_touchscreen(TouchPhase::Cancel, contact, self.touch_service_id, None)
                         .await?;
                 }
                 let direction: ios_core::orientation::RotationDirection = direction
@@ -399,12 +468,7 @@ impl DeviceInput {
         if let Some(client) = &mut self.universal {
             if let Some(coordinate) = self.contact.take() {
                 if let Err(error) = client
-                    .send_touchscreen(
-                        TouchPhase::Cancel,
-                        coordinate,
-                        DEFAULT_TOUCHSCREEN_SERVICE_ID,
-                        None,
-                    )
+                    .send_touchscreen(TouchPhase::Cancel, coordinate, self.touch_service_id, None)
                     .await
                 {
                     failures.push(anyhow::Error::new(error));
@@ -427,6 +491,9 @@ impl DeviceInput {
             }
         }
         self.universal = None;
+        self.touch_service_id = DEFAULT_TOUCHSCREEN_SERVICE_ID;
+        self.bound_unique_id = None;
+        self.touch_service_resolved = false;
         self.keys.clear();
         self.contact = None;
         self.pasteboard = None;

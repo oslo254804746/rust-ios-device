@@ -12,7 +12,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, RwLock, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify, RwLock, Semaphore};
 
 use super::clipboard::{
     ClipboardPayload, ClipboardSource, ClipboardSyncState, MAX_IMAGE_BYTES, MAX_TEXT_BYTES,
@@ -24,6 +24,7 @@ use super::vnc::{
 use crate::access::{AccessControl, Admission, Permission, Principal};
 
 pub const MAX_WEB_FRAME_BYTES: usize = super::media::MAX_PNG_BYTES;
+pub const AUDIO_BROADCAST_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct WebFrame {
@@ -50,6 +51,8 @@ pub struct WebViewerState {
     pub stopped: AtomicBool,
     pub online: Arc<AtomicBool>,
     pub disconnected: Arc<AtomicBool>,
+    pub audio_enabled: AtomicBool,
+    pub audio_tx: broadcast::Sender<Vec<u8>>,
     pub stop_notify: Arc<Notify>,
     pub stop_signal: watch::Sender<bool>,
 }
@@ -57,6 +60,7 @@ pub struct WebViewerState {
 impl WebViewerState {
     pub fn new(access: AccessControl, udid: String, port: u16, share_clipboard: bool) -> Arc<Self> {
         let (stop_signal, _) = watch::channel(false);
+        let (audio_tx, _) = broadcast::channel(AUDIO_BROADCAST_CAPACITY);
         Arc::new(Self {
             sequence: AtomicU64::new(0),
             frame: RwLock::new(None),
@@ -71,9 +75,19 @@ impl WebViewerState {
             stopped: AtomicBool::new(false),
             online: Arc::new(AtomicBool::new(false)),
             disconnected: Arc::new(AtomicBool::new(false)),
+            audio_enabled: AtomicBool::new(false),
+            audio_tx,
             stop_notify: Arc::new(Notify::new()),
             stop_signal,
         })
+    }
+
+    pub fn set_audio_enabled(&self, enabled: bool) {
+        self.audio_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn is_audio_enabled(&self) -> bool {
+        self.audio_enabled.load(Ordering::SeqCst)
     }
 
     pub async fn push_frame(
@@ -209,6 +223,7 @@ pub fn create_viewer_router(state: Arc<WebViewerState>) -> Router {
         .route("/status", get(handle_status))
         .route("/frame", get(handle_frame))
         .route("/stream", get(handle_stream))
+        .route("/audio.bin", get(handle_audio))
         .route("/stop", post(handle_stop))
         .route("/input/pointer", post(handle_pointer))
         .route("/input/button", post(handle_button))
@@ -236,6 +251,8 @@ pub fn create_viewer_router(state: Arc<WebViewerState>) -> Router {
 struct StatusResponse {
     online: bool,
     disconnected: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    audio: bool,
 }
 
 async fn handle_status(
@@ -245,7 +262,59 @@ async fn handle_status(
     Json(StatusResponse {
         online: state.is_online(),
         disconnected: state.is_disconnected(),
+        audio: state.is_audio_enabled(),
     })
+}
+
+async fn handle_audio(
+    State(state): State<Arc<WebViewerState>>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Response, StatusCode> {
+    if !state.is_audio_enabled() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let rx = state.audio_tx.subscribe();
+    let body = futures_util::stream::unfold(
+        (state, principal, rx),
+        |(state, principal, mut rx)| async move {
+            loop {
+                if state.is_stopped() || !principal.current() {
+                    return None;
+                }
+                let next = principal
+                    .run(async {
+                        tokio::select! {
+                            biased;
+                            _ = state.stop_notify.notified() => None,
+                            item = rx.recv() => Some(item),
+                        }
+                    })
+                    .await;
+                let Ok(Some(item)) = next else {
+                    return None;
+                };
+                match item {
+                    Ok(pcm) => {
+                        return Some((
+                            Ok::<_, std::io::Error>(bytes::Bytes::from(pcm)),
+                            (state, principal, rx),
+                        ));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate")
+        .header("X-Audio-Format", "s16le")
+        .header("X-Audio-Sample-Rate", "48000")
+        .header("X-Audio-Channels", "2")
+        .body(axum::body::Body::from_stream(body))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn handle_frame(
@@ -709,6 +778,7 @@ const VIEWER_HTML: &str = r#"<!DOCTYPE html>
     <button onclick="sendButton('vol_up')">Vol +</button>
     <button onclick="sendButton('vol_down')">Vol -</button>
     <button onclick="sendButton('siri')">Siri</button>
+    <button id="audio-toggle" style="display:none" onclick="toggleAudio()">Audio: Muted</button>
     <button class="danger" onclick="stopStream()">■ Stop</button>
   </div>
 </header>
@@ -724,8 +794,10 @@ const VIEWER_HTML: &str = r#"<!DOCTYPE html>
   const img = document.getElementById('screen-frame');
   const statusEl = document.getElementById('status');
   const overlayEl = document.getElementById('offline-overlay');
+  const audioBtn = document.getElementById('audio-toggle');
 
   let bearer = '', active = false, imageUrl = null;
+  let audioCtx = null, audioAbort = null, audioUnmuted = false, audioNextTime = 0;
   let commands = Promise.resolve();
   const heldKeys = new Map();
   function headers() { return bearer ? { Authorization: 'Bearer ' + bearer } : {}; }
@@ -744,6 +816,7 @@ const VIEWER_HTML: &str = r#"<!DOCTYPE html>
     document.getElementById('credential').value = '';
     if (active) return;
     active = true;
+    refreshAudioAvailability();
     try {
       while (active) {
         const response = await fetch('/frame', { headers: headers() });
@@ -787,7 +860,73 @@ const VIEWER_HTML: &str = r#"<!DOCTYPE html>
     } catch (error) { statusEl.textContent = error.message; return false; }
   }
   function sendButton(name) { postJson('/input/button', { name }); }
+  async function refreshAudioAvailability() {
+    if (!audioBtn) return;
+    try {
+      const resp = await fetch('/status', { headers: headers() });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      audioBtn.style.display = data.audio ? '' : 'none';
+    } catch (_) {}
+  }
+  function stopAudioPlayer() {
+    audioUnmuted = false;
+    if (audioAbort) { audioAbort.abort(); audioAbort = null; }
+    if (audioCtx) { try { audioCtx.close(); } catch (_) {} audioCtx = null; }
+    audioNextTime = 0;
+    if (audioBtn) audioBtn.textContent = 'Audio: Muted';
+  }
+  async function startAudioPlayer() {
+    if (!active || audioUnmuted) return;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) { statusEl.textContent = 'Web Audio API unavailable'; return; }
+    audioUnmuted = true;
+    if (audioBtn) audioBtn.textContent = 'Audio: On';
+    audioAbort = new AbortController();
+    audioCtx = new AudioCtx({ sampleRate: 48000 });
+    await audioCtx.resume();
+    audioNextTime = audioCtx.currentTime + 0.05;
+    let carry = new Uint8Array(0);
+    try {
+      const response = await fetch('/audio.bin', { headers: headers(), signal: audioAbort.signal });
+      if (!response.ok || !response.body) throw new Error('Audio stream failed (HTTP ' + response.status + ')');
+      const reader = response.body.getReader();
+      while (audioUnmuted && active) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const merged = new Uint8Array(carry.length + value.length);
+        merged.set(carry, 0);
+        merged.set(value, carry.length);
+        const aligned = merged.length - (merged.length % 4);
+        carry = merged.slice(aligned);
+        if (aligned === 0) continue;
+        const view = new DataView(merged.buffer, merged.byteOffset, aligned);
+        const frames = aligned / 4;
+        const buffer = audioCtx.createBuffer(2, frames, 48000);
+        const left = buffer.getChannelData(0);
+        const right = buffer.getChannelData(1);
+        for (let i = 0; i < frames; i++) {
+          left[i] = view.getInt16(i * 4, true) / 32768.0;
+          right[i] = view.getInt16(i * 4 + 2, true) / 32768.0;
+        }
+        const source = audioCtx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(audioCtx.destination);
+        const startAt = Math.max(audioCtx.currentTime + 0.01, audioNextTime);
+        source.start(startAt);
+        audioNextTime = startAt + buffer.duration;
+      }
+    } catch (error) {
+      if (error.name !== 'AbortError') statusEl.textContent = error.message;
+      stopAudioPlayer();
+    }
+  }
+  function toggleAudio() {
+    if (audioUnmuted) stopAudioPlayer();
+    else startAudioPlayer();
+  }
   async function stopStream() {
+    stopAudioPlayer();
     if (await postJson('/stop', {})) statusEl.textContent = 'Status: Shutdown requested';
     active = false; bearer = ''; setOfflineOverlay(false); img.removeAttribute('src');
     if (imageUrl) { URL.revokeObjectURL(imageUrl); imageUrl = null; }
@@ -912,5 +1051,102 @@ mod tests {
 
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn audio_endpoint_enforces_auth_flag_and_streams_s16le_pcm() {
+        use crate::access::test_support::{grant, PolicyFixture, DEVICE, TOKEN};
+        let fixture = PolicyFixture::new(vec![grant(
+            TOKEN,
+            vec![Permission::Debug, Permission::Connect],
+        )]);
+        let access = AccessControl::from_file(fixture.path.clone())
+            .await
+            .unwrap();
+        let state = WebViewerState::new(access, DEVICE.into(), 12345, false);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = create_viewer_router(state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let base = format!("http://{addr}");
+
+        // Reject unauthenticated and wrong-token requests.
+        assert_eq!(
+            client
+                .get(format!("{base}/audio.bin"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/audio.bin"))
+                .bearer_auth("wrong-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Disabled by default -> 404 even with valid bearer token.
+        assert_eq!(
+            client
+                .get(format!("{base}/audio.bin"))
+                .bearer_auth(TOKEN)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Enabled -> /status reports audio:true and /audio.bin streams octet-stream PCM.
+        state.set_audio_enabled(true);
+        let status: serde_json::Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/status"))
+                .bearer_auth(TOKEN)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["audio"], true);
+
+        let mut resp = client
+            .get(format!("{base}/audio.bin"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+        let pcm = vec![0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        state.audio_tx.send(pcm.clone()).unwrap();
+        let chunk = resp.chunk().await.unwrap().unwrap();
+        assert_eq!(chunk.as_ref(), pcm.as_slice());
+
+        state.trigger_stop();
+        server.abort();
+        let _ = server.await;
+        assert!(VIEWER_HTML.contains("audio-toggle"));
+        assert!(VIEWER_HTML.contains("/audio.bin"));
     }
 }

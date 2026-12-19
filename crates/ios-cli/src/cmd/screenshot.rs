@@ -36,6 +36,11 @@ pub struct ScreenshotCmd {
         help = "Literal loopback IP or localhost; the raw stream uses local host trust"
     )]
     pub host: String,
+    #[arg(
+        long,
+        help = "CoreDevice display unique ID to capture (defaults to the active built-in display)"
+    )]
+    pub display_unique_id: Option<String>,
 }
 
 impl ScreenshotCmd {
@@ -49,7 +54,8 @@ impl ScreenshotCmd {
         // Checked before the capture so a doomed shot costs nothing; stream mode
         // writes no file and is deliberately not guarded.
         crate::cmd::file::ensure_local_overwrite_allowed(Path::new(&self.output), self.force)?;
-        let (image, transport) = Box::pin(capture_screenshot(&udid)).await?;
+        let (image, transport) =
+            Box::pin(capture_screenshot(&udid, self.display_unique_id.as_deref())).await?;
         crate::cmd::file::write_local_bytes_atomic(
             Path::new(&self.output),
             &image.data,
@@ -75,8 +81,15 @@ impl ScreenshotCmd {
                 ios_core::redaction::diagnostic_id(&peer.to_string())
             ))?;
             let udid = udid.to_string();
+            let display_unique_id = self.display_unique_id.clone();
             tokio::spawn(async move {
-                if let Err(err) = Box::pin(serve_stream_client_on_large_stack(socket, udid)).await {
+                if let Err(err) = Box::pin(serve_stream_client_on_large_stack(
+                    socket,
+                    udid,
+                    display_unique_id,
+                ))
+                .await
+                {
                     let _ = crate::output::write_error_line(format_args!(
                         "screenshot stream client error: {}",
                         crate::output::error_message(&err)
@@ -87,11 +100,16 @@ impl ScreenshotCmd {
     }
 }
 
-async fn capture_screenshot(udid: &str) -> Result<(ScreenshotImage, &'static str)> {
+async fn capture_screenshot(
+    udid: &str,
+    display_unique_id: Option<&str>,
+) -> Result<(ScreenshotImage, &'static str)> {
     let version = probe_product_version(udid).await?;
     if version.major >= 17 {
         match Box::pin(connect_userspace_tunnel(udid)).await {
-            Ok(device) => match Box::pin(try_coredevice_screenshot(&device)).await {
+            Ok(device) => match Box::pin(try_coredevice_screenshot(&device, display_unique_id))
+                .await
+            {
                 Ok(image) => return Ok((ScreenshotImage::from_bytes(image.data), "coredevice")),
                 Err(error) if coredevice_fallback_allowed(&error) => {
                     // Screenshot is read-only, so falling back after a modern
@@ -192,6 +210,7 @@ fn dtx_fallback_allowed(error: &anyhow::Error) -> bool {
 
 async fn try_coredevice_screenshot(
     device: &ios_core::ConnectedDevice,
+    requested_display_unique_id: Option<&str>,
 ) -> Result<ios_core::screencapture::ScreenCaptureImage> {
     let (xpc, metadata) = device
         .connect_xpc_service_with_metadata(ios_core::screencapture::SERVICE_NAME)
@@ -201,8 +220,24 @@ async fn try_coredevice_screenshot(
         xpc,
         metadata.features,
     );
+    let resolved_display_unique_id = match requested_display_unique_id {
+        Some(id) => Some(id.to_string()),
+        None if service.supports_capture_screenshot() => {
+            match ios_core::screencapture::resolve_active_display_unique_id(device).await {
+                Ok(id) => id,
+                Err(error) => {
+                    tracing::debug!(
+                        error = %crate::output::error_message(&anyhow::Error::new(error)),
+                        "CoreDevice displayinfo lookup failed; defaulting screenshot display"
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     service
-        .capture_screenshot(None, "png")
+        .capture_screenshot(resolved_display_unique_id.as_deref(), "png")
         .await
         .map_err(|error| anyhow::Error::new(error).context("CoreDevice screenshot"))
 }
@@ -263,7 +298,11 @@ async fn take_legacy_screenshot(udid: &str) -> Result<ScreenshotImage> {
     Ok(Box::pin(client.take_screenshot()).await?)
 }
 
-async fn serve_stream_client_on_large_stack(socket: TcpStream, udid: String) -> Result<()> {
+async fn serve_stream_client_on_large_stack(
+    socket: TcpStream,
+    udid: String,
+    display_unique_id: Option<String>,
+) -> Result<()> {
     let handle = tokio::runtime::Handle::current();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let (abort_tx, mut abort_rx) = tokio::sync::oneshot::channel::<()>();
@@ -272,7 +311,11 @@ async fn serve_stream_client_on_large_stack(socket: TcpStream, udid: String) -> 
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             let result = handle.block_on(async move {
-                let client = Box::pin(serve_stream_client(socket, &udid));
+                let client = Box::pin(serve_stream_client(
+                    socket,
+                    &udid,
+                    display_unique_id.as_deref(),
+                ));
                 tokio::select! {
                     biased;
                     _ = &mut abort_rx => Ok(()),
@@ -287,13 +330,17 @@ async fn serve_stream_client_on_large_stack(socket: TcpStream, udid: String) -> 
         .map_err(|_| anyhow::anyhow!("screenshot stream worker thread terminated unexpectedly"))?
 }
 
-async fn serve_stream_client(mut socket: TcpStream, udid: &str) -> Result<()> {
+async fn serve_stream_client(
+    mut socket: TcpStream,
+    udid: &str,
+    display_unique_id: Option<&str>,
+) -> Result<()> {
     socket
         .write_all(stream_response_header().as_bytes())
         .await?;
 
     loop {
-        let (frame, _) = Box::pin(capture_screenshot(udid)).await?;
+        let (frame, _) = Box::pin(capture_screenshot(udid, display_unique_id)).await?;
         let multipart = encode_multipart_frame(&frame);
         socket.write_all(&multipart).await?;
         socket.flush().await?;
@@ -404,6 +451,20 @@ mod tests {
         let cmd = TestCli::parse_from(["screenshot", "--stream", "--port", "4444"]);
         assert!(cmd.command.stream);
         assert_eq!(cmd.command.port, 4444);
+        assert_eq!(cmd.command.display_unique_id, None);
+    }
+
+    #[test]
+    fn parses_screenshot_display_unique_id_flag() {
+        let cmd = TestCli::parse_from([
+            "screenshot",
+            "--display-unique-id",
+            "00000000-1111-2222-3333-444444444444",
+        ]);
+        assert_eq!(
+            cmd.command.display_unique_id.as_deref(),
+            Some("00000000-1111-2222-3333-444444444444")
+        );
     }
 
     #[test]

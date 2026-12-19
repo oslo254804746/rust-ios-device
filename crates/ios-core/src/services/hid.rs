@@ -28,12 +28,53 @@ pub const INDIGO_SERVICE_NAME: &str = "com.apple.coredevice.hid.indigo";
 pub const UNIVERSAL_SERVICE_NAME: &str = "com.apple.coredevice.hid.universalhidservice";
 /// Feature used by Indigo button events.
 pub const BUTTON_FEATURE: &str = "com.apple.coredevice.feature.remote.hid.button";
+/// Feature used by Indigo digitizer (touch and edge-swipe) events.
+pub const DIGITIZER_FEATURE: &str = "com.apple.coredevice.feature.remote.hid.digitizer";
+/// Feature used by Indigo vendor-defined virtualization events.
+pub const VENDOR_DEFINED_FEATURE: &str = "com.apple.coredevice.feature.remote.hid.vendordefined";
 /// Feature used by universal HID reports and virtual services.
 pub const UNIVERSAL_FEATURE: &str = "com.apple.coredevice.feature.remote.universalhidservice";
 
 const BUTTON_MESSAGE_TYPE: &str = "IndigoButtonEvent";
+const DIGITIZER_MESSAGE_TYPE: &str = "IndigoDigitizerEvent";
+const VENDOR_DEFINED_MESSAGE_TYPE: &str = "IndigoVendorDefinedEvent";
 const UNIVERSAL_MESSAGE_TYPE: &str = "Request";
 const SIDE_CHANNEL_REPORT_LIMIT: usize = 4 * 1024;
+/// HID usage `(usage_page, usage_code)` for the Action button.
+pub const BUTTON_ACTION_USAGE: (u64, u64) = (0x0b, 0x2d);
+/// HID usage `(usage_page, usage_code)` for the Camera Control button.
+pub const BUTTON_CAMERA_CONTROL_USAGE: (u64, u64) = (0xff00, 0x66);
+/// HID usage `(usage_page, usage_code)` for the stateful ring/silent switch.
+pub const MUTE_SWITCH_USAGE: (u64, u64) = (0x0b, 0x2e);
+/// Universal HID `_ServiceID` hosting Apple Virtualization controls.
+pub const VIRTUALIZATION_SERVICE_ID: u64 = 0x500;
+/// Vendor-defined HID usage page for Apple Virtualization controls.
+pub const VIRTUALIZATION_USAGE_PAGE: u64 = 0xff61;
+/// Vendor-defined HID usage code for Apple Virtualization controls.
+pub const VIRTUALIZATION_USAGE: u64 = 0x5b;
+/// Grace period kept after sending the unstick report to
+/// [`VIRTUALIZATION_SERVICE_ID`] before closing the Universal HID connection.
+pub const VIRTUALIZATION_CLOSE_GRACE: Duration = Duration::from_millis(250);
+/// Empty virtualization report sent to [`VIRTUALIZATION_SERVICE_ID`] to unstick
+/// a foldable's orientation picker after a reboot.
+pub const EMPTY_VIRTUALIZATION_REPORT: [u8; 6] = [0x81, 0x61, 0xff, 0x5b, 0x00, 0x00];
+/// Closed foldable hinge angle in degrees.
+pub const HINGE_CLOSED_DEGREES: f64 = 0.0;
+/// Half-open foldable hinge angle in degrees.
+pub const HINGE_HALF_OPEN_DEGREES: f64 = 130.0;
+/// Fully open flat foldable hinge angle in degrees.
+pub const HINGE_OPEN_FLAT_DEGREES: f64 = 180.0;
+const VIRTUALIZATION_PROVIDER: &str = "com.apple.Virtualization.VirtualMachines";
+const HINGE_CONTROL: &str = "hinge-slider-control";
+const ORIENTATION_CONTROL: &str = "orientation-picker-control";
+const VIRTUALIZATION_HEADER: [u8; 8] = [0xd3, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x81];
+const VIRTUALIZATION_KEY: u8 = 0x08;
+const VIRTUALIZATION_STRING: u8 = 0x09;
+const VIRTUALIZATION_DOUBLE: u8 = 0x04;
+const VIRTUALIZATION_LAST: u8 = 0x80;
+const VIRTUALIZATION_DOUBLE_HEADER: u8 = 0x3f;
+const COVER_DISPLAY_MAX_ANGLE: f64 = 90.0;
+const INNER_DISPLAY_MIN_ANGLE: f64 = 130.0;
 /// HID reports are deliberately rate limited.  This is a protocol guard, not
 /// a timing guarantee: callers should still use an absolute operation
 /// deadline around a sequence of reports.
@@ -136,6 +177,398 @@ impl fmt::Display for ButtonState {
     }
 }
 
+/// Hardware buttons supported by Indigo button events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NamedButton {
+    Home,
+    Lock,
+    VolumeUp,
+    VolumeDown,
+    Siri,
+    Action,
+    CameraControl,
+}
+
+impl NamedButton {
+    /// Returns the HID `(usage_page, usage_code)` pair for this button.
+    pub const fn usage(self) -> (u64, u64) {
+        match self {
+            Self::Home => (0x0c, 0x40),
+            Self::Lock => (0x0c, 0x30),
+            Self::VolumeUp => (0x0c, 0xe9),
+            Self::VolumeDown => (0x0c, 0xea),
+            Self::Siri => (0x0c, 0xcf),
+            Self::Action => BUTTON_ACTION_USAGE,
+            Self::CameraControl => BUTTON_CAMERA_CONTROL_USAGE,
+        }
+    }
+
+    /// Returns the default press hold duration for this button.
+    pub const fn default_hold(self) -> Duration {
+        match self {
+            Self::Home | Self::Lock => Duration::from_millis(50),
+            Self::VolumeUp | Self::VolumeDown => Duration::from_millis(100),
+            Self::Siri | Self::Action => Duration::from_millis(1000),
+            Self::CameraControl => Duration::from_millis(250),
+        }
+    }
+
+    /// Returns the canonical CLI name for this button.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Lock => "lock",
+            Self::VolumeUp => "volume-up",
+            Self::VolumeDown => "volume-down",
+            Self::Siri => "siri",
+            Self::Action => "action",
+            Self::CameraControl => "camera-control",
+        }
+    }
+}
+
+impl FromStr for NamedButton {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "home" => Ok(Self::Home),
+            "lock" => Ok(Self::Lock),
+            "volume-up" | "volume_up" | "volumeup" => Ok(Self::VolumeUp),
+            "volume-down" | "volume_down" | "volumedown" => Ok(Self::VolumeDown),
+            "siri" => Ok(Self::Siri),
+            "action" => Ok(Self::Action),
+            "camera-control" | "camera_control" | "cameracontrol" => Ok(Self::CameraControl),
+            _ => Err(format!(
+                "unknown button {value:?}; expected one of home, lock, volume-up, volume-down, siri, action, camera-control"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for NamedButton {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Position of the stateful ring/silent switch encoded by `IndigoButtonEvent.payload.state`.
+///
+/// The position only holds while the Indigo connection stays open; closing it
+/// hands the ringer back to the physical switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u64)]
+pub enum MuteSwitchState {
+    Ring = 1,
+    Silent = 2,
+}
+
+impl MuteSwitchState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ring => "ring",
+            Self::Silent => "silent",
+        }
+    }
+}
+
+impl FromStr for MuteSwitchState {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "ring" => Ok(Self::Ring),
+            "silent" => Ok(Self::Silent),
+            _ => Err(format!(
+                "mute switch state must be ring or silent; got {value:?}"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for MuteSwitchState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Contact lifecycle phase encoded by `IndigoDigitizerEvent.payload.eventType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u64)]
+pub enum DigitizerEventType {
+    Began = 0,
+    Moved = 1,
+    Ended = 2,
+}
+
+/// Screen edge encoded by `IndigoDigitizerEvent.payload.edge` in the panel's
+/// native unrotated orientation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u64)]
+pub enum SwipeEdge {
+    #[default]
+    None = 0,
+    Top = 1,
+    Left = 2,
+    Bottom = 3,
+    Right = 4,
+}
+
+impl SwipeEdge {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Top => "top",
+            Self::Left => "left",
+            Self::Bottom => "bottom",
+            Self::Right => "right",
+        }
+    }
+}
+
+impl FromStr for SwipeEdge {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "top" => Ok(Self::Top),
+            "left" => Ok(Self::Left),
+            "bottom" => Ok(Self::Bottom),
+            "right" => Ok(Self::Right),
+            _ => Err(format!(
+                "swipe edge must be none, top, left, bottom, or right; got {value:?}"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for SwipeEdge {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Preset angles for a foldable device's hinge control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HingePreset {
+    Close,
+    HalfOpen,
+    Open,
+}
+
+impl HingePreset {
+    pub const fn degrees(self) -> f64 {
+        match self {
+            Self::Close => HINGE_CLOSED_DEGREES,
+            Self::HalfOpen => HINGE_HALF_OPEN_DEGREES,
+            Self::Open => HINGE_OPEN_FLAT_DEGREES,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Close => "close",
+            Self::HalfOpen => "halfopen",
+            Self::Open => "open",
+        }
+    }
+}
+
+impl FromStr for HingePreset {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "close" | "closed" => Ok(Self::Close),
+            "halfopen" | "half-open" | "half_open" => Ok(Self::HalfOpen),
+            "open" | "openflat" | "open-flat" => Ok(Self::Open),
+            _ => Err(format!(
+                "hinge preset must be close, halfopen, or open; got {value:?}"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for HingePreset {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Target orientation sent to a foldable's `orientation-picker-control`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FoldableOrientation {
+    Portrait,
+    LandscapeLeft,
+    PortraitUpsideDown,
+    LandscapeRight,
+}
+
+impl FoldableOrientation {
+    /// Returns the exact enum value accepted by `orientation-picker-control`.
+    pub const fn as_picker_str(self) -> &'static str {
+        match self {
+            Self::Portrait => "portrait",
+            Self::LandscapeLeft => "landscape-left",
+            Self::PortraitUpsideDown => "pud",
+            Self::LandscapeRight => "landscape-right",
+        }
+    }
+}
+
+impl FromStr for FoldableOrientation {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "portrait" => Ok(Self::Portrait),
+            "landscape-left" | "landscapeleft" => Ok(Self::LandscapeLeft),
+            "portrait-upside-down" | "portraitupsidedown" | "pud" => Ok(Self::PortraitUpsideDown),
+            "landscape-right" | "landscaperight" => Ok(Self::LandscapeRight),
+            _ => Err(format!(
+                "orientation must be portrait, landscape-left, portrait-upside-down, or landscape-right; got {value:?}"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for FoldableOrientation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_picker_str())
+    }
+}
+
+/// Display panel metadata used by [`hinge_angle_in_use`] without coupling the
+/// `hid` feature to `deviceinfo`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayPanelState {
+    pub is_built_in: bool,
+    pub active: Option<bool>,
+    pub backlight_state: Option<String>,
+    pub area: f64,
+}
+
+/// Extract [`DisplayPanelState`] entries from a `getdisplayinfo` XPC dictionary.
+pub fn display_panel_states_from_info(info: &XpcValue) -> Vec<DisplayPanelState> {
+    let Some(displays) = info
+        .as_dict()
+        .and_then(|dict| dict.get("displays"))
+        .and_then(|value| match value {
+            XpcValue::Array(items) => Some(items.as_slice()),
+            _ => None,
+        })
+    else {
+        return Vec::new();
+    };
+    displays
+        .iter()
+        .filter_map(XpcValue::as_dict)
+        .map(|display| {
+            let external = matches!(display.get("external"), Some(XpcValue::Bool(true)));
+            let active = match display.get("active") {
+                Some(XpcValue::Bool(value)) => Some(*value),
+                _ => None,
+            };
+            let backlight_state = display
+                .get("backlightState")
+                .and_then(XpcValue::as_str)
+                .map(str::to_owned);
+            let area = display_area_from_dict(display);
+            DisplayPanelState {
+                is_built_in: !external,
+                active,
+                backlight_state,
+                area,
+            }
+        })
+        .collect()
+}
+
+fn display_area_from_dict(display: &IndexMap<String, XpcValue>) -> f64 {
+    let Some(XpcValue::Array(bounds)) = display.get("bounds") else {
+        return 0.0;
+    };
+    if bounds.len() != 2 {
+        return 0.0;
+    }
+    let XpcValue::Array(size) = &bounds[1] else {
+        return 0.0;
+    };
+    if size.len() != 2 {
+        return 0.0;
+    }
+    xpc_number(&size[0]) * xpc_number(&size[1])
+}
+
+fn xpc_number(value: &XpcValue) -> f64 {
+    match value {
+        XpcValue::Double(v) => *v,
+        XpcValue::Int64(v) => *v as f64,
+        XpcValue::Uint64(v) => *v as f64,
+        _ => 0.0,
+    }
+}
+
+/// Returns whether the display list describes a foldable device (more than one
+/// built-in panel).
+pub fn is_foldable_from_panels(displays: &[DisplayPanelState]) -> bool {
+    displays.iter().filter(|d| d.is_built_in).count() > 1
+}
+
+/// Returns whether the larger built-in (inner) display of a foldable is
+/// currently in use, matching `go-ios/ios/hid/orientation.go`.
+///
+/// A lit backlight (`"activeOn"`) outranks `active == true` because a dark
+/// inner display can remain marked active while the cover panel is lit.
+pub fn inner_display_in_use(displays: &[DisplayPanelState]) -> bool {
+    let mut in_use_area = 0.0f64;
+    let mut largest = 0.0f64;
+    let mut best = 0u8;
+    for display in displays {
+        if !display.is_built_in {
+            continue;
+        }
+        if display.area > largest {
+            largest = display.area;
+        }
+        let mut rank = 0u8;
+        if display.backlight_state.as_deref() == Some("activeOn") {
+            rank += 2;
+        }
+        if display.active == Some(true) {
+            rank += 1;
+        }
+        if rank > best {
+            in_use_area = display.area;
+            best = rank;
+        }
+    }
+    in_use_area > 0.0 && in_use_area == largest
+}
+
+/// Returns the hinge angle the device goes by, reconciled with the built-in
+/// display currently in use, matching `go-ios/ios/hid/orientation.go`.
+pub fn hinge_angle_in_use(read_deg: f64, displays: &[DisplayPanelState]) -> f64 {
+    hinge_angle_in_use_checked(read_deg, displays).0
+}
+
+/// Like [`hinge_angle_in_use`], also returning whether the clamped sensor read
+/// fit the built-in display currently in use.
+pub fn hinge_angle_in_use_checked(read_deg: f64, displays: &[DisplayPanelState]) -> (f64, bool) {
+    let clamped = read_deg.clamp(HINGE_CLOSED_DEGREES, HINGE_OPEN_FLAT_DEGREES);
+    let inner = inner_display_in_use(displays);
+    if (inner && clamped > COVER_DISPLAY_MAX_ANGLE) || (!inner && clamped < INNER_DISPLAY_MIN_ANGLE)
+    {
+        return (clamped, true);
+    }
+    if inner {
+        (HINGE_OPEN_FLAT_DEGREES, false)
+    } else {
+        (HINGE_CLOSED_DEGREES, false)
+    }
+}
+
 /// Touch transition.  CoreDevice's report has only contact/release state;
 /// move is consequently encoded with the same `0xc2` state as down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,9 +604,10 @@ impl FromStr for TouchPhase {
     }
 }
 
-/// A normalized screen coordinate.  The universal touchscreen report stores
-/// each axis as an unsigned 16-bit value, so 0.0 and 1.0 map exactly to 0 and
-/// 65535.  NaN, infinities, and values outside the display are rejected.
+/// A normalized screen coordinate in the panel's native unrotated orientation.
+/// The universal touchscreen report stores each axis as an unsigned 16-bit value,
+/// so 0.0 and 1.0 map exactly to 0 and 65535. NaN, infinities, and values
+/// outside the display are rejected.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TouchCoordinate {
     pub x: f64,
@@ -582,6 +1016,18 @@ impl IndigoHidServiceClient {
         })
     }
 
+    pub fn supports_digitizer(&self) -> bool {
+        self.service_features.as_deref().map_or(true, |items| {
+            items.is_empty() || items.iter().any(|item| item == DIGITIZER_FEATURE)
+        })
+    }
+
+    pub fn supports_vendor_defined(&self) -> bool {
+        self.service_features.as_deref().map_or(true, |items| {
+            items.is_empty() || items.iter().any(|item| item == VENDOR_DEFINED_FEATURE)
+        })
+    }
+
     pub async fn send_button(
         &mut self,
         usage_page: u16,
@@ -596,6 +1042,224 @@ impl IndigoHidServiceClient {
         let request = build_button_request(usage_page, usage_code, state);
         // pmd3 deliberately uses send_request here: Indigo button events are
         // one-way and waiting for a synthetic reply can deadlock older daemons.
+        self.client.send(request).await?;
+        self.last_send = Some(tokio::time::Instant::now());
+        Ok(())
+    }
+
+    /// Move the stateful ring/silent switch to `state` for the lifetime of this
+    /// Indigo connection. Call [`Self::close`] after the caller stops holding it.
+    pub async fn set_mute_switch(&mut self, state: MuteSwitchState) -> Result<(), HidError> {
+        ensure_common(
+            self.envelope_mode,
+            self.service_features.as_deref(),
+            BUTTON_FEATURE,
+        )?;
+        let request = build_mute_switch_request(state);
+        self.client.send(request).await?;
+        self.last_send = Some(tokio::time::Instant::now());
+        Ok(())
+    }
+
+    /// Send one `IndigoDigitizerEvent` with normalized coordinates in the
+    /// panel's native unrotated orientation.
+    pub async fn send_digitizer_event(
+        &mut self,
+        event_type: DigitizerEventType,
+        point_one: TouchCoordinate,
+        point_two: Option<TouchCoordinate>,
+        edge: SwipeEdge,
+        display_id: u64,
+    ) -> Result<(), HidError> {
+        ensure_common(
+            self.envelope_mode,
+            self.service_features.as_deref(),
+            DIGITIZER_FEATURE,
+        )?;
+        let request =
+            build_digitizer_event_request(event_type, point_one, point_two, edge, display_id)?;
+        self.client.send(request).await?;
+        self.last_send = Some(tokio::time::Instant::now());
+        Ok(())
+    }
+
+    /// Tap a normalized coordinate (in the panel's native unrotated orientation)
+    /// over `IndigoDigitizerEvent`.
+    pub async fn indigo_tap(
+        &mut self,
+        point: TouchCoordinate,
+        hold: Duration,
+        display_id: u64,
+    ) -> Result<(), HidError> {
+        validate_touch_coordinate(point)?;
+        self.send_digitizer_event(
+            DigitizerEventType::Began,
+            point,
+            None,
+            SwipeEdge::None,
+            display_id,
+        )
+        .await?;
+        if !hold.is_zero() {
+            tokio::time::sleep(hold).await;
+        }
+        self.send_digitizer_event(
+            DigitizerEventType::Ended,
+            point,
+            None,
+            SwipeEdge::None,
+            display_id,
+        )
+        .await
+    }
+
+    /// Swipe between two normalized coordinates (in the panel's native unrotated
+    /// orientation) over `IndigoDigitizerEvent`, optionally tagging an edge for
+    /// system gestures.
+    pub async fn indigo_swipe(
+        &mut self,
+        start: TouchCoordinate,
+        end: TouchCoordinate,
+        duration: Duration,
+        steps: usize,
+        edge: SwipeEdge,
+        display_id: u64,
+    ) -> Result<(), HidError> {
+        validate_touch_coordinate(start)?;
+        validate_touch_coordinate(end)?;
+        if steps == 0 || steps > MAX_TOUCH_REPORTS {
+            return Err(HidError::Protocol(format!(
+                "indigo swipe steps must be in 1..={MAX_TOUCH_REPORTS}, got {steps}"
+            )));
+        }
+        let step_delay = duration / steps as u32;
+        for step in 0..=steps {
+            let point = if step == 0 {
+                start
+            } else if step == steps {
+                end
+            } else {
+                interpolate_coordinate(start, end, step as f64 / steps as f64)?
+            };
+            if step > 0 && !step_delay.is_zero() {
+                tokio::time::sleep(step_delay).await;
+            }
+            let event_type = if step == 0 {
+                DigitizerEventType::Began
+            } else {
+                DigitizerEventType::Moved
+            };
+            self.send_digitizer_event(event_type, point, None, edge, display_id)
+                .await?;
+        }
+        self.send_digitizer_event(DigitizerEventType::Ended, end, None, edge, display_id)
+            .await
+    }
+
+    /// Perform an edge-initiated swipe over `IndigoDigitizerEvent`.
+    pub async fn edge_swipe(
+        &mut self,
+        edge: SwipeEdge,
+        start: TouchCoordinate,
+        end: TouchCoordinate,
+        duration: Duration,
+        display_id: u64,
+    ) -> Result<(), HidError> {
+        self.indigo_swipe(start, end, duration, 20, edge, display_id)
+            .await
+    }
+
+    /// Perform a two-finger pinch/zoom centered on `center` (in the panel's
+    /// native unrotated orientation) over `IndigoDigitizerEvent`.
+    pub async fn indigo_pinch(
+        &mut self,
+        center: TouchCoordinate,
+        start_radius: f64,
+        end_radius: f64,
+        duration: Duration,
+        steps: usize,
+        display_id: u64,
+    ) -> Result<(), HidError> {
+        validate_touch_coordinate(center)?;
+        if !start_radius.is_finite()
+            || !end_radius.is_finite()
+            || start_radius < 0.0
+            || end_radius < 0.0
+        {
+            return Err(HidError::Protocol(
+                "pinch radii must be finite non-negative values".into(),
+            ));
+        }
+        if steps == 0 || steps > MAX_TOUCH_REPORTS {
+            return Err(HidError::Protocol(format!(
+                "indigo pinch steps must be in 1..={MAX_TOUCH_REPORTS}, got {steps}"
+            )));
+        }
+        let (start_one, start_two) = pinch_points(center, start_radius)?;
+        let (end_one, end_two) = pinch_points(center, end_radius)?;
+        let step_delay = duration / steps as u32;
+        for step in 0..=steps {
+            let (point_one, point_two) = if step == 0 {
+                (start_one, start_two)
+            } else if step == steps {
+                (end_one, end_two)
+            } else {
+                let radius =
+                    start_radius + (end_radius - start_radius) * (step as f64 / steps as f64);
+                pinch_points(center, radius)?
+            };
+            if step > 0 && !step_delay.is_zero() {
+                tokio::time::sleep(step_delay).await;
+            }
+            let event_type = if step == 0 {
+                DigitizerEventType::Began
+            } else {
+                DigitizerEventType::Moved
+            };
+            self.send_digitizer_event(
+                event_type,
+                point_one,
+                Some(point_two),
+                SwipeEdge::None,
+                display_id,
+            )
+            .await?;
+        }
+        self.send_digitizer_event(
+            DigitizerEventType::Ended,
+            end_one,
+            Some(end_two),
+            SwipeEdge::None,
+            display_id,
+        )
+        .await
+    }
+
+    /// Set a foldable device's hinge angle in degrees (`0.0..=180.0`) via
+    /// Apple Virtualization vendor-defined HID events.
+    pub async fn set_hinge_angle(&mut self, degrees: f64) -> Result<(), HidError> {
+        ensure_common(
+            self.envelope_mode,
+            self.service_features.as_deref(),
+            VENDOR_DEFINED_FEATURE,
+        )?;
+        let request = build_hinge_angle_request(degrees)?;
+        self.client.send(request).await?;
+        self.last_send = Some(tokio::time::Instant::now());
+        Ok(())
+    }
+
+    /// Set a foldable device's orientation via `orientation-picker-control`.
+    pub async fn set_foldable_orientation(
+        &mut self,
+        orientation: FoldableOrientation,
+    ) -> Result<(), HidError> {
+        ensure_common(
+            self.envelope_mode,
+            self.service_features.as_deref(),
+            VENDOR_DEFINED_FEATURE,
+        )?;
+        let request = build_foldable_orientation_request(orientation);
         self.client.send(request).await?;
         self.last_send = Some(tokio::time::Instant::now());
         Ok(())
@@ -684,6 +1348,88 @@ impl UniversalHidServiceClient {
     /// Upstream-compatible spelling for [`Self::list_services`].
     pub async fn list_connected_services(&mut self) -> Result<XpcValue, HidError> {
         self.list_services().await
+    }
+
+    /// Return the `_ServiceID` of the touchscreen matching `display_unique_id`
+    /// (`displayUUID` in `listconnectedservices`), falling back to
+    /// [`DEFAULT_TOUCHSCREEN_SERVICE_ID`] when no match is present or when
+    /// `display_unique_id` is `None`.
+    pub async fn touchscreen_service_id(
+        &mut self,
+        display_unique_id: Option<&str>,
+    ) -> Result<u64, HidError> {
+        let Some(unique_id) = display_unique_id else {
+            return Ok(DEFAULT_TOUCHSCREEN_SERVICE_ID);
+        };
+        let response = self.list_services().await?;
+        Ok(find_touchscreen_service_id(&response, unique_id))
+    }
+
+    /// Interpolate up to [`MAX_TOUCH_CONTACTS`] simultaneous normalized finger
+    /// tracks (in the panel's native unrotated orientation) on `service_id`.
+    ///
+    /// With `steps == 0`, fingers are held stationary for `duration` (multi-tap).
+    pub async fn multi_drag(
+        &mut self,
+        tracks: &[Vec<TouchCoordinate>],
+        duration: Duration,
+        steps: usize,
+        service_id: u64,
+    ) -> Result<(), HidError> {
+        if tracks.is_empty() || tracks.len() > MAX_TOUCH_CONTACTS {
+            return Err(HidError::Protocol(format!(
+                "multi_drag requires 1..={MAX_TOUCH_CONTACTS} tracks, got {}",
+                tracks.len()
+            )));
+        }
+        if steps > MAX_TOUCH_REPORTS {
+            return Err(HidError::Protocol(format!(
+                "multi_drag steps must be in 0..={MAX_TOUCH_REPORTS}, got {steps}"
+            )));
+        }
+        for track in tracks {
+            if track.is_empty() {
+                return Err(HidError::Protocol(
+                    "multi_drag tracks must contain at least one coordinate".into(),
+                ));
+            }
+            for coord in track {
+                validate_touch_coordinate(*coord)?;
+            }
+        }
+        let down = sample_tracks_frame(tracks, 0.0, TouchPhase::Down)?;
+        self.send_multitouch(&down, service_id, None).await?;
+        if steps == 0 {
+            if !duration.is_zero() {
+                tokio::time::sleep(duration).await;
+            }
+        } else {
+            let step_delay = duration / steps as u32;
+            for step in 1..=steps {
+                if !step_delay.is_zero() {
+                    tokio::time::sleep(step_delay).await;
+                }
+                let frame =
+                    sample_tracks_frame(tracks, step as f64 / steps as f64, TouchPhase::Move)?;
+                self.send_multitouch(&frame, service_id, None).await?;
+            }
+        }
+        let up = sample_tracks_frame(tracks, 1.0, TouchPhase::Up)?;
+        self.send_multitouch(&up, service_id, None).await
+    }
+
+    /// Send the empty Apple Virtualization report to [`VIRTUALIZATION_SERVICE_ID`]
+    /// to unstick a foldable's orientation picker after a reboot.
+    ///
+    /// Callers closing the connection immediately afterward should sleep for
+    /// [`VIRTUALIZATION_CLOSE_GRACE`] first so `dtuhidd` does not drop the
+    /// one-way report.
+    pub async fn send_unstick_virtualization_report(&mut self) -> Result<(), HidError> {
+        self.send_report(
+            VIRTUALIZATION_SERVICE_ID,
+            Bytes::from_static(&EMPTY_VIRTUALIZATION_REPORT),
+        )
+        .await
     }
 
     pub async fn send_report(&mut self, service_id: u64, report: Bytes) -> Result<(), HidError> {
@@ -891,6 +1637,258 @@ fn build_button_request(usage_page: u16, usage_code: u16, state: ButtonState) ->
         ),
         ("featureIdentifier", XpcValue::String(BUTTON_FEATURE.into())),
     ])
+}
+
+fn build_mute_switch_request(state: MuteSwitchState) -> XpcValue {
+    dict([
+        ("messageType", XpcValue::String(BUTTON_MESSAGE_TYPE.into())),
+        (
+            "payload",
+            dict([
+                ("state", XpcValue::Uint64(state as u64)),
+                ("usagePage", XpcValue::Uint64(MUTE_SWITCH_USAGE.0)),
+                ("usageCode", XpcValue::Uint64(MUTE_SWITCH_USAGE.1)),
+            ]),
+        ),
+        ("featureIdentifier", XpcValue::String(BUTTON_FEATURE.into())),
+    ])
+}
+
+fn validate_touch_coordinate(coord: TouchCoordinate) -> Result<(), HidError> {
+    if !coord.x.is_finite()
+        || !coord.y.is_finite()
+        || !(0.0..=1.0).contains(&coord.x)
+        || !(0.0..=1.0).contains(&coord.y)
+    {
+        return Err(HidError::Protocol(
+            "touch coordinates must be finite normalized values in 0.0..=1.0".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn interpolate_coordinate(
+    start: TouchCoordinate,
+    end: TouchCoordinate,
+    t: f64,
+) -> Result<TouchCoordinate, HidError> {
+    TouchCoordinate::new(
+        (start.x + (end.x - start.x) * t).clamp(0.0, 1.0),
+        (start.y + (end.y - start.y) * t).clamp(0.0, 1.0),
+    )
+}
+
+fn pinch_points(
+    center: TouchCoordinate,
+    radius: f64,
+) -> Result<(TouchCoordinate, TouchCoordinate), HidError> {
+    let one = TouchCoordinate::new(center.x - radius, center.y)?;
+    let two = TouchCoordinate::new(center.x + radius, center.y)?;
+    Ok((one, two))
+}
+
+fn sample_track(track: &[TouchCoordinate], t: f64) -> Result<TouchCoordinate, HidError> {
+    if track.len() == 1 || t <= 0.0 {
+        return Ok(track[0]);
+    }
+    let seg_count = track.len() - 1;
+    if t >= 1.0 {
+        return Ok(track[seg_count]);
+    }
+    let scaled = t * seg_count as f64;
+    let index = (scaled.floor() as usize).min(seg_count - 1);
+    let local_t = scaled - index as f64;
+    interpolate_coordinate(track[index], track[index + 1], local_t)
+}
+
+fn sample_tracks_frame(
+    tracks: &[Vec<TouchCoordinate>],
+    t: f64,
+    phase: TouchPhase,
+) -> Result<Vec<MultiTouchPoint>, HidError> {
+    tracks
+        .iter()
+        .enumerate()
+        .map(|(identity, track)| {
+            let coordinate = sample_track(track, t)?;
+            Ok(MultiTouchPoint::new(identity as u8, phase, coordinate))
+        })
+        .collect()
+}
+
+fn build_digitizer_event_request(
+    event_type: DigitizerEventType,
+    point_one: TouchCoordinate,
+    point_two: Option<TouchCoordinate>,
+    edge: SwipeEdge,
+    display_id: u64,
+) -> Result<XpcValue, HidError> {
+    validate_touch_coordinate(point_one)?;
+    let mut payload = IndexMap::new();
+    payload.insert(
+        "pointOne".to_string(),
+        dict([
+            ("x", XpcValue::Double(point_one.x)),
+            ("y", XpcValue::Double(point_one.y)),
+        ]),
+    );
+    if let Some(second) = point_two {
+        validate_touch_coordinate(second)?;
+        payload.insert(
+            "pointTwo".to_string(),
+            dict([
+                ("x", XpcValue::Double(second.x)),
+                ("y", XpcValue::Double(second.y)),
+            ]),
+        );
+    }
+    payload.insert("eventType".to_string(), XpcValue::Uint64(event_type as u64));
+    payload.insert("edge".to_string(), XpcValue::Uint64(edge as u64));
+    payload.insert("target".to_string(), XpcValue::Uint64(display_id));
+
+    Ok(dict([
+        (
+            "featureIdentifier",
+            XpcValue::String(DIGITIZER_FEATURE.into()),
+        ),
+        (
+            "messageType",
+            XpcValue::String(DIGITIZER_MESSAGE_TYPE.into()),
+        ),
+        ("payload", XpcValue::Dictionary(payload)),
+    ]))
+}
+
+fn find_touchscreen_service_id(response: &XpcValue, display_unique_id: &str) -> u64 {
+    if let Some(services) = response
+        .as_dict()
+        .and_then(|dict| dict.get("connectedServices"))
+        .and_then(|value| match value {
+            XpcValue::Array(items) => Some(items.as_slice()),
+            _ => None,
+        })
+    {
+        for service in services {
+            let Some(dict) = service.as_dict() else {
+                continue;
+            };
+            let matches_uuid = dict
+                .get("displayUUID")
+                .and_then(XpcValue::as_str)
+                .is_some_and(|uuid| uuid == display_unique_id);
+            if !matches_uuid {
+                continue;
+            }
+            match dict.get("_ServiceID") {
+                Some(XpcValue::Uint64(id)) => return *id,
+                Some(XpcValue::Int64(id)) if *id >= 0 => return *id as u64,
+                _ => continue,
+            }
+        }
+    }
+    DEFAULT_TOUCHSCREEN_SERVICE_ID
+}
+
+enum VirtualizationValue<'a> {
+    Double(f64),
+    String(&'a str),
+}
+
+fn encode_virtualization_control(
+    control: &str,
+    kind: &str,
+    value: VirtualizationValue<'_>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(&VIRTUALIZATION_HEADER);
+    append_virtualization_string(&mut out, VIRTUALIZATION_KEY, "provider");
+    append_virtualization_string(&mut out, VIRTUALIZATION_STRING, VIRTUALIZATION_PROVIDER);
+    append_virtualization_string(&mut out, VIRTUALIZATION_KEY, "source");
+    append_virtualization_string(&mut out, VIRTUALIZATION_STRING, control);
+    append_virtualization_string(&mut out, VIRTUALIZATION_KEY, "type");
+    append_virtualization_string(&mut out, VIRTUALIZATION_STRING, kind);
+    append_virtualization_string(&mut out, VIRTUALIZATION_KEY, "value");
+    match value {
+        VirtualizationValue::String(text) => {
+            append_virtualization_string(
+                &mut out,
+                VIRTUALIZATION_STRING | VIRTUALIZATION_LAST,
+                text,
+            );
+        }
+        VirtualizationValue::Double(number) => {
+            out.extend_from_slice(&[
+                VIRTUALIZATION_DOUBLE_HEADER,
+                0x00,
+                0x00,
+                VIRTUALIZATION_DOUBLE | VIRTUALIZATION_LAST,
+            ]);
+            out.extend_from_slice(&number.to_bits().to_le_bytes());
+        }
+    }
+    out
+}
+
+fn append_virtualization_string(out: &mut Vec<u8>, typ: u8, text: &str) {
+    let extra_nul = usize::from((typ & !VIRTUALIZATION_LAST) == VIRTUALIZATION_KEY);
+    let len = text.len() + extra_nul;
+    out.extend_from_slice(&[len as u8, (len >> 8) as u8, (len >> 16) as u8, typ]);
+    out.extend_from_slice(text.as_bytes());
+    if extra_nul != 0 {
+        out.push(0);
+    }
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+fn build_virtualization_request(
+    control: &str,
+    kind: &str,
+    value: VirtualizationValue<'_>,
+) -> XpcValue {
+    let data = encode_virtualization_control(control, kind, value);
+    dict([
+        (
+            "featureIdentifier",
+            XpcValue::String(VENDOR_DEFINED_FEATURE.into()),
+        ),
+        (
+            "messageType",
+            XpcValue::String(VENDOR_DEFINED_MESSAGE_TYPE.into()),
+        ),
+        (
+            "payload",
+            dict([
+                ("usagePage", XpcValue::Uint64(VIRTUALIZATION_USAGE_PAGE)),
+                ("usage", XpcValue::Uint64(VIRTUALIZATION_USAGE)),
+                ("version", XpcValue::Uint64(0)),
+                ("data", XpcValue::Data(Bytes::from(data))),
+            ]),
+        ),
+    ])
+}
+
+fn build_hinge_angle_request(degrees: f64) -> Result<XpcValue, HidError> {
+    if !degrees.is_finite() || !(HINGE_CLOSED_DEGREES..=HINGE_OPEN_FLAT_DEGREES).contains(&degrees)
+    {
+        return Err(HidError::Protocol(format!(
+            "hinge angle must be finite and within {HINGE_CLOSED_DEGREES}..={HINGE_OPEN_FLAT_DEGREES}; got {degrees}"
+        )));
+    }
+    Ok(build_virtualization_request(
+        HINGE_CONTROL,
+        "range",
+        VirtualizationValue::Double(degrees),
+    ))
+}
+
+fn build_foldable_orientation_request(orientation: FoldableOrientation) -> XpcValue {
+    build_virtualization_request(
+        ORIENTATION_CONTROL,
+        "enum",
+        VirtualizationValue::String(orientation.as_picker_str()),
+    )
 }
 
 fn build_send_report_request(service_id: u64, report: Bytes) -> XpcValue {
@@ -1780,5 +2778,385 @@ mod tests {
         assert_eq!(keyboard.type_text("A!a").await.unwrap(), 3);
         assert!(keyboard.pressed.is_empty());
         keyboard.close(Duration::from_secs(1)).await.unwrap();
+    }
+
+    fn decode_virtualization(bytes: &[u8]) -> IndexMap<String, VirtualizationDecoded> {
+        assert_eq!(&bytes[..8], &VIRTUALIZATION_HEADER);
+        let mut out = IndexMap::new();
+        let mut off = 8usize;
+        let read_entry = |off: &mut usize| -> (u8, VirtualizationDecoded) {
+            assert!(*off + 4 <= bytes.len(), "truncated at {}", *off);
+            let len = usize::from(bytes[*off])
+                | (usize::from(bytes[*off + 1]) << 8)
+                | (usize::from(bytes[*off + 2]) << 16);
+            let typ = bytes[*off + 3];
+            *off += 4;
+            let val = match typ & !VIRTUALIZATION_LAST {
+                VIRTUALIZATION_DOUBLE => {
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(&bytes[*off..*off + 8]);
+                    *off += 8;
+                    VirtualizationDecoded::Double(f64::from_le_bytes(raw))
+                }
+                VIRTUALIZATION_KEY => {
+                    let s = std::str::from_utf8(&bytes[*off..*off + len - 1])
+                        .unwrap()
+                        .to_string();
+                    *off += len;
+                    VirtualizationDecoded::String(s)
+                }
+                VIRTUALIZATION_STRING => {
+                    let s = std::str::from_utf8(&bytes[*off..*off + len])
+                        .unwrap()
+                        .to_string();
+                    *off += len;
+                    VirtualizationDecoded::String(s)
+                }
+                other => panic!("unexpected virtualization type 0x{other:x}"),
+            };
+            while *off % 4 != 0 {
+                *off += 1;
+            }
+            (typ, val)
+        };
+        loop {
+            let (_, key) = read_entry(&mut off);
+            let (typ, value) = read_entry(&mut off);
+            let VirtualizationDecoded::String(key) = key else {
+                panic!("key must be string");
+            };
+            out.insert(key, value);
+            if (typ & VIRTUALIZATION_LAST) != 0 {
+                break;
+            }
+        }
+        assert_eq!(off, bytes.len(), "trailing bytes");
+        out
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum VirtualizationDecoded {
+        Double(f64),
+        String(String),
+    }
+
+    #[test]
+    fn indigo_digitizer_payload_matches_wire_contract() {
+        let request = build_digitizer_event_request(
+            DigitizerEventType::Moved,
+            TouchCoordinate::new(0.25, 0.75).unwrap(),
+            Some(TouchCoordinate::new(0.5, 0.6).unwrap()),
+            SwipeEdge::Right,
+            2,
+        )
+        .unwrap();
+        let dict = request.as_dict().unwrap();
+        assert_eq!(dict["featureIdentifier"].as_str(), Some(DIGITIZER_FEATURE));
+        assert_eq!(dict["messageType"].as_str(), Some(DIGITIZER_MESSAGE_TYPE));
+        let payload = dict["payload"].as_dict().unwrap();
+        let p1 = payload["pointOne"].as_dict().unwrap();
+        assert_eq!(p1["x"], XpcValue::Double(0.25));
+        assert_eq!(p1["y"], XpcValue::Double(0.75));
+        let p2 = payload["pointTwo"].as_dict().unwrap();
+        assert_eq!(p2["x"], XpcValue::Double(0.5));
+        assert_eq!(p2["y"], XpcValue::Double(0.6));
+        assert_eq!(payload["eventType"], XpcValue::Uint64(1));
+        assert_eq!(payload["edge"], XpcValue::Uint64(4));
+        assert_eq!(payload["target"], XpcValue::Uint64(2));
+
+        let single = build_digitizer_event_request(
+            DigitizerEventType::Began,
+            TouchCoordinate::new(0.5, 1.0).unwrap(),
+            None,
+            SwipeEdge::Bottom,
+            0,
+        )
+        .unwrap();
+        let single_payload = single.as_dict().unwrap()["payload"].as_dict().unwrap();
+        assert!(!single_payload.contains_key("pointTwo"));
+        assert_eq!(single_payload["eventType"], XpcValue::Uint64(0));
+        assert_eq!(single_payload["edge"], XpcValue::Uint64(3));
+        assert_eq!(single_payload["target"], XpcValue::Uint64(0));
+
+        assert!(build_digitizer_event_request(
+            DigitizerEventType::Began,
+            TouchCoordinate { x: 1.5, y: 0.0 },
+            None,
+            SwipeEdge::None,
+            0,
+        )
+        .is_err());
+        assert_eq!("bottom".parse::<SwipeEdge>().unwrap(), SwipeEdge::Bottom);
+        assert!("diagonal".parse::<SwipeEdge>().is_err());
+    }
+
+    #[test]
+    fn named_buttons_and_mute_switch_match_upstream_usages_and_holds() {
+        let cases = [
+            ("home", NamedButton::Home, (0x0c, 0x40), 50),
+            ("lock", NamedButton::Lock, (0x0c, 0x30), 50),
+            ("volume-up", NamedButton::VolumeUp, (0x0c, 0xe9), 100),
+            ("volume-down", NamedButton::VolumeDown, (0x0c, 0xea), 100),
+            ("siri", NamedButton::Siri, (0x0c, 0xcf), 1000),
+            ("action", NamedButton::Action, (0x0b, 0x2d), 1000),
+            (
+                "camera-control",
+                NamedButton::CameraControl,
+                (0xff00, 0x66),
+                250,
+            ),
+        ];
+        for (name, button, usage, hold_ms) in cases {
+            assert_eq!(name.parse::<NamedButton>().unwrap(), button);
+            assert_eq!(button.usage(), usage);
+            assert_eq!(button.default_hold(), Duration::from_millis(hold_ms));
+        }
+        assert_eq!(
+            "VolumeUp".parse::<NamedButton>().unwrap(),
+            NamedButton::VolumeUp
+        );
+        assert_eq!(
+            "cameracontrol".parse::<NamedButton>().unwrap(),
+            NamedButton::CameraControl
+        );
+        assert!("power".parse::<NamedButton>().is_err());
+
+        for (state, wire) in [
+            (MuteSwitchState::Ring, 1u64),
+            (MuteSwitchState::Silent, 2u64),
+        ] {
+            let req = build_mute_switch_request(state);
+            let dict = req.as_dict().unwrap();
+            assert_eq!(dict["messageType"].as_str(), Some(BUTTON_MESSAGE_TYPE));
+            assert_eq!(dict["featureIdentifier"].as_str(), Some(BUTTON_FEATURE));
+            let payload = dict["payload"].as_dict().unwrap();
+            assert_eq!(payload["usagePage"], XpcValue::Uint64(0x0b));
+            assert_eq!(payload["usageCode"], XpcValue::Uint64(0x2e));
+            assert_eq!(payload["state"], XpcValue::Uint64(wire));
+        }
+    }
+
+    #[test]
+    fn virtualization_kv_encoder_matches_go_ios_device_hub_captures() {
+        let captured_hinge = hex::decode(
+            "d3000000040000810900000870726f76696465720000000028000009636f6d2e6170706c652e5669727475616c697a6174696f6e2e5669727475616c4d616368696e657307000008736f7572636500001400000968696e67652d736c696465722d636f6e74726f6c0600000876616c75650000003f00000445aef7ffff7f66400500000874797065000000000500008972616e6765000000",
+        )
+        .unwrap();
+        let captured_decoded = decode_virtualization(&captured_hinge);
+        let Some(VirtualizationDecoded::Double(angle)) = captured_decoded.get("value") else {
+            panic!("expected double angle");
+        };
+        let encoded_hinge = encode_virtualization_control(
+            HINGE_CONTROL,
+            "range",
+            VirtualizationValue::Double(*angle),
+        );
+        assert_eq!(encoded_hinge.len(), captured_hinge.len());
+        assert_eq!(decode_virtualization(&encoded_hinge), captured_decoded);
+
+        let captured_portrait = hex::decode(
+            "d3000000040000810600000876616c756500000008000009706f72747261697405000008747970650000000004000009656e756d07000008736f7572636500001a0000096f7269656e746174696f6e2d7069636b65722d636f6e74726f6c00000900000870726f76696465720000000028000089636f6d2e6170706c652e5669727475616c697a6174696f6e2e5669727475616c4d616368696e6573",
+        )
+        .unwrap();
+        let captured_portrait_decoded = decode_virtualization(&captured_portrait);
+        let encoded_portrait = encode_virtualization_control(
+            ORIENTATION_CONTROL,
+            "enum",
+            VirtualizationValue::String("portrait"),
+        );
+        assert_eq!(encoded_portrait.len(), captured_portrait.len());
+        assert_eq!(
+            decode_virtualization(&encoded_portrait),
+            captured_portrait_decoded
+        );
+
+        // Verify exact request envelope and picker strings.
+        let req = build_hinge_angle_request(HingePreset::HalfOpen.degrees()).unwrap();
+        let dict = req.as_dict().unwrap();
+        assert_eq!(
+            dict["featureIdentifier"].as_str(),
+            Some(VENDOR_DEFINED_FEATURE)
+        );
+        assert_eq!(
+            dict["messageType"].as_str(),
+            Some(VENDOR_DEFINED_MESSAGE_TYPE)
+        );
+        let payload = dict["payload"].as_dict().unwrap();
+        assert_eq!(payload["usagePage"], XpcValue::Uint64(0xff61));
+        assert_eq!(payload["usage"], XpcValue::Uint64(0x5b));
+        assert_eq!(payload["version"], XpcValue::Uint64(0));
+        let XpcValue::Data(data) = &payload["data"] else {
+            panic!("expected data payload");
+        };
+        let decoded = decode_virtualization(data);
+        assert_eq!(
+            decoded["value"],
+            VirtualizationDecoded::Double(HINGE_HALF_OPEN_DEGREES)
+        );
+
+        assert!(build_hinge_angle_request(-1.0).is_err());
+        assert!(build_hinge_angle_request(181.0).is_err());
+        assert!(build_hinge_angle_request(f64::NAN).is_err());
+        assert!(build_hinge_angle_request(f64::INFINITY).is_err());
+
+        for (orientation, expected) in [
+            (FoldableOrientation::Portrait, "portrait"),
+            (FoldableOrientation::LandscapeLeft, "landscape-left"),
+            (FoldableOrientation::PortraitUpsideDown, "pud"),
+            (FoldableOrientation::LandscapeRight, "landscape-right"),
+        ] {
+            let req = build_foldable_orientation_request(orientation);
+            let XpcValue::Data(data) =
+                &req.as_dict().unwrap()["payload"].as_dict().unwrap()["data"]
+            else {
+                panic!("expected data payload");
+            };
+            let decoded = decode_virtualization(data);
+            assert_eq!(
+                decoded["source"],
+                VirtualizationDecoded::String("orientation-picker-control".into())
+            );
+            assert_eq!(
+                decoded["type"],
+                VirtualizationDecoded::String("enum".into())
+            );
+            assert_eq!(
+                decoded["value"],
+                VirtualizationDecoded::String(expected.into())
+            );
+        }
+
+        assert_eq!(VIRTUALIZATION_SERVICE_ID, 0x500);
+        assert_eq!(
+            EMPTY_VIRTUALIZATION_REPORT,
+            [0x81, 0x61, 0xff, 0x5b, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn hinge_angle_in_use_matches_go_ios_orientation_rules() {
+        let duo = |open: bool| {
+            vec![
+                DisplayPanelState {
+                    is_built_in: true,
+                    active: Some(!open),
+                    backlight_state: Some(if !open { "activeOn" } else { "off" }.into()),
+                    area: 1398.0 * 2034.0,
+                },
+                DisplayPanelState {
+                    is_built_in: true,
+                    active: Some(open),
+                    backlight_state: Some(if open { "activeOn" } else { "off" }.into()),
+                    area: 2853.0 * 2007.0,
+                },
+            ]
+        };
+        let open_while_set_closed = vec![
+            DisplayPanelState {
+                is_built_in: true,
+                active: Some(false),
+                backlight_state: Some("activeOn".into()),
+                area: 1398.0 * 2034.0,
+            },
+            DisplayPanelState {
+                is_built_in: true,
+                active: Some(true),
+                backlight_state: Some("off".into()),
+                area: 2853.0 * 2007.0,
+            },
+        ];
+
+        assert!(is_foldable_from_panels(&duo(true)));
+        assert!(inner_display_in_use(&duo(true)));
+        assert!(!inner_display_in_use(&duo(false)));
+        assert!(!inner_display_in_use(&open_while_set_closed));
+
+        assert_eq!(hinge_angle_in_use_checked(130.0, &duo(true)), (130.0, true));
+        assert_eq!(hinge_angle_in_use_checked(0.05, &duo(true)), (180.0, false));
+        assert_eq!(hinge_angle_in_use_checked(90.0, &duo(true)), (180.0, false));
+        assert_eq!(hinge_angle_in_use_checked(0.05, &duo(false)), (0.05, true));
+        assert_eq!(hinge_angle_in_use_checked(-0.06, &duo(false)), (0.0, true));
+        assert_eq!(hinge_angle_in_use_checked(45.0, &duo(false)), (45.0, true));
+        assert_eq!(hinge_angle_in_use_checked(180.0, &duo(false)), (0.0, false));
+        assert_eq!(hinge_angle_in_use(0.0, &open_while_set_closed), 0.0);
+
+        let info = dict([(
+            "displays",
+            XpcValue::Array(vec![
+                dict([
+                    ("external", XpcValue::Bool(false)),
+                    ("active", XpcValue::Bool(false)),
+                    ("backlightState", XpcValue::String("off".into())),
+                    (
+                        "bounds",
+                        XpcValue::Array(vec![
+                            XpcValue::Array(vec![XpcValue::Double(0.0), XpcValue::Double(0.0)]),
+                            XpcValue::Array(vec![XpcValue::Uint64(1398), XpcValue::Uint64(2034)]),
+                        ]),
+                    ),
+                ]),
+                dict([
+                    ("external", XpcValue::Bool(false)),
+                    ("active", XpcValue::Bool(true)),
+                    ("backlightState", XpcValue::String("activeOn".into())),
+                    (
+                        "bounds",
+                        XpcValue::Array(vec![
+                            XpcValue::Array(vec![XpcValue::Double(0.0), XpcValue::Double(0.0)]),
+                            XpcValue::Array(vec![
+                                XpcValue::Double(2853.0),
+                                XpcValue::Double(2007.0),
+                            ]),
+                        ]),
+                    ),
+                ]),
+                dict([("external", XpcValue::Bool(true))]),
+            ]),
+        )]);
+        let parsed = display_panel_states_from_info(&info);
+        assert_eq!(parsed.len(), 3);
+        assert!(is_foldable_from_panels(&parsed));
+        assert!(inner_display_in_use(&parsed));
+    }
+
+    #[test]
+    fn touchscreen_service_id_and_multi_drag_sampling_work() {
+        let response = dict([(
+            "connectedServices",
+            XpcValue::Array(vec![
+                dict([
+                    ("displayUUID", XpcValue::String("cover-uuid".into())),
+                    ("_ServiceID", XpcValue::Uint64(257)),
+                ]),
+                dict([
+                    ("displayUUID", XpcValue::String("inner-uuid".into())),
+                    ("_ServiceID", XpcValue::Int64(258)),
+                ]),
+            ]),
+        )]);
+        assert_eq!(find_touchscreen_service_id(&response, "cover-uuid"), 257);
+        assert_eq!(find_touchscreen_service_id(&response, "inner-uuid"), 258);
+        assert_eq!(
+            find_touchscreen_service_id(&response, "missing-uuid"),
+            DEFAULT_TOUCHSCREEN_SERVICE_ID
+        );
+
+        let tracks = vec![
+            vec![
+                TouchCoordinate::new(0.0, 0.5).unwrap(),
+                TouchCoordinate::new(1.0, 0.5).unwrap(),
+            ],
+            vec![
+                TouchCoordinate::new(0.5, 0.2).unwrap(),
+                TouchCoordinate::new(0.5, 0.4).unwrap(),
+                TouchCoordinate::new(0.5, 0.8).unwrap(),
+            ],
+        ];
+        let mid = sample_tracks_frame(&tracks, 0.5, TouchPhase::Move).unwrap();
+        assert_eq!(mid.len(), 2);
+        assert_eq!(mid[0].identity, 0);
+        assert_eq!(mid[0].coordinate, TouchCoordinate { x: 0.5, y: 0.5 });
+        assert_eq!(mid[1].identity, 1);
+        assert_eq!(mid[1].coordinate, TouchCoordinate { x: 0.5, y: 0.4 });
     }
 }

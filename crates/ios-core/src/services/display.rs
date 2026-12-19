@@ -568,6 +568,15 @@ impl MediaStreamSession {
         Self::start_retained(service, MediaKind::Video, options).await
     }
 
+    /// Audio counterpart to [`Self::start_video_retained`], keeping the
+    /// original service owner in the caller until negotiation succeeds.
+    pub async fn start_audio_retained(
+        service: &mut Option<DisplayServiceClient>,
+        options: MediaStreamOptions,
+    ) -> Result<Self, DisplayError> {
+        Self::start_retained(service, MediaKind::Audio, options).await
+    }
+
     async fn start_retained(
         service: &mut Option<DisplayServiceClient>,
         kind: MediaKind,
@@ -907,6 +916,18 @@ impl MediaStreamSession {
         self.socket.send_to(&packet, destination).await?;
         Ok(())
     }
+    /// Send a 12-byte RFC 4585 RTCP Picture Loss Indication (PLI) asking the
+    /// encoder for a fresh IDR keyframe when RTCP destination and SSRCs are known.
+    pub async fn send_pli(&self) -> Result<(), DisplayError> {
+        let (Some(destination), Some(local_ssrc), Some(remote_ssrc)) =
+            (self.sender, self.local_ssrc, self.remote_ssrc)
+        else {
+            return Ok(());
+        };
+        let packet = build_rtcp_pli(local_ssrc, remote_ssrc);
+        self.socket.send_to(&packet, destination).await?;
+        Ok(())
+    }
     /// Pixel decoding/VNC is intentionally not part of this API; callers consume raw units.
     pub fn media_kind(&self) -> MediaKind {
         self.kind
@@ -964,6 +985,17 @@ impl Drop for MediaStreamSession {
         }
         self.service.take();
     }
+}
+
+/// Build a 12-byte RFC 4585 §6.3.1 RTCP Picture Loss Indication (PLI) packet.
+pub fn build_rtcp_pli(sender_ssrc: u32, media_ssrc: u32) -> [u8; 12] {
+    let mut packet = [0u8; 12];
+    packet[0] = 0x81; // V=2, P=0, FMT=1
+    packet[1] = 0xce; // PT=206 (PSFB)
+    packet[2..4].copy_from_slice(&2u16.to_be_bytes());
+    packet[4..8].copy_from_slice(&sender_ssrc.to_be_bytes());
+    packet[8..12].copy_from_slice(&media_ssrc.to_be_bytes());
+    packet
 }
 
 fn build_rtcp_receiver_report(
@@ -2468,6 +2500,61 @@ mod tests {
         assert_eq!(&packet[8..12], &[0xa0, 0xb0, 0xc0, 0xd0]);
         assert_eq!(&packet[16..20], &[0, 1, 0, 0x2a]);
         assert_eq!(&packet[32..44], &[0x81, 202, 0, 2, 1, 2, 3, 4, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn rtcp_pli_matches_rfc_4585_layout() {
+        let packet = build_rtcp_pli(0x0102_0304, 0xa0b0_c0d0);
+        assert_eq!(
+            packet,
+            [0x81, 0xce, 0x00, 0x02, 0x01, 0x02, 0x03, 0x04, 0xa0, 0xb0, 0xc0, 0xd0]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_pli_emits_packet_when_configured_and_noops_otherwise() {
+        let (client, _peer, _open) = crate::test_native::connected_xpc_pair().await;
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+        let session = MediaStreamSession {
+            service: Some(DisplayServiceClient::new(client)),
+            socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            kind: MediaKind::Video,
+            id: uuid::Uuid::new_v4(),
+            assembler: RtpAssembler::new(MediaKind::Video, 1024, 10),
+            sender: None,
+            local_ssrc: None,
+            remote_ssrc: None,
+            highest_sequence: Arc::new(AtomicU32::new(0)),
+            highest_sequence_seen: Arc::new(AtomicBool::new(false)),
+            rtcp_task: None,
+            drain_task: None,
+        };
+        session.send_pli().await.unwrap();
+
+        let (client2, _peer2, _open2) = crate::test_native::connected_xpc_pair().await;
+        let session_ready = MediaStreamSession {
+            service: Some(DisplayServiceClient::new(client2)),
+            socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            kind: MediaKind::Video,
+            id: uuid::Uuid::new_v4(),
+            assembler: RtpAssembler::new(MediaKind::Video, 1024, 10),
+            sender: Some(peer_addr),
+            local_ssrc: Some(0x1122_3344),
+            remote_ssrc: Some(0x5566_7788),
+            highest_sequence: Arc::new(AtomicU32::new(0)),
+            highest_sequence_seen: Arc::new(AtomicBool::new(false)),
+            rtcp_task: None,
+            drain_task: None,
+        };
+        session_ready.send_pli().await.unwrap();
+        let mut buf = [0u8; 32];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(1), peer_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 12);
+        assert_eq!(&buf[..12], &build_rtcp_pli(0x1122_3344, 0x5566_7788));
     }
 
     #[test]

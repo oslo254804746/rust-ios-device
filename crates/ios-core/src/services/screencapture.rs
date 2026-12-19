@@ -81,6 +81,44 @@ impl ScreenCaptureError {
 
 pub use crate::services::coredevice::CoreDeviceEnvelopeMode;
 
+/// Resolve the `uniqueId` of the active built-in display via
+/// `com.apple.coredevice.deviceinfo`.
+///
+/// On foldables the primary display is the cover panel, which is off and
+/// captures black while the inner panel is lit. Returns `None` when the
+/// selected display is primary or carries no `uniqueId`.
+#[cfg(feature = "deviceinfo")]
+pub async fn resolve_active_display_unique_id(
+    device: &crate::device::ConnectedDevice,
+) -> Result<Option<String>, ScreenCaptureError> {
+    let xpc = device
+        .connect_xpc_service(crate::services::deviceinfo::SERVICE_NAME)
+        .await
+        .map_err(|error| match error {
+            crate::error::CoreError::Xpc(xpc_error) => ScreenCaptureError::Xpc(xpc_error),
+            other => ScreenCaptureError::Protocol(other.to_string()),
+        })?;
+    let mut info = crate::services::deviceinfo::DeviceInfoClient::new(xpc, "");
+    let display_info = info
+        .get_display_info()
+        .await
+        .map_err(|error| ScreenCaptureError::Protocol(error.to_string()))?;
+    Ok(active_display_unique_id_from_info(&display_info))
+}
+
+#[cfg(feature = "deviceinfo")]
+fn active_display_unique_id_from_info(display_info: &XpcValue) -> Option<String> {
+    let display = crate::services::deviceinfo::select_display(display_info, None);
+    if display
+        .role
+        .as_deref()
+        .is_some_and(|role| role.eq_ignore_ascii_case("primary"))
+    {
+        return None;
+    }
+    display.unique_id
+}
+
 /// Client for `com.apple.coredevice.screencaptureservice`.
 pub struct ScreenCaptureServiceClient {
     client: XpcClient,
@@ -405,5 +443,45 @@ mod tests {
             CAPTURE_SCREENSHOT_FEATURE.to_string(),
         ])));
         assert!(!feature_is_advertised(Some(&["other-feature".to_string()])));
+    }
+
+    #[cfg(feature = "deviceinfo")]
+    #[test]
+    fn active_display_unique_id_selects_non_primary_lit_panel() {
+        let unfolded = XpcValue::Dictionary(IndexMap::from([(
+            "displays".to_string(),
+            XpcValue::Array(vec![
+                XpcValue::Dictionary(IndexMap::from([
+                    ("displayId".to_string(), XpcValue::Uint64(1)),
+                    ("uniqueId".to_string(), XpcValue::String("cover".into())),
+                    ("external".to_string(), XpcValue::Bool(false)),
+                    ("primary".to_string(), XpcValue::Bool(true)),
+                    ("active".to_string(), XpcValue::Bool(false)),
+                ])),
+                XpcValue::Dictionary(IndexMap::from([
+                    ("displayId".to_string(), XpcValue::Uint64(2)),
+                    ("uniqueId".to_string(), XpcValue::String("inner".into())),
+                    ("external".to_string(), XpcValue::Bool(false)),
+                    ("primary".to_string(), XpcValue::Bool(false)),
+                    ("active".to_string(), XpcValue::Bool(true)),
+                ])),
+            ]),
+        )]));
+        assert_eq!(
+            active_display_unique_id_from_info(&unfolded).as_deref(),
+            Some("inner")
+        );
+
+        let folded = XpcValue::Dictionary(IndexMap::from([(
+            "displays".to_string(),
+            XpcValue::Array(vec![XpcValue::Dictionary(IndexMap::from([
+                ("displayId".to_string(), XpcValue::Uint64(1)),
+                ("uniqueId".to_string(), XpcValue::String("cover".into())),
+                ("external".to_string(), XpcValue::Bool(false)),
+                ("primary".to_string(), XpcValue::Bool(true)),
+                ("active".to_string(), XpcValue::Bool(true)),
+            ]))]),
+        )]));
+        assert_eq!(active_display_unique_id_from_info(&folded), None);
     }
 }

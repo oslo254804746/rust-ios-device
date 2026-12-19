@@ -46,6 +46,12 @@ pub struct ViewerCmd {
     /// Experimental Display/RTP HEVC via FFmpeg; requires a kernel tunnel. Default: PNG screenshots.
     #[arg(long)]
     pub hevc: bool,
+    /// Pin capture and touch binding to a specific CoreDevice displayId (defaults to the active panel).
+    #[arg(long, global = true)]
+    pub display_id: Option<u64>,
+    /// Enable paired AAC-ELD audio decoding over /audio.bin (requires `viewer web --hevc` and ffmpeg).
+    #[arg(long, global = true)]
+    pub audio: bool,
     /// Recover this many disconnected media sessions after successful cleanup.
     #[arg(long, default_value_t = 3)]
     pub reconnect_attempts: u32,
@@ -76,12 +82,17 @@ impl ViewerCmd {
                     self.boundary,
                     self.share_clipboard,
                     self.hevc,
+                    self.display_id,
+                    self.audio,
                     self.reconnect_attempts,
                     Duration::from_millis(self.reconnect_delay_ms),
                 )
                 .await
             }
             ViewerSub::Vnc => {
+                if self.audio {
+                    anyhow::bail!("--audio is only supported with `ios viewer web --hevc`");
+                }
                 run_vnc_server(
                     udid,
                     &self.host,
@@ -91,12 +102,16 @@ impl ViewerCmd {
                     self.vnc_token_file,
                     self.share_clipboard,
                     self.hevc,
+                    self.display_id,
                     self.reconnect_attempts,
                     Duration::from_millis(self.reconnect_delay_ms),
                 )
                 .await
             }
             ViewerSub::Clipboard => {
+                if self.audio {
+                    anyhow::bail!("--audio is only supported with `ios viewer web --hevc`");
+                }
                 let principal = owner_principal(
                     &access,
                     self.vnc_token_file.as_deref(),
@@ -139,6 +154,7 @@ async fn spawn_device_worker(
     share_clipboard: bool,
     requests: mpsc::Receiver<DeviceRequest>,
     frames: watch::Receiver<Option<media::DecodedFrame>>,
+    display_target: watch::Receiver<media::DisplayTarget>,
     stop: watch::Receiver<bool>,
     native: crate::cmd::tunnel::NativeScope,
 ) -> Result<()> {
@@ -155,6 +171,7 @@ async fn spawn_device_worker(
                     share_clipboard,
                     requests,
                     frames,
+                    display_target,
                     stop,
                     native,
                 ));
@@ -178,10 +195,12 @@ async fn device_worker(
     share_clipboard: bool,
     mut requests: mpsc::Receiver<DeviceRequest>,
     mut frames: watch::Receiver<Option<media::DecodedFrame>>,
+    display_target: watch::Receiver<media::DisplayTarget>,
     mut stop: watch::Receiver<bool>,
     native: crate::cmd::tunnel::NativeScope,
 ) -> Result<()> {
-    let mut device = DeviceInput::new(udid.clone(), share_clipboard, native);
+    let mut device =
+        DeviceInput::new(udid.clone(), share_clipboard, native).with_display_target(display_target);
     let operation = async {
         loop {
             let request = tokio::select! {
@@ -305,15 +324,25 @@ async fn run_web_server(
     boundary: HttpBoundaryArgs,
     share_clipboard: bool,
     hevc: bool,
+    display_id: Option<u64>,
+    audio: bool,
     reconnect_attempts: u32,
     reconnect_delay: Duration,
 ) -> Result<()> {
     if hevc {
         preflight_hevc_display(&udid).await?;
+    } else if audio {
+        tracing::warn!("viewer --audio requires --hevc; continuing with screenshots only");
     }
     let listener = TcpListener::bind((loopback_address(host)?, port)).await?;
     let bound = listener.local_addr()?;
     let state = WebViewerState::new(access, udid.clone(), bound.port(), share_clipboard);
+    let audio_tx = if hevc && audio {
+        state.set_audio_enabled(true);
+        Some(state.audio_tx.clone())
+    } else {
+        None
+    };
     let router = boundary.validate()?.for_listener(bound).protect(
         create_viewer_router(state.clone()),
         crate::http_diagnostics::ErrorShape::Manager,
@@ -321,6 +350,10 @@ async fn run_web_server(
     let (stop, stop_rx) = watch::channel(false);
     let native = crate::cmd::tunnel::NativeScope::new()?;
     let (frames, mut frame_rx) = watch::channel(None);
+    let (display_target_tx, display_target_rx) = watch::channel(media::DisplayTarget {
+        display_id: display_id.unwrap_or(1),
+        ..Default::default()
+    });
     let (requests, receiver) = mpsc::channel(8);
     *state.backend.write().await = Some(requests);
     let mut device = tokio::spawn(spawn_device_worker(
@@ -328,10 +361,11 @@ async fn run_web_server(
         share_clipboard,
         receiver,
         frame_rx.clone(),
+        display_target_rx,
         stop_rx.clone(),
         native.clone(),
     ));
-    let mut producer = tokio::spawn(media::produce(
+    let mut producer = tokio::spawn(media::produce_with_options(
         udid,
         frames,
         stop_rx.clone(),
@@ -339,6 +373,11 @@ async fn run_web_server(
         hevc,
         reconnect_attempts,
         reconnect_delay,
+        media::ProduceOptions {
+            display_id,
+            display_target: Some(display_target_tx),
+            audio_tx,
+        },
     ));
     let state_frames = state.clone();
     let mut forward_stop = stop_rx.clone();
@@ -479,6 +518,7 @@ async fn run_vnc_server(
     token: Option<PathBuf>,
     share_clipboard: bool,
     hevc: bool,
+    display_id: Option<u64>,
     reconnect_attempts: u32,
     reconnect_delay: Duration,
 ) -> Result<()> {
@@ -501,6 +541,10 @@ async fn run_vnc_server(
     let (stop, stop_rx) = watch::channel(false);
     let native = crate::cmd::tunnel::NativeScope::new()?;
     let (frames, mut frame_rx) = watch::channel(None);
+    let (display_target_tx, display_target_rx) = watch::channel(media::DisplayTarget {
+        display_id: display_id.unwrap_or(1),
+        ..Default::default()
+    });
     let (requests, receiver) = mpsc::channel(8);
     let state = VncServerState::new(0, 0, password, principal.clone(), share_clipboard, requests);
     let mut device = tokio::spawn(spawn_device_worker(
@@ -508,10 +552,11 @@ async fn run_vnc_server(
         share_clipboard,
         receiver,
         frame_rx.clone(),
+        display_target_rx,
         stop_rx.clone(),
         native.clone(),
     ));
-    let mut producer = tokio::spawn(media::produce(
+    let mut producer = tokio::spawn(media::produce_with_options(
         udid,
         frames,
         stop_rx,
@@ -519,6 +564,11 @@ async fn run_vnc_server(
         hevc,
         reconnect_attempts,
         reconnect_delay,
+        media::ProduceOptions {
+            display_id,
+            display_target: Some(display_target_tx),
+            audio_tx: None,
+        },
     ));
     let mut sessions = JoinSet::new();
     crate::output::write_error_line(format_args!("VNC server listening on vnc://{bound}"))?;

@@ -242,10 +242,22 @@ fn build_request_with_version(
 /// features. The ordinary list request is deliberately kept separate: on
 /// iOS 26, sending that request to a service advertising `streamapplist` can
 /// leave the daemon waiting forever.
-#[cfg(feature = "tunnel")]
+#[cfg(all(feature = "tunnel", test))]
 pub(crate) fn build_stream_request(
     _device_identifier: &str,
     feature_identifier: &str,
+    input: XpcValue,
+) -> XpcValue {
+    build_stream_request_with_action(_device_identifier, feature_identifier, None, input)
+}
+
+/// Build a side-channel streaming request that optionally selects one stream
+/// action on a multi-stream feature (for example `monitormotion`).
+#[cfg(feature = "tunnel")]
+pub(crate) fn build_stream_request_with_action(
+    _device_identifier: &str,
+    feature_identifier: &str,
+    action_identifier: Option<&str>,
     input: XpcValue,
 ) -> XpcValue {
     let input = XpcValue::Dictionary(IndexMap::from([
@@ -262,7 +274,16 @@ pub(crate) fn build_stream_request(
     // device UDID. The service endpoint already identifies the target device;
     // reusing the UDID here causes the streaming DDI envelope to differ from
     // the accepted wire shape.
-    build_modern_request(feature_identifier, input)
+    let mut request = build_modern_request(feature_identifier, input);
+    if let Some(action_identifier) = action_identifier {
+        if let XpcValue::Dictionary(dict) = &mut request {
+            dict.insert(
+                "CoreDevice.actionIdentifier".to_string(),
+                XpcValue::String(action_identifier.to_string()),
+            );
+        }
+    }
+    request
 }
 
 /// Start a CoreDevice side-channel invocation and yield each pushed element.
@@ -277,7 +298,25 @@ pub(crate) fn stream_invoke<'a>(
     feature_identifier: &'a str,
     input: XpcValue,
 ) -> impl futures_core::Stream<Item = Result<XpcValue, XpcError>> + 'a {
-    let request = build_stream_request(device_identifier, feature_identifier, input);
+    stream_invoke_with_action(client, device_identifier, feature_identifier, None, input)
+}
+
+/// Start a CoreDevice side-channel invocation with an optional action
+/// identifier and yield each pushed element.
+#[cfg(feature = "tunnel")]
+pub(crate) fn stream_invoke_with_action<'a>(
+    client: &'a mut XpcClient,
+    device_identifier: &'a str,
+    feature_identifier: &'a str,
+    action_identifier: Option<&'a str>,
+    input: XpcValue,
+) -> impl futures_core::Stream<Item = Result<XpcValue, XpcError>> + 'a {
+    let request = build_stream_request_with_action(
+        device_identifier,
+        feature_identifier,
+        action_identifier,
+        input,
+    );
 
     async_stream::try_stream! {
         let mut messages = Box::pin(client.stream_invoke_mapped(request, crate::xpc::message::flags::WANTING_REPLY, |message| {
@@ -700,6 +739,7 @@ mod tests {
             .as_dict()
             .expect("stream proxy should be a dictionary");
         assert!(matches!(proxy["sideChannel"], XpcValue::Uuid(_)));
+        assert!(!dict.contains_key("CoreDevice.actionIdentifier"));
         assert!(dict["CoreDevice.action"].as_dict().is_some());
         assert!(dict["CoreDevice.invocationIdentifier"]
             .as_str()
@@ -709,6 +749,43 @@ mod tests {
             dict["CoreDevice.deviceIdentifier"],
             dict["CoreDevice.invocationIdentifier"]
         );
+    }
+
+    #[cfg(feature = "tunnel")]
+    #[test]
+    fn build_stream_request_with_action_sets_action_identifier_when_present() {
+        let with_action = build_stream_request_with_action(
+            "DEVICE-ID",
+            "com.apple.coredevice.feature.monitormotion",
+            Some("com.apple.coredevice.action.streamhingeangle"),
+            XpcValue::Dictionary(IndexMap::new()),
+        );
+        let dict = with_action.as_dict().unwrap();
+        assert_eq!(
+            dict["CoreDevice.featureIdentifier"].as_str(),
+            Some("com.apple.coredevice.feature.monitormotion")
+        );
+        assert_eq!(
+            dict["CoreDevice.actionIdentifier"].as_str(),
+            Some("com.apple.coredevice.action.streamhingeangle")
+        );
+        let input = dict["CoreDevice.input"].as_dict().unwrap();
+        assert!(input["actualInput"].as_dict().is_some());
+        assert!(matches!(
+            input["streamProxy"].as_dict().unwrap()["sideChannel"],
+            XpcValue::Uuid(_)
+        ));
+
+        let without_action = build_stream_request_with_action(
+            "DEVICE-ID",
+            "com.apple.coredevice.feature.streamstandbystate",
+            None,
+            XpcValue::Dictionary(IndexMap::new()),
+        );
+        assert!(!without_action
+            .as_dict()
+            .unwrap()
+            .contains_key("CoreDevice.actionIdentifier"));
     }
 
     #[cfg(feature = "tunnel")]

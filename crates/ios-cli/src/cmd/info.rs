@@ -1,10 +1,12 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use futures_util::StreamExt;
 use ios_core::plist_json::{self, DataEncoding, PlistJsonPolicy};
 use ios_core::TunMode;
 use ios_core::{connect, ConnectOptions};
 
 const AMFI_DOMAIN: &str = "com.apple.security.mac.amfi";
 const DEVELOPER_MODE_STATUS_KEY: &str = "DeveloperModeStatus";
+const DEFAULT_STREAM_TIMEOUT_SECS: u64 = 30;
 
 #[derive(clap::Args)]
 pub struct InfoCmd {
@@ -24,6 +26,12 @@ enum InfoSub {
     LockState,
     /// Show full CoreDevice device information
     DeviceInfo,
+    /// Show CoreDevice hardware signing/auth listing identifiers
+    AuthIdentifiers,
+    /// Stream CoreDevice StandBy and lock-screen visibility updates
+    Standby(InfoStreamArgs),
+    /// Inspect or stream CoreDevice motion capabilities and sensors
+    Motion(InfoMotionArgs),
     /// Show standard lockdown information
     Lockdown(InfoLockdownArgs),
 }
@@ -32,6 +40,63 @@ enum InfoSub {
 struct InfoDisplayArgs {
     #[arg(long, help = "Use CoreDevice deviceinfo instead of diagnostics relay")]
     coredevice: bool,
+    #[arg(long, help = "Stream CoreDevice displayinfoupdates snapshots")]
+    stream: bool,
+    #[arg(
+        long,
+        help = "Maximum number of streamed updates to print (defaults to 1 when --timeout-secs is omitted)"
+    )]
+    count: Option<usize>,
+    #[arg(long, help = "Stop streaming after this many seconds")]
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+struct InfoStreamArgs {
+    #[arg(
+        long,
+        help = "Maximum number of streamed updates to print (defaults to 1 when --timeout-secs is omitted)"
+    )]
+    count: Option<usize>,
+    #[arg(long, help = "Stop streaming after this many seconds")]
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+struct InfoMotionArgs {
+    #[command(subcommand)]
+    sub: InfoMotionSub,
+}
+
+#[derive(Debug, Clone, clap::Subcommand)]
+enum InfoMotionSub {
+    /// Show which motion streams the device supports
+    Capabilities,
+    /// Stream CoreMotion device motion state updates
+    State(InfoStreamArgs),
+    /// Stream foldable hinge angle updates
+    Hinge(InfoMotionStreamArgs),
+    /// Stream device spatial orientation updates
+    Spatial(InfoMotionStreamArgs),
+}
+
+#[derive(Debug, Clone, clap::Args)]
+struct InfoMotionStreamArgs {
+    #[arg(
+        long,
+        default_value_t = 1.0,
+        help = "Minimum angle change in degrees before reporting"
+    )]
+    threshold_deg: f64,
+    #[arg(long, default_value_t = 0.1, help = "Sample interval in seconds")]
+    interval_secs: f64,
+    #[arg(
+        long,
+        help = "Maximum number of streamed updates to print (defaults to 1 when --timeout-secs is omitted)"
+    )]
+    count: Option<usize>,
+    #[arg(long, help = "Stop streaming after this many seconds")]
+    timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -56,6 +121,17 @@ impl InfoCmd {
         if let Some(sub) = self.sub {
             match sub {
                 InfoSub::Display(args) => {
+                    if args.stream {
+                        let mut client = connect_deviceinfo_client(&udid).await?;
+                        print_deviceinfo_stream(
+                            client.display_info_updates(),
+                            args.count,
+                            args.timeout_secs,
+                            json,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
                     let summary = if args.coredevice {
                         let value = query_coredevice_info(&udid, CoreDeviceInfoKind::DisplayInfo)
                             .await
@@ -93,6 +169,80 @@ impl InfoCmd {
                     let value =
                         query_coredevice_info(&udid, CoreDeviceInfoKind::DeviceInfo).await?;
                     print_coredevice_value(&value, json)?;
+                    return Ok(());
+                }
+                InfoSub::AuthIdentifiers => {
+                    let value =
+                        query_coredevice_info(&udid, CoreDeviceInfoKind::AuthIdentifiers).await?;
+                    print_coredevice_value(&value, json)?;
+                    return Ok(());
+                }
+                InfoSub::Standby(args) => {
+                    let mut client = connect_deviceinfo_client(&udid).await?;
+                    print_deviceinfo_stream(
+                        client.standby_state_updates(),
+                        args.count,
+                        args.timeout_secs,
+                        json,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                InfoSub::Motion(args) => {
+                    match args.sub {
+                        InfoMotionSub::Capabilities => {
+                            let value = query_coredevice_info(
+                                &udid,
+                                CoreDeviceInfoKind::MotionCapabilities,
+                            )
+                            .await?;
+                            print_coredevice_value(&value, json)?;
+                        }
+                        InfoMotionSub::State(stream_args) => {
+                            let mut client = connect_deviceinfo_client(&udid).await?;
+                            print_deviceinfo_stream(
+                                client.device_motion_state_updates(),
+                                stream_args.count,
+                                stream_args.timeout_secs,
+                                json,
+                            )
+                            .await?;
+                        }
+                        InfoMotionSub::Hinge(stream_args) => {
+                            validate_motion_stream_args(
+                                stream_args.threshold_deg,
+                                stream_args.interval_secs,
+                            )?;
+                            let mut client = connect_deviceinfo_client(&udid).await?;
+                            print_deviceinfo_stream(
+                                client.hinge_angle_updates(
+                                    stream_args.threshold_deg.to_radians(),
+                                    stream_args.interval_secs,
+                                ),
+                                stream_args.count,
+                                stream_args.timeout_secs,
+                                json,
+                            )
+                            .await?;
+                        }
+                        InfoMotionSub::Spatial(stream_args) => {
+                            validate_motion_stream_args(
+                                stream_args.threshold_deg,
+                                stream_args.interval_secs,
+                            )?;
+                            let mut client = connect_deviceinfo_client(&udid).await?;
+                            print_deviceinfo_stream(
+                                client.spatial_orientation_updates(
+                                    stream_args.threshold_deg.to_radians(),
+                                    stream_args.interval_secs,
+                                ),
+                                stream_args.count,
+                                stream_args.timeout_secs,
+                                json,
+                            )
+                            .await?;
+                        }
+                    }
                     return Ok(());
                 }
                 InfoSub::Lockdown(args) => {
@@ -184,6 +334,27 @@ enum CoreDeviceInfoKind {
     DeviceInfo,
     DisplayInfo,
     LockState,
+    AuthIdentifiers,
+    MotionCapabilities,
+}
+
+async fn connect_deviceinfo_client(udid: &str) -> Result<ios_core::deviceinfo::DeviceInfoClient> {
+    let device = connect(
+        udid,
+        ConnectOptions {
+            tun_mode: TunMode::Userspace,
+            pair_record_path: None,
+            skip_tunnel: false,
+        },
+    )
+    .await?;
+    let xpc = device
+        .connect_xpc_service(ios_core::deviceinfo::SERVICE_NAME)
+        .await?;
+    Ok(ios_core::deviceinfo::DeviceInfoClient::new(
+        xpc,
+        udid.to_string(),
+    ))
 }
 
 async fn query_diagnostics_display_info(
@@ -198,25 +369,87 @@ async fn query_diagnostics_display_info(
 }
 
 async fn query_coredevice_info(udid: &str, kind: CoreDeviceInfoKind) -> Result<plist::Value> {
-    let device = connect(
-        udid,
-        ConnectOptions {
-            tun_mode: TunMode::Userspace,
-            pair_record_path: None,
-            skip_tunnel: false,
-        },
-    )
-    .await?;
-    let xpc = device
-        .connect_xpc_service(ios_core::deviceinfo::SERVICE_NAME)
-        .await?;
-    let mut client = ios_core::deviceinfo::DeviceInfoClient::new(xpc, udid.to_string());
+    let mut client = connect_deviceinfo_client(udid).await?;
     let output = match kind {
         CoreDeviceInfoKind::DeviceInfo => client.get_device_info().await?,
         CoreDeviceInfoKind::DisplayInfo => client.get_display_info().await?,
         CoreDeviceInfoKind::LockState => client.get_lockstate().await?,
+        CoreDeviceInfoKind::AuthIdentifiers => client.get_auth_listing_identifiers().await?,
+        CoreDeviceInfoKind::MotionCapabilities => client.get_motion_capabilities().await?,
     };
     Ok(ios_core::deviceinfo::xpc_value_to_plist(&output))
+}
+
+fn resolve_stream_bounds(
+    count: Option<usize>,
+    timeout_secs: Option<u64>,
+) -> Result<(Option<usize>, std::time::Duration)> {
+    if timeout_secs == Some(0) {
+        bail!("--timeout-secs must be greater than 0");
+    }
+    let timeout =
+        std::time::Duration::from_secs(timeout_secs.unwrap_or(DEFAULT_STREAM_TIMEOUT_SECS));
+    let limit = match (count, timeout_secs) {
+        (Some(limit), _) => Some(limit),
+        (None, Some(_)) => None,
+        (None, None) => Some(1),
+    };
+    Ok((limit, timeout))
+}
+
+fn validate_motion_stream_args(threshold_deg: f64, interval_secs: f64) -> Result<()> {
+    if !threshold_deg.is_finite() || threshold_deg < 0.0 {
+        bail!("--threshold-deg must be a finite number >= 0");
+    }
+    if !interval_secs.is_finite() || interval_secs <= 0.0 {
+        bail!("--interval-secs must be a finite number > 0");
+    }
+    Ok(())
+}
+
+async fn print_deviceinfo_stream<S>(
+    stream: S,
+    count: Option<usize>,
+    timeout_secs: Option<u64>,
+    json: bool,
+) -> Result<()>
+where
+    S: futures_util::Stream<
+        Item = std::result::Result<ios_core::XpcValue, ios_core::deviceinfo::DeviceInfoError>,
+    >,
+{
+    let (limit, budget) = resolve_stream_bounds(count, timeout_secs)?;
+    if limit == Some(0) {
+        return Ok(());
+    }
+    let mut stream = std::pin::pin!(stream);
+    let mut seen = 0usize;
+    if let Ok(result) = tokio::time::timeout(budget, async {
+        while let Some(item) = stream.next().await {
+            let value = item?;
+            let plist = ios_core::deviceinfo::xpc_value_to_plist(&value);
+            if json {
+                crate::output::outln!("{}", serde_json::to_string(&plist_to_json(&plist))?);
+            } else {
+                if seen > 0 {
+                    crate::output::outln!();
+                }
+                print_coredevice_value(&plist, false)?;
+            }
+            seen += 1;
+            if let Some(limit) = limit {
+                if seen >= limit {
+                    break;
+                }
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    {
+        result?;
+    }
+    Ok(())
 }
 
 fn resolve_developer_mode_status(
@@ -542,6 +775,118 @@ mod tests {
     fn parses_info_device_info_subcommand() {
         let cmd = TestCli::parse_from(["info", "device-info"]);
         assert!(matches!(cmd.command.sub, Some(InfoSub::DeviceInfo)));
+    }
+
+    #[test]
+    fn parses_info_auth_standby_motion_and_display_stream_subcommands() {
+        let auth = TestCli::parse_from(["info", "auth-identifiers"]);
+        assert!(matches!(auth.command.sub, Some(InfoSub::AuthIdentifiers)));
+
+        let display_stream = TestCli::parse_from([
+            "info",
+            "display",
+            "--stream",
+            "--count",
+            "2",
+            "--timeout-secs",
+            "15",
+        ]);
+        match display_stream.command.sub {
+            Some(InfoSub::Display(args)) => {
+                assert!(args.stream);
+                assert_eq!(args.count, Some(2));
+                assert_eq!(args.timeout_secs, Some(15));
+            }
+            other => panic!("expected display stream subcommand, got {other:?}"),
+        }
+
+        let standby =
+            TestCli::parse_from(["info", "standby", "--count", "3", "--timeout-secs", "12"]);
+        match standby.command.sub {
+            Some(InfoSub::Standby(args)) => {
+                assert_eq!(args.count, Some(3));
+                assert_eq!(args.timeout_secs, Some(12));
+            }
+            other => panic!("expected standby subcommand, got {other:?}"),
+        }
+
+        let capabilities = TestCli::parse_from(["info", "motion", "capabilities"]);
+        assert!(matches!(
+            capabilities.command.sub,
+            Some(InfoSub::Motion(InfoMotionArgs {
+                sub: InfoMotionSub::Capabilities
+            }))
+        ));
+
+        let state = TestCli::parse_from(["info", "motion", "state", "--timeout-secs", "5"]);
+        match state.command.sub {
+            Some(InfoSub::Motion(InfoMotionArgs {
+                sub: InfoMotionSub::State(args),
+            })) => {
+                assert_eq!(args.count, None);
+                assert_eq!(args.timeout_secs, Some(5));
+            }
+            other => panic!("expected motion state subcommand, got {other:?}"),
+        }
+
+        let hinge = TestCli::parse_from([
+            "info",
+            "motion",
+            "hinge",
+            "--threshold-deg",
+            "0.5",
+            "--interval-secs",
+            "0.05",
+            "--count",
+            "4",
+        ]);
+        match hinge.command.sub {
+            Some(InfoSub::Motion(InfoMotionArgs {
+                sub: InfoMotionSub::Hinge(args),
+            })) => {
+                assert_eq!(args.threshold_deg, 0.5);
+                assert_eq!(args.interval_secs, 0.05);
+                assert_eq!(args.count, Some(4));
+            }
+            other => panic!("expected motion hinge subcommand, got {other:?}"),
+        }
+
+        let spatial = TestCli::parse_from(["info", "motion", "spatial", "--count", "1"]);
+        assert!(matches!(
+            spatial.command.sub,
+            Some(InfoSub::Motion(InfoMotionArgs {
+                sub: InfoMotionSub::Spatial(_)
+            }))
+        ));
+    }
+
+    #[test]
+    fn resolve_stream_bounds_and_motion_validation_enforce_limits() {
+        assert_eq!(
+            resolve_stream_bounds(None, None).unwrap(),
+            (
+                Some(1),
+                std::time::Duration::from_secs(DEFAULT_STREAM_TIMEOUT_SECS)
+            )
+        );
+        assert_eq!(
+            resolve_stream_bounds(Some(5), None).unwrap(),
+            (
+                Some(5),
+                std::time::Duration::from_secs(DEFAULT_STREAM_TIMEOUT_SECS)
+            )
+        );
+        assert_eq!(
+            resolve_stream_bounds(None, Some(7)).unwrap(),
+            (None, std::time::Duration::from_secs(7))
+        );
+        assert!(resolve_stream_bounds(None, Some(0)).is_err());
+
+        assert!(validate_motion_stream_args(1.0, 0.1).is_ok());
+        assert!(validate_motion_stream_args(0.0, 0.05).is_ok());
+        assert!(validate_motion_stream_args(-1.0, 0.1).is_err());
+        assert!(validate_motion_stream_args(1.0, 0.0).is_err());
+        assert!(validate_motion_stream_args(f64::NAN, 0.1).is_err());
     }
 
     #[test]
