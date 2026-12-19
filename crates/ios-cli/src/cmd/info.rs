@@ -122,7 +122,12 @@ impl InfoCmd {
             match sub {
                 InfoSub::Display(args) => {
                     if args.stream {
-                        let mut client = connect_deviceinfo_client(&udid).await?;
+                        let (_device, mut client) = connect_deviceinfo_client(
+                            &udid,
+                            ios_core::deviceinfo::FEATURE_DISPLAY_INFO_UPDATES,
+                            "CoreDevice display info updates are not supported by this device's DeveloperDiskImage (requires iOS 27+)",
+                        )
+                        .await?;
                         print_deviceinfo_stream(
                             client.display_info_updates(),
                             args.count,
@@ -178,7 +183,12 @@ impl InfoCmd {
                     return Ok(());
                 }
                 InfoSub::Standby(args) => {
-                    let mut client = connect_deviceinfo_client(&udid).await?;
+                    let (_device, mut client) = connect_deviceinfo_client(
+                        &udid,
+                        ios_core::deviceinfo::FEATURE_STREAM_STANDBY_STATE,
+                        "CoreDevice StandBy state updates are not supported by this device's DeveloperDiskImage (requires iOS 27+)",
+                    )
+                    .await?;
                     print_deviceinfo_stream(
                         client.standby_state_updates(),
                         args.count,
@@ -199,7 +209,12 @@ impl InfoCmd {
                             print_coredevice_value(&value, json)?;
                         }
                         InfoMotionSub::State(stream_args) => {
-                            let mut client = connect_deviceinfo_client(&udid).await?;
+                            let (_device, mut client) = connect_deviceinfo_client(
+                                &udid,
+                                ios_core::deviceinfo::FEATURE_MONITOR_MOTION,
+                                "CoreDevice motion updates are not supported by this device's DeveloperDiskImage (requires iOS 27+)",
+                            )
+                            .await?;
                             print_deviceinfo_stream(
                                 client.device_motion_state_updates(),
                                 stream_args.count,
@@ -213,7 +228,12 @@ impl InfoCmd {
                                 stream_args.threshold_deg,
                                 stream_args.interval_secs,
                             )?;
-                            let mut client = connect_deviceinfo_client(&udid).await?;
+                            let (_device, mut client) = connect_deviceinfo_client(
+                                &udid,
+                                ios_core::deviceinfo::FEATURE_MONITOR_MOTION,
+                                "CoreDevice hinge angle updates are not supported by this device's DeveloperDiskImage (requires iOS 27+)",
+                            )
+                            .await?;
                             print_deviceinfo_stream(
                                 client.hinge_angle_updates(
                                     stream_args.threshold_deg.to_radians(),
@@ -230,7 +250,12 @@ impl InfoCmd {
                                 stream_args.threshold_deg,
                                 stream_args.interval_secs,
                             )?;
-                            let mut client = connect_deviceinfo_client(&udid).await?;
+                            let (_device, mut client) = connect_deviceinfo_client(
+                                &udid,
+                                ios_core::deviceinfo::FEATURE_MONITOR_MOTION,
+                                "CoreDevice spatial orientation updates are not supported by this device's DeveloperDiskImage (requires iOS 27+)",
+                            )
+                            .await?;
                             print_deviceinfo_stream(
                                 client.spatial_orientation_updates(
                                     stream_args.threshold_deg.to_radians(),
@@ -338,7 +363,14 @@ enum CoreDeviceInfoKind {
     MotionCapabilities,
 }
 
-async fn connect_deviceinfo_client(udid: &str) -> Result<ios_core::deviceinfo::DeviceInfoClient> {
+async fn connect_deviceinfo_client(
+    udid: &str,
+    required_feature: &'static str,
+    unsupported_message: &'static str,
+) -> Result<(
+    ios_core::device::ConnectedDevice,
+    ios_core::deviceinfo::DeviceInfoClient,
+)> {
     let device = connect(
         udid,
         ConnectOptions {
@@ -348,13 +380,21 @@ async fn connect_deviceinfo_client(udid: &str) -> Result<ios_core::deviceinfo::D
         },
     )
     .await?;
-    let xpc = device
-        .connect_xpc_service(ios_core::deviceinfo::SERVICE_NAME)
+    if device.rsd().map(|rsd| {
+        rsd.resolved_feature_evidence(ios_core::deviceinfo::SERVICE_NAME, required_feature)
+    }) == Some(ios_core::RsdFeatureEvidence::NotAdvertised)
+    {
+        return Err(crate::output::unsupported_cli_decision(unsupported_message));
+    }
+    let (xpc, metadata) = device
+        .connect_xpc_service_with_metadata(ios_core::deviceinfo::SERVICE_NAME)
         .await?;
-    Ok(ios_core::deviceinfo::DeviceInfoClient::new(
+    let client = ios_core::deviceinfo::DeviceInfoClient::new_with_features(
         xpc,
         udid.to_string(),
-    ))
+        metadata.features,
+    );
+    Ok((device, client))
 }
 
 async fn query_diagnostics_display_info(
@@ -369,7 +409,30 @@ async fn query_diagnostics_display_info(
 }
 
 async fn query_coredevice_info(udid: &str, kind: CoreDeviceInfoKind) -> Result<plist::Value> {
-    let mut client = connect_deviceinfo_client(udid).await?;
+    let (required_feature, unsupported_message) = match kind {
+        CoreDeviceInfoKind::DeviceInfo => (
+            ios_core::deviceinfo::FEATURE_GET_DEVICE_INFO,
+            "CoreDevice device info is not supported by this device's DeveloperDiskImage",
+        ),
+        CoreDeviceInfoKind::DisplayInfo => (
+            ios_core::deviceinfo::FEATURE_GET_DISPLAY_INFO,
+            "CoreDevice display info is not supported by this device's DeveloperDiskImage",
+        ),
+        CoreDeviceInfoKind::LockState => (
+            ios_core::deviceinfo::FEATURE_GET_LOCKSTATE,
+            "CoreDevice lock state is not supported by this device's DeveloperDiskImage",
+        ),
+        CoreDeviceInfoKind::AuthIdentifiers => (
+            ios_core::deviceinfo::FEATURE_GET_AUTH_LISTING_IDENTIFIERS,
+            "CoreDevice auth identifiers are not supported by this device's DeveloperDiskImage",
+        ),
+        CoreDeviceInfoKind::MotionCapabilities => (
+            ios_core::deviceinfo::FEATURE_MONITOR_MOTION,
+            "CoreDevice motion capabilities are not supported by this device's DeveloperDiskImage (requires iOS 27+)",
+        ),
+    };
+    let (_device, mut client) =
+        connect_deviceinfo_client(udid, required_feature, unsupported_message).await?;
     let output = match kind {
         CoreDeviceInfoKind::DeviceInfo => client.get_device_info().await?,
         CoreDeviceInfoKind::DisplayInfo => client.get_display_info().await?,

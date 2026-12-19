@@ -10,15 +10,13 @@ use crate::xpc::{XpcClient, XpcError, XpcValue};
 
 pub const SERVICE_NAME: &str = "com.apple.coredevice.deviceinfo";
 
-const FEATURE_GET_DEVICE_INFO: &str = "com.apple.coredevice.feature.getdeviceinfo";
-const FEATURE_GET_DISPLAY_INFO: &str = "com.apple.coredevice.feature.getdisplayinfo";
-#[cfg(feature = "tunnel")]
-const FEATURE_DISPLAY_INFO_UPDATES: &str = "com.apple.coredevice.feature.displayinfoupdates";
-#[cfg(feature = "tunnel")]
-const FEATURE_STREAM_STANDBY_STATE: &str = "com.apple.coredevice.feature.streamstandbystate";
-const FEATURE_GET_AUTH_LISTING_IDENTIFIERS: &str =
+pub const FEATURE_GET_DEVICE_INFO: &str = "com.apple.coredevice.feature.getdeviceinfo";
+pub const FEATURE_GET_DISPLAY_INFO: &str = "com.apple.coredevice.feature.getdisplayinfo";
+pub const FEATURE_DISPLAY_INFO_UPDATES: &str = "com.apple.coredevice.feature.displayinfoupdates";
+pub const FEATURE_STREAM_STANDBY_STATE: &str = "com.apple.coredevice.feature.streamstandbystate";
+pub const FEATURE_GET_AUTH_LISTING_IDENTIFIERS: &str =
     "com.apple.coredevice.feature.getauthlistingidentifiers";
-const FEATURE_MONITOR_MOTION: &str = "com.apple.coredevice.feature.monitormotion";
+pub const FEATURE_MONITOR_MOTION: &str = "com.apple.coredevice.feature.monitormotion";
 #[cfg(feature = "tunnel")]
 const ACTION_STREAM_DEVICE_MOTION_STATE: &str =
     "com.apple.coredevice.action.streamdevicemotionstate";
@@ -27,8 +25,8 @@ const ACTION_STREAM_HINGE_ANGLE: &str = "com.apple.coredevice.action.streamhinge
 #[cfg(feature = "tunnel")]
 const ACTION_STREAM_SPATIAL_ORIENTATION: &str =
     "com.apple.coredevice.action.streamspatialorientation";
-const FEATURE_QUERY_MOBILEGESTALT: &str = "com.apple.coredevice.feature.querymobilegestalt";
-const FEATURE_GET_LOCKSTATE: &str = "com.apple.coredevice.feature.getlockstate";
+pub const FEATURE_QUERY_MOBILEGESTALT: &str = "com.apple.coredevice.feature.querymobilegestalt";
+pub const FEATURE_GET_LOCKSTATE: &str = "com.apple.coredevice.feature.getlockstate";
 #[cfg(feature = "tunnel")]
 const HINGE_ANGLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(feature = "tunnel")]
@@ -266,6 +264,7 @@ pub enum DeviceInfoError {
 pub struct DeviceInfoClient {
     client: XpcClient,
     device_identifier: String,
+    service_features: Option<Vec<String>>,
 }
 
 impl DeviceInfoClient {
@@ -273,7 +272,39 @@ impl DeviceInfoClient {
         Self {
             client,
             device_identifier: device_identifier.into(),
+            service_features: None,
         }
+    }
+
+    pub fn new_with_features<I, S>(
+        client: XpcClient,
+        device_identifier: impl Into<String>,
+        service_features: I,
+    ) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            client,
+            device_identifier: device_identifier.into(),
+            service_features: Some(service_features.into_iter().map(Into::into).collect()),
+        }
+    }
+
+    fn feature_is_known_and_missing(&self, feature: &str) -> bool {
+        self.service_features.as_deref().is_some_and(|features| {
+            !features.is_empty() && !features.iter().any(|item| item == feature)
+        })
+    }
+
+    fn ensure_feature(&self, feature: &str) -> Result<(), DeviceInfoError> {
+        if self.feature_is_known_and_missing(feature) {
+            return Err(DeviceInfoError::Protocol(format!(
+                "CoreDevice feature {feature} is not advertised by RSD"
+            )));
+        }
+        Ok(())
     }
 
     pub async fn get_device_info(&mut self) -> Result<XpcValue, DeviceInfoError> {
@@ -329,12 +360,25 @@ impl DeviceInfoClient {
     pub fn display_info_updates(
         &mut self,
     ) -> impl futures_core::Stream<Item = Result<XpcValue, DeviceInfoError>> + '_ {
-        map_stream_errors(crate::services::coredevice::stream_invoke(
-            &mut self.client,
-            &self.device_identifier,
-            FEATURE_DISPLAY_INFO_UPDATES,
-            XpcValue::Dictionary(IndexMap::new()),
-        ))
+        let feature_missing = self.feature_is_known_and_missing(FEATURE_DISPLAY_INFO_UPDATES);
+        async_stream::try_stream! {
+            if feature_missing {
+                Err(DeviceInfoError::Protocol(format!(
+                    "CoreDevice feature {FEATURE_DISPLAY_INFO_UPDATES} is not advertised by RSD"
+                )))?;
+            }
+            let mut stream = Box::pin(map_stream_errors(
+                crate::services::coredevice::stream_invoke(
+                    &mut self.client,
+                    &self.device_identifier,
+                    FEATURE_DISPLAY_INFO_UPDATES,
+                    XpcValue::Dictionary(IndexMap::new()),
+                ),
+            ));
+            while let Some(item) = stream.next().await {
+                yield item?;
+            }
+        }
     }
 
     /// Stream StandBy and lock-screen visibility snapshots.
@@ -342,12 +386,25 @@ impl DeviceInfoClient {
     pub fn standby_state_updates(
         &mut self,
     ) -> impl futures_core::Stream<Item = Result<XpcValue, DeviceInfoError>> + '_ {
-        map_stream_errors(crate::services::coredevice::stream_invoke(
-            &mut self.client,
-            &self.device_identifier,
-            FEATURE_STREAM_STANDBY_STATE,
-            XpcValue::Dictionary(IndexMap::new()),
-        ))
+        let feature_missing = self.feature_is_known_and_missing(FEATURE_STREAM_STANDBY_STATE);
+        async_stream::try_stream! {
+            if feature_missing {
+                Err(DeviceInfoError::Protocol(format!(
+                    "CoreDevice feature {FEATURE_STREAM_STANDBY_STATE} is not advertised by RSD"
+                )))?;
+            }
+            let mut stream = Box::pin(map_stream_errors(
+                crate::services::coredevice::stream_invoke(
+                    &mut self.client,
+                    &self.device_identifier,
+                    FEATURE_STREAM_STANDBY_STATE,
+                    XpcValue::Dictionary(IndexMap::new()),
+                ),
+            ));
+            while let Some(item) = stream.next().await {
+                yield item?;
+            }
+        }
     }
 
     /// Stream CoreMotion device motion state snapshots.
@@ -355,13 +412,26 @@ impl DeviceInfoClient {
     pub fn device_motion_state_updates(
         &mut self,
     ) -> impl futures_core::Stream<Item = Result<XpcValue, DeviceInfoError>> + '_ {
-        map_stream_errors(crate::services::coredevice::stream_invoke_with_action(
-            &mut self.client,
-            &self.device_identifier,
-            FEATURE_MONITOR_MOTION,
-            Some(ACTION_STREAM_DEVICE_MOTION_STATE),
-            XpcValue::Dictionary(IndexMap::new()),
-        ))
+        let feature_missing = self.feature_is_known_and_missing(FEATURE_MONITOR_MOTION);
+        async_stream::try_stream! {
+            if feature_missing {
+                Err(DeviceInfoError::Protocol(format!(
+                    "CoreDevice feature {FEATURE_MONITOR_MOTION} is not advertised by RSD"
+                )))?;
+            }
+            let mut stream = Box::pin(map_stream_errors(
+                crate::services::coredevice::stream_invoke_with_action(
+                    &mut self.client,
+                    &self.device_identifier,
+                    FEATURE_MONITOR_MOTION,
+                    Some(ACTION_STREAM_DEVICE_MOTION_STATE),
+                    XpcValue::Dictionary(IndexMap::new()),
+                ),
+            ));
+            while let Some(item) = stream.next().await {
+                yield item?;
+            }
+        }
     }
 
     /// Stream foldable hinge angle updates.
@@ -374,13 +444,26 @@ impl DeviceInfoClient {
         change_threshold_rad: f64,
         update_interval_sec: f64,
     ) -> impl futures_core::Stream<Item = Result<XpcValue, DeviceInfoError>> + '_ {
-        map_stream_errors(crate::services::coredevice::stream_invoke_with_action(
-            &mut self.client,
-            &self.device_identifier,
-            FEATURE_MONITOR_MOTION,
-            Some(ACTION_STREAM_HINGE_ANGLE),
-            build_motion_stream_input(change_threshold_rad, update_interval_sec),
-        ))
+        let feature_missing = self.feature_is_known_and_missing(FEATURE_MONITOR_MOTION);
+        async_stream::try_stream! {
+            if feature_missing {
+                Err(DeviceInfoError::Protocol(format!(
+                    "CoreDevice feature {FEATURE_MONITOR_MOTION} is not advertised by RSD"
+                )))?;
+            }
+            let mut stream = Box::pin(map_stream_errors(
+                crate::services::coredevice::stream_invoke_with_action(
+                    &mut self.client,
+                    &self.device_identifier,
+                    FEATURE_MONITOR_MOTION,
+                    Some(ACTION_STREAM_HINGE_ANGLE),
+                    build_motion_stream_input(change_threshold_rad, update_interval_sec),
+                ),
+            ));
+            while let Some(item) = stream.next().await {
+                yield item?;
+            }
+        }
     }
 
     /// Stream spatial orientation attitude updates.
@@ -393,13 +476,26 @@ impl DeviceInfoClient {
         change_threshold_rad: f64,
         update_interval_sec: f64,
     ) -> impl futures_core::Stream<Item = Result<XpcValue, DeviceInfoError>> + '_ {
-        map_stream_errors(crate::services::coredevice::stream_invoke_with_action(
-            &mut self.client,
-            &self.device_identifier,
-            FEATURE_MONITOR_MOTION,
-            Some(ACTION_STREAM_SPATIAL_ORIENTATION),
-            build_motion_stream_input(change_threshold_rad, update_interval_sec),
-        ))
+        let feature_missing = self.feature_is_known_and_missing(FEATURE_MONITOR_MOTION);
+        async_stream::try_stream! {
+            if feature_missing {
+                Err(DeviceInfoError::Protocol(format!(
+                    "CoreDevice feature {FEATURE_MONITOR_MOTION} is not advertised by RSD"
+                )))?;
+            }
+            let mut stream = Box::pin(map_stream_errors(
+                crate::services::coredevice::stream_invoke_with_action(
+                    &mut self.client,
+                    &self.device_identifier,
+                    FEATURE_MONITOR_MOTION,
+                    Some(ACTION_STREAM_SPATIAL_ORIENTATION),
+                    build_motion_stream_input(change_threshold_rad, update_interval_sec),
+                ),
+            ));
+            while let Some(item) = stream.next().await {
+                yield item?;
+            }
+        }
     }
 
     /// Read the first valid hinge angle sample within 5 seconds and return it
@@ -436,9 +532,10 @@ impl DeviceInfoClient {
         feature_identifier: &str,
         input: XpcValue,
     ) -> Result<XpcValue, DeviceInfoError> {
+        self.ensure_feature(feature_identifier)?;
         let response = self
             .client
-            .call(build_request(
+            .call_any_stream(build_request(
                 &self.device_identifier,
                 feature_identifier,
                 input,
@@ -1002,5 +1099,193 @@ mod tests {
             ),
         ]));
         assert!(parse_hinge_angle_degrees(&invalid).is_err());
+    }
+
+    #[cfg(feature = "tunnel")]
+    fn test_h2_frame(frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+        let len = payload.len();
+        let mut out = Vec::with_capacity(9 + len);
+        out.push(((len >> 16) & 0xFF) as u8);
+        out.push(((len >> 8) & 0xFF) as u8);
+        out.push((len & 0xFF) as u8);
+        out.push(frame_type);
+        out.push(flags);
+        out.extend_from_slice(&(stream_id & 0x7FFF_FFFF).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[cfg(feature = "tunnel")]
+    async fn read_test_h2_frame(peer: &mut tokio::io::DuplexStream) -> (u8, u32, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut header = [0u8; 9];
+        peer.read_exact(&mut header).await.unwrap();
+        let size = ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | header[2] as usize;
+        let mut body = vec![0u8; size];
+        peer.read_exact(&mut body).await.unwrap();
+        (
+            header[3],
+            u32::from_be_bytes(header[5..9].try_into().unwrap()),
+            body,
+        )
+    }
+
+    #[cfg(feature = "tunnel")]
+    async fn test_xpc_client() -> (XpcClient, tokio::io::DuplexStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (stream, mut peer) = tokio::io::duplex(4096);
+        let (client, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(XpcClient::connect_stream(stream), async {
+                let mut preface = [0u8; 58];
+                peer.read_exact(&mut preface).await.unwrap();
+                assert_eq!(&preface[..24], crate::xpc::h2_raw::H2_PREFACE);
+                peer.write_all(&test_h2_frame(0x04, 0, 0, &[]))
+                    .await
+                    .unwrap();
+                assert_eq!(read_test_h2_frame(&mut peer).await.0, 0x04);
+                let empty = crate::xpc::message::encode_message(&XpcMessage {
+                    flags: crate::xpc::message::flags::ALWAYS_SET,
+                    msg_id: 0,
+                    body: None,
+                })
+                .unwrap();
+                for (index, stream_id) in [1u32, 1, 3].into_iter().enumerate() {
+                    if index < 2 {
+                        let (frame_type, id, _) = read_test_h2_frame(&mut peer).await;
+                        assert_eq!((frame_type, id), (0x01, if index == 0 { 1 } else { 3 }));
+                    }
+                    let (frame_type, id, _) = read_test_h2_frame(&mut peer).await;
+                    assert_eq!((frame_type, id), (0x00, stream_id));
+                    peer.write_all(&test_h2_frame(0x00, 0, stream_id, &empty))
+                        .await
+                        .unwrap();
+                }
+            })
+        })
+        .await
+        .unwrap();
+        (client.unwrap(), peer)
+    }
+
+    #[cfg(feature = "tunnel")]
+    #[tokio::test]
+    async fn invoke_accepts_reply_on_client_server_stream() {
+        use tokio::io::AsyncWriteExt;
+        let (xpc, mut peer) = test_xpc_client().await;
+        let mut client = DeviceInfoClient::new_with_features(xpc, "udid", [FEATURE_GET_LOCKSTATE]);
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(client.get_lockstate(), async {
+                let (frame_type, stream_id, raw) = read_test_h2_frame(&mut peer).await;
+                assert_eq!((frame_type, stream_id), (0x00, 1));
+                let request = crate::xpc::message::decode_message(raw.into()).unwrap();
+                let reply = crate::xpc::message::encode_message(&XpcMessage {
+                    flags: crate::xpc::message::flags::ALWAYS_SET
+                        | crate::xpc::message::flags::DATA
+                        | crate::xpc::message::flags::REPLY,
+                    msg_id: request.msg_id,
+                    body: Some(XpcValue::Dictionary(IndexMap::from([(
+                        "CoreDevice.output".to_string(),
+                        XpcValue::Dictionary(IndexMap::from([(
+                            "passcodeLocked".to_string(),
+                            XpcValue::Bool(false),
+                        )])),
+                    )]))),
+                })
+                .unwrap();
+                // Reply on stream 1 (clientServer) rather than stream 3.
+                peer.write_all(&test_h2_frame(0x00, 0, 1, &reply))
+                    .await
+                    .unwrap();
+            })
+        })
+        .await
+        .unwrap();
+        let output = result.expect("stream-1 reply should be accepted");
+        assert_eq!(
+            output.as_dict().and_then(|d| d.get("passcodeLocked")),
+            Some(&XpcValue::Bool(false))
+        );
+    }
+
+    #[cfg(feature = "tunnel")]
+    #[tokio::test]
+    async fn new_with_features_rejects_unadvertised_feature_without_sending() {
+        use tokio::io::AsyncReadExt;
+        let (xpc, mut peer) = test_xpc_client().await;
+        let mut client =
+            DeviceInfoClient::new_with_features(xpc, "udid", [FEATURE_GET_DEVICE_INFO]);
+
+        let invoke_err = client
+            .get_display_info()
+            .await
+            .expect_err("unadvertised feature should fail before sending");
+        assert!(matches!(
+            invoke_err,
+            DeviceInfoError::Protocol(ref msg) if msg.contains(FEATURE_GET_DISPLAY_INFO)
+        ));
+
+        let mut display_stream = Box::pin(client.display_info_updates());
+        let display_err = display_stream
+            .next()
+            .await
+            .expect("stream should yield an error")
+            .expect_err("unadvertised display stream should fail before sending");
+        assert!(matches!(
+            display_err,
+            DeviceInfoError::Protocol(ref msg) if msg.contains(FEATURE_DISPLAY_INFO_UPDATES)
+        ));
+        drop(display_stream);
+
+        let mut standby_stream = Box::pin(client.standby_state_updates());
+        let standby_err = standby_stream
+            .next()
+            .await
+            .expect("stream should yield an error")
+            .expect_err("unadvertised standby stream should fail before sending");
+        assert!(matches!(
+            standby_err,
+            DeviceInfoError::Protocol(ref msg) if msg.contains(FEATURE_STREAM_STANDBY_STATE)
+        ));
+        drop(standby_stream);
+
+        let mut motion_stream = Box::pin(client.device_motion_state_updates());
+        let motion_err = motion_stream
+            .next()
+            .await
+            .expect("stream should yield an error")
+            .expect_err("unadvertised motion stream should fail before sending");
+        assert!(matches!(
+            motion_err,
+            DeviceInfoError::Protocol(ref msg) if msg.contains(FEATURE_MONITOR_MOTION)
+        ));
+        drop(motion_stream);
+
+        // No wire request should have been written to the peer.
+        let mut buf = [0u8; 16];
+        let read_res =
+            tokio::time::timeout(std::time::Duration::from_millis(50), peer.read(&mut buf)).await;
+        assert!(read_res.is_err(), "unexpected bytes sent to peer");
+
+        // An empty advertised feature list remains permissive for older transports.
+        let (xpc_empty, mut peer_empty) = test_xpc_client().await;
+        let mut permissive =
+            DeviceInfoClient::new_with_features(xpc_empty, "udid", Vec::<String>::new());
+        assert!(!permissive.feature_is_known_and_missing(FEATURE_GET_DISPLAY_INFO));
+        let (sent, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let fut = permissive.get_display_info();
+            tokio::pin!(fut);
+            let mut got_frame = false;
+            tokio::select! {
+                _ = &mut fut => {}
+                res = read_test_h2_frame(&mut peer_empty) => {
+                    assert_eq!((res.0, res.1), (0x00, 1));
+                    got_frame = true;
+                }
+            }
+            (got_frame, ())
+        })
+        .await
+        .unwrap();
+        assert!(sent, "empty feature list should permit sending request");
     }
 }

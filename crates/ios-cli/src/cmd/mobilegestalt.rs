@@ -69,10 +69,14 @@ async fn query_mobilegestalt_via_coredevice(udid: &str, keys: &[&str]) -> Result
         },
     )
     .await?;
-    let xpc = device
-        .connect_xpc_service(ios_core::deviceinfo::SERVICE_NAME)
+    let (xpc, metadata) = device
+        .connect_xpc_service_with_metadata(ios_core::deviceinfo::SERVICE_NAME)
         .await?;
-    let mut client = ios_core::deviceinfo::DeviceInfoClient::new(xpc, udid.to_string());
+    let mut client = ios_core::deviceinfo::DeviceInfoClient::new_with_features(
+        xpc,
+        udid.to_string(),
+        metadata.features,
+    );
     let output = client.query_mobilegestalt(keys).await?;
     Ok(coredevice_mobilegestalt_output_to_plist(output))
 }
