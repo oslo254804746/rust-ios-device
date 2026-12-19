@@ -56,6 +56,8 @@ pub struct AutomationSession {
     implicit_wait_timeout_ms: u64,
     page_load_timeout_ms: u64,
     next_command_id: Option<u64>,
+    wait_for_navigation_before_commands: bool,
+    close_all_contexts_on_stop: bool,
 }
 
 impl AutomationSession {
@@ -81,6 +83,8 @@ impl AutomationSession {
             implicit_wait_timeout_ms: 0,
             page_load_timeout_ms: 3_000_000,
             next_command_id: Some(1),
+            wait_for_navigation_before_commands: false,
+            close_all_contexts_on_stop: false,
         }
     }
 
@@ -110,6 +114,51 @@ impl AutomationSession {
 
     pub fn set_implicit_wait_timeout(&mut self, timeout: Duration) {
         self.implicit_wait_timeout_ms = timeout.as_millis() as u64;
+    }
+
+    /// When enabled, send `Automation.waitForNavigationToComplete` before
+    /// `find_elements`, `current_url`, `get_title`, `navigate`, `go_back`,
+    /// `go_forward`, and `refresh`. Defaults to `false` to preserve the wire
+    /// sequence expected by single-step callers and strict mock peers.
+    pub fn set_wait_for_navigation_before_commands(&mut self, enabled: bool) {
+        self.wait_for_navigation_before_commands = enabled;
+    }
+
+    /// When enabled, `stop_session` queries `Automation.getBrowsingContexts`
+    /// and attempts to close every returned handle (falling back to
+    /// `top_level_handle`). Defaults to `false` to preserve single-context
+    /// teardown sequences expected by strict mock peers.
+    pub fn set_close_all_contexts_on_stop(&mut self, enabled: bool) {
+        self.close_all_contexts_on_stop = enabled;
+    }
+
+    pub async fn wait_for_navigation_to_complete<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        client: &mut WebInspectorClient<S>,
+    ) -> Result<(), WebInspectorError> {
+        let handle = self.require_top_level_handle()?;
+        let _ = self
+            .send_command_and_wait(
+                client,
+                "waitForNavigationToComplete",
+                json!({
+                    "browsingContextHandle": handle,
+                    "pageLoadTimeout": self.page_load_timeout_ms,
+                }),
+                Duration::from_secs(10),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn maybe_wait_for_navigation<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        client: &mut WebInspectorClient<S>,
+    ) -> Result<(), WebInspectorError> {
+        if self.wait_for_navigation_before_commands {
+            self.wait_for_navigation_to_complete(client).await?;
+        }
+        Ok(())
     }
 
     /// One capped total covers the automation request, listings and socket
@@ -188,17 +237,64 @@ impl AutomationSession {
         &mut self,
         client: &mut WebInspectorClient<S>,
     ) -> Result<(), WebInspectorError> {
-        let Some(handle) = self.top_level_handle.clone() else {
+        if self.top_level_handle.is_none() && !self.close_all_contexts_on_stop {
             return Ok(());
+        }
+        let fallback = self.top_level_handle.clone();
+        let handles = if self.close_all_contexts_on_stop {
+            match self
+                .send_command_and_wait(
+                    client,
+                    "getBrowsingContexts",
+                    JsonValue::Object(Default::default()),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                Ok(response) => {
+                    let listed = extract_browsing_context_handles(&response);
+                    if listed.is_empty() {
+                        fallback.into_iter().collect::<Vec<_>>()
+                    } else {
+                        listed
+                    }
+                }
+                Err(error) => {
+                    if !client.is_usable() {
+                        return Err(error);
+                    }
+                    fallback.into_iter().collect::<Vec<_>>()
+                }
+            }
+        } else {
+            fallback.into_iter().collect::<Vec<_>>()
         };
-        let _ = self
-            .send_command_and_wait(
-                client,
-                "closeBrowsingContext",
-                json!({ "handle": handle }),
-                Duration::from_secs(10),
-            )
-            .await?;
+        if handles.is_empty() {
+            self.top_level_handle = None;
+            return Ok(());
+        }
+        let mut first_error = None;
+        for handle in handles {
+            if !client.is_usable() {
+                break;
+            }
+            if let Err(error) = self
+                .send_command_and_wait(
+                    client,
+                    "closeBrowsingContext",
+                    json!({ "handle": handle }),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         self.top_level_handle = None;
         Ok(())
     }
@@ -208,6 +304,7 @@ impl AutomationSession {
         client: &mut WebInspectorClient<S>,
         url: &str,
     ) -> Result<(), WebInspectorError> {
+        self.maybe_wait_for_navigation(client).await?;
         let handle = self.require_top_level_handle()?;
         let _ = self
             .send_command_and_wait(
@@ -228,6 +325,7 @@ impl AutomationSession {
         &mut self,
         client: &mut WebInspectorClient<S>,
     ) -> Result<(), WebInspectorError> {
+        self.maybe_wait_for_navigation(client).await?;
         let handle = self.require_top_level_handle()?;
         let _ = self
             .send_command_and_wait(
@@ -247,6 +345,7 @@ impl AutomationSession {
         &mut self,
         client: &mut WebInspectorClient<S>,
     ) -> Result<(), WebInspectorError> {
+        self.maybe_wait_for_navigation(client).await?;
         let handle = self.require_top_level_handle()?;
         let _ = self
             .send_command_and_wait(
@@ -266,6 +365,7 @@ impl AutomationSession {
         &mut self,
         client: &mut WebInspectorClient<S>,
     ) -> Result<(), WebInspectorError> {
+        self.maybe_wait_for_navigation(client).await?;
         let handle = self.require_top_level_handle()?;
         let _ = self
             .send_command_and_wait(
@@ -285,6 +385,7 @@ impl AutomationSession {
         &mut self,
         client: &mut WebInspectorClient<S>,
     ) -> Result<Option<String>, WebInspectorError> {
+        self.maybe_wait_for_navigation(client).await?;
         let context = self.get_browsing_context(client).await?;
         Ok(context
             .get("url")
@@ -367,6 +468,7 @@ impl AutomationSession {
         &mut self,
         client: &mut WebInspectorClient<S>,
     ) -> Result<String, WebInspectorError> {
+        self.maybe_wait_for_navigation(client).await?;
         Ok(self
             .evaluate_js_function(client, "function() { return document.title; }", &[], false)
             .await?
@@ -517,6 +619,7 @@ impl AutomationSession {
         single: bool,
         root: Option<JsonValue>,
     ) -> Result<Vec<JsonValue>, WebInspectorError> {
+        self.maybe_wait_for_navigation(client).await?;
         let (strategy, query) = normalized_locator(by, value);
         let response = self
             .evaluate_js_function(
@@ -657,6 +760,21 @@ fn decode_automation_result(value: &JsonValue) -> Result<JsonValue, WebInspector
     }
 }
 
+fn extract_browsing_context_handles(response: &JsonValue) -> Vec<String> {
+    response
+        .get("contexts")
+        .and_then(JsonValue::as_array)
+        .map(|contexts| {
+            contexts
+                .iter()
+                .filter_map(|context| context.get("handle").and_then(JsonValue::as_str))
+                .filter(|handle| !handle.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn normalized_locator(by: By, value: &str) -> (String, String) {
     match by {
         By::Id => ("css selector".to_string(), format!("[id=\"{value}\"]")),
@@ -732,5 +850,120 @@ mod tests {
             .expect_err("a stalled setup write must time out");
         assert_eq!(error.timeout_duration(), Some(Duration::from_millis(10)));
         assert!(crate::test_native::has_source::<tokio::time::error::Elapsed>(&error));
+    }
+
+    #[tokio::test]
+    async fn wait_for_navigation_runs_before_commands_when_enabled() {
+        use super::super::lifecycle_session_tests::{payload, request, socket};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (stream, mut peer) = duplex(16 * 1024);
+        let mut client = WebInspectorClient::with_connection_id(stream, "TEST");
+        let mut session = AutomationSession::with_page("PID:42", "com.apple.mobilesafari", "S", 2);
+        session.set_wait_for_navigation_before_commands(true);
+        session.top_level_handle = Some("ctx-1".into());
+
+        let caller = session.get_title(&mut client);
+        let server = async {
+            let first = payload(&request(&mut peer).await);
+            assert_eq!(first["method"], "Automation.waitForNavigationToComplete");
+            assert_eq!(first["params"]["browsingContextHandle"], "ctx-1");
+            peer.write_all(&socket(json!({"id": first["id"], "result": {}})))
+                .await
+                .unwrap();
+
+            let second = payload(&request(&mut peer).await);
+            assert_eq!(second["method"], "Automation.evaluateJavaScriptFunction");
+            peer.write_all(&socket(
+                json!({"id": second["id"], "result": {"result": "\"Ready\""}}),
+            ))
+            .await
+            .unwrap();
+        };
+        let (title, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(caller, server)
+        })
+        .await
+        .unwrap();
+        assert_eq!(title.unwrap(), "Ready");
+        drop(client);
+        let mut trailing = Vec::new();
+        peer.read_to_end(&mut trailing).await.unwrap();
+        assert!(trailing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_session_closes_all_contexts_and_falls_back_to_top_level_handle() {
+        use super::super::lifecycle_session_tests::{payload, request, socket};
+        use tokio::io::AsyncWriteExt;
+        let (stream, mut peer) = duplex(16 * 1024);
+        let mut client = WebInspectorClient::with_connection_id(stream, "TEST");
+        let mut session = AutomationSession::with_page("PID:42", "com.apple.mobilesafari", "S", 2);
+        session.set_close_all_contexts_on_stop(true);
+        session.top_level_handle = Some("ctx-1".into());
+
+        let caller = session.stop_session(&mut client);
+        let server = async {
+            let list = payload(&request(&mut peer).await);
+            assert_eq!(list["method"], "Automation.getBrowsingContexts");
+            peer.write_all(&socket(json!({
+                "id": list["id"],
+                "result": {"contexts": [{"handle": "ctx-1"}, {"handle": "ctx-2"}]}
+            })))
+            .await
+            .unwrap();
+
+            let mut closed = Vec::new();
+            for _ in 0..2 {
+                let close = payload(&request(&mut peer).await);
+                assert_eq!(close["method"], "Automation.closeBrowsingContext");
+                closed.push(close["params"]["handle"].as_str().unwrap().to_string());
+                peer.write_all(&socket(json!({"id": close["id"], "result": {}})))
+                    .await
+                    .unwrap();
+            }
+            closed
+        };
+        let (res, closed) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(caller, server)
+        })
+        .await
+        .unwrap();
+        res.unwrap();
+        assert_eq!(closed, vec!["ctx-1", "ctx-2"]);
+        assert!(session.top_level_handle.is_none());
+
+        // Case 2: getBrowsingContexts returns protocol error -> falls back to top_level_handle.
+        let (stream, mut peer) = duplex(16 * 1024);
+        let mut client = WebInspectorClient::with_connection_id(stream, "TEST");
+        let mut session = AutomationSession::with_page("PID:42", "com.apple.mobilesafari", "S", 2);
+        session.set_close_all_contexts_on_stop(true);
+        session.top_level_handle = Some("ctx-fallback".into());
+
+        let caller = session.stop_session(&mut client);
+        let server = async {
+            let list = payload(&request(&mut peer).await);
+            assert_eq!(list["method"], "Automation.getBrowsingContexts");
+            peer.write_all(&socket(json!({
+                "id": list["id"],
+                "error": {"code": -32601, "message": "not supported"}
+            })))
+            .await
+            .unwrap();
+
+            let close = payload(&request(&mut peer).await);
+            assert_eq!(close["method"], "Automation.closeBrowsingContext");
+            assert_eq!(close["params"]["handle"], "ctx-fallback");
+            peer.write_all(&socket(json!({"id": close["id"], "result": {}})))
+                .await
+                .unwrap();
+        };
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(caller, server)
+        })
+        .await
+        .unwrap();
+        res.unwrap();
+        assert!(session.top_level_handle.is_none());
     }
 }

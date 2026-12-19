@@ -5,9 +5,12 @@ use super::client::{await_operation, WebInspectorOperation};
 use super::retained::admit_id;
 use super::{WebInspectorClient, WebInspectorError, WebInspectorEvent};
 use serde_json::{json, Value as JsonValue};
+use std::collections::HashMap;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Duration;
 use uuid::Uuid;
+
+const MAX_TARGET_OVERRIDES: usize = 512;
 
 /// An attached inspector's JSON traffic or a positively observed native close.
 /// `Closed` comes from an application disconnect or a complete, parsed listing
@@ -24,6 +27,8 @@ pub struct InspectorSession {
     page_id: u64,
     session_id: String,
     target_id: Option<String>,
+    provisional_target_id: Option<String>,
+    target_overrides: HashMap<String, String>,
     next_transport_id: Option<u64>,
     next_command_id: Option<u64>,
 }
@@ -47,6 +52,8 @@ impl InspectorSession {
             page_id,
             session_id: session_id.into(),
             target_id: None,
+            provisional_target_id: None,
+            target_overrides: HashMap::new(),
             next_transport_id: Some(1),
             next_command_id: Some(1),
         }
@@ -65,6 +72,53 @@ impl InspectorSession {
     }
 
     pub fn target_id(&self) -> Option<&str> {
+        self.target_id.as_deref()
+    }
+
+    pub fn provisional_target_id(&self) -> Option<&str> {
+        self.provisional_target_id.as_deref()
+    }
+
+    /// Record a target override for a request ID (for example, routing Fetch resume
+    /// commands to a provisional WebContent target that intercepted the request).
+    pub fn set_target_override(
+        &mut self,
+        request_id: impl Into<String>,
+        target_id: impl Into<String>,
+    ) {
+        if self.target_overrides.len() >= MAX_TARGET_OVERRIDES {
+            self.target_overrides.clear();
+        }
+        self.target_overrides
+            .insert(request_id.into(), target_id.into());
+    }
+
+    pub fn remove_target_override(&mut self, request_id: &str) -> Option<String> {
+        self.target_overrides.remove(request_id)
+    }
+
+    pub fn target_override(&self, request_id: &str) -> Option<&str> {
+        self.target_overrides.get(request_id).map(String::as_str)
+    }
+
+    fn resolve_target_for_command(&self, method: &str, params: &JsonValue) -> Option<&str> {
+        if matches!(
+            method,
+            "Network.interceptContinue"
+                | "Network.interceptWithRequest"
+                | "Network.interceptWithResponse"
+                | "Network.interceptRequestWithResponse"
+                | "Network.interceptRequestWithError"
+                | "Fetch.continueRequest"
+                | "Fetch.fulfillRequest"
+                | "Fetch.failRequest"
+        ) {
+            if let Some(request_id) = params.get("requestId").and_then(JsonValue::as_str) {
+                if let Some(override_target) = self.target_overrides.get(request_id) {
+                    return Some(override_target.as_str());
+                }
+            }
+        }
         self.target_id.as_deref()
     }
 
@@ -160,6 +214,32 @@ impl InspectorSession {
         method: &str,
         params: JsonValue,
     ) -> Result<u64, WebInspectorError> {
+        let target_override = self
+            .resolve_target_for_command(method, &params)
+            .map(str::to_owned);
+        self.send_command_inner(client, target_override.as_deref(), method, params)
+            .await
+    }
+
+    /// Send a command routed explicitly to a provisional or intercepting target ID.
+    pub async fn send_command_to_target<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        client: &mut WebInspectorClient<S>,
+        target_id: &str,
+        method: &str,
+        params: JsonValue,
+    ) -> Result<u64, WebInspectorError> {
+        self.send_command_inner(client, Some(target_id), method, params)
+            .await
+    }
+
+    async fn send_command_inner<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        client: &mut WebInspectorClient<S>,
+        target_id: Option<&str>,
+        method: &str,
+        params: JsonValue,
+    ) -> Result<u64, WebInspectorError> {
         client.deadline(None)?;
         let params = match params {
             JsonValue::Object(_) => params,
@@ -174,9 +254,7 @@ impl InspectorSession {
         let command_id = admit_id(self.next_command_id)?;
         // Admit both counters before consuming either. MAX is valid once;
         // None records exhaustion and prevents wraparound or identifier reuse.
-        let transport_id = self
-            .target_id
-            .as_ref()
+        let transport_id = target_id
             .map(|_| admit_id(self.next_transport_id))
             .transpose()?;
         self.next_command_id = command_id.checked_add(1);
@@ -184,7 +262,7 @@ impl InspectorSession {
             self.next_transport_id = transport_id.checked_add(1);
         }
 
-        let payload = if let Some(target_id) = &self.target_id {
+        let payload = if let Some(target_id) = target_id {
             let transport_id = transport_id.expect("target transport was admitted");
             JsonValue::Object(serde_json::Map::from_iter([
                 ("id".to_string(), JsonValue::from(transport_id)),
@@ -195,7 +273,10 @@ impl InspectorSession {
                 (
                     "params".to_string(),
                     JsonValue::Object(serde_json::Map::from_iter([
-                        ("targetId".to_string(), JsonValue::String(target_id.clone())),
+                        (
+                            "targetId".to_string(),
+                            JsonValue::String(target_id.to_string()),
+                        ),
                         (
                             "message".to_string(),
                             JsonValue::String(serde_json::to_string(&JsonValue::Object(
@@ -262,8 +343,37 @@ impl InspectorSession {
         client: &mut WebInspectorClient<S>,
         message: &JsonValue,
     ) -> Result<(), WebInspectorError> {
+        let method = message
+            .get("method")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let params = message.get("params").unwrap_or(&JsonValue::Null);
+        let target_override = self
+            .resolve_target_for_command(method, params)
+            .map(str::to_owned);
+        self.send_bridge_message_inner(client, target_override.as_deref(), message)
+            .await
+    }
+
+    /// Send a raw bridge message routed explicitly to a provisional or intercepting target ID.
+    pub async fn send_bridge_message_to_target<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        client: &mut WebInspectorClient<S>,
+        target_id: &str,
+        message: &JsonValue,
+    ) -> Result<(), WebInspectorError> {
+        self.send_bridge_message_inner(client, Some(target_id), message)
+            .await
+    }
+
+    async fn send_bridge_message_inner<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        client: &mut WebInspectorClient<S>,
+        target_id: Option<&str>,
+        message: &JsonValue,
+    ) -> Result<(), WebInspectorError> {
         client.deadline(None)?;
-        let payload = if let Some(target_id) = &self.target_id {
+        let payload = if let Some(target_id) = target_id {
             let transport_id = admit_id(self.next_transport_id)?;
             self.next_transport_id = transport_id.checked_add(1);
             json!({
@@ -314,8 +424,17 @@ impl InspectorSession {
                         "Target.dispatchMessageFromTarget missing params.message".to_string(),
                     )
                 })?;
+            let envelope_target_id = message
+                .get("params")
+                .and_then(JsonValue::as_object)
+                .and_then(|params| params.get("targetId"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned);
             let nested: JsonValue = serde_json::from_str(nested)?;
             self.observe_message(&nested)?;
+            if let Some(source_target_id) = envelope_target_id {
+                self.observe_dispatched_target_message(&source_target_id, &nested);
+            }
             return Ok(Some(nested));
         }
         Ok(Some(message.clone()))
@@ -366,6 +485,27 @@ impl InspectorSession {
         }
     }
 
+    fn observe_dispatched_target_message(&mut self, source_target_id: &str, nested: &JsonValue) {
+        let Some(method) = nested.get("method").and_then(JsonValue::as_str) else {
+            return;
+        };
+        let Some(request_id) = nested
+            .get("params")
+            .and_then(|params| params.get("requestId"))
+            .and_then(JsonValue::as_str)
+        else {
+            return;
+        };
+        if matches!(
+            method,
+            "Network.requestIntercepted" | "Network.responseIntercepted"
+        ) {
+            self.set_target_override(request_id, source_target_id);
+        } else if matches!(method, "Network.loadingFinished" | "Network.loadingFailed") {
+            self.target_overrides.remove(request_id);
+        }
+    }
+
     fn observe_message(&mut self, message: &JsonValue) -> Result<(), WebInspectorError> {
         if message
             .get("method")
@@ -392,7 +532,9 @@ impl InspectorSession {
             let target_type = target_info
                 .and_then(|info| info.get("type"))
                 .and_then(JsonValue::as_str);
-            if !is_provisional && target_type.map_or(true, |kind| kind == "page") {
+            if is_provisional && target_type.map_or(true, |kind| kind == "page") {
+                self.provisional_target_id = Some(target_id.to_string());
+            } else if !is_provisional && target_type.map_or(true, |kind| kind == "page") {
                 self.target_id = Some(target_id.to_string());
             }
         }
@@ -411,6 +553,10 @@ impl InspectorSession {
                 if self.target_id.as_deref() == Some(target_id) {
                     self.target_id = None;
                 }
+                if self.provisional_target_id.as_deref() == Some(target_id) {
+                    self.provisional_target_id = None;
+                }
+                self.target_overrides.retain(|_, tid| tid != target_id);
             }
         }
 
@@ -431,6 +577,7 @@ impl InspectorSession {
                 })?;
             if !target_id.starts_with("frame-") {
                 self.target_id = Some(target_id.to_string());
+                self.provisional_target_id = None;
             }
         }
 
@@ -545,5 +692,111 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(session.target_id(), Some("target-2"));
+    }
+
+    #[tokio::test]
+    async fn inspector_session_routes_intercept_resume_to_provisional_target_override() {
+        use tokio::io::{duplex, AsyncReadExt};
+
+        let (stream, mut peer) = duplex(16 * 1024);
+        let mut client = WebInspectorClient::with_connection_id(stream, "TEST-CONNECTION");
+        let mut session = InspectorSession::with_session_id("PID:42", 1, "TEST-SESSION");
+        session
+            .observe_message(&json!({
+                "method": "Target.targetCreated",
+                "params": {"targetInfo": {"targetId": "target-1", "type": "page"}}
+            }))
+            .unwrap();
+        session
+            .observe_message(&json!({
+                "method": "Target.targetCreated",
+                "params": {"targetInfo": {"targetId": "target-prov", "type": "page", "isProvisional": true}}
+            }))
+            .unwrap();
+        assert_eq!(session.target_id(), Some("target-1"));
+        assert_eq!(session.provisional_target_id(), Some("target-prov"));
+
+        let paused = json!({
+            "method": "Target.dispatchMessageFromTarget",
+            "params": {
+                "targetId": "target-prov",
+                "message": serde_json::to_string(&json!({
+                    "method": "Network.requestIntercepted",
+                    "params": {"requestId": "req-42"}
+                }))
+                .unwrap()
+            }
+        });
+        session.bridge_message(&paused).unwrap();
+        assert_eq!(session.target_override("req-42"), Some("target-prov"));
+
+        session
+            .send_bridge_message(
+                &mut client,
+                &json!({
+                    "id": 9,
+                    "method": "Network.interceptContinue",
+                    "params": {"requestId": "req-42", "stage": "request"}
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut len_buf = [0u8; 4];
+        peer.read_exact(&mut len_buf).await.unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+        peer.read_exact(&mut body).await.unwrap();
+        let frame: plist::Value = plist::from_bytes(&body).unwrap();
+        let data = frame.as_dictionary().unwrap()["__argument"]
+            .as_dictionary()
+            .unwrap()["WIRSocketDataKey"]
+            .as_data()
+            .unwrap();
+        let sent: JsonValue = serde_json::from_slice(data).unwrap();
+        assert_eq!(sent["method"], "Target.sendMessageToTarget");
+        assert_eq!(sent["params"]["targetId"], "target-prov");
+        let nested: JsonValue =
+            serde_json::from_str(sent["params"]["message"].as_str().unwrap()).unwrap();
+        assert_eq!(nested["method"], "Network.interceptContinue");
+        assert_eq!(nested["params"]["requestId"], "req-42");
+
+        session
+            .observe_message(&json!({
+                "method": "Target.didCommitProvisionalTarget",
+                "params": {"newTargetId": "target-prov"}
+            }))
+            .unwrap();
+        assert_eq!(session.target_id(), Some("target-prov"));
+        assert_eq!(session.provisional_target_id(), None);
+    }
+
+    #[test]
+    fn inspector_session_clears_target_override_on_destroy_and_loading_finished() {
+        let mut session = InspectorSession::with_session_id("PID:42", 1, "TEST-SESSION");
+        session.set_target_override("req-1", "target-p1");
+        session.set_target_override("req-2", "target-p2");
+        session
+            .bridge_message(&json!({
+                "method": "Target.dispatchMessageFromTarget",
+                "params": {
+                    "targetId": "target-p1",
+                    "message": serde_json::to_string(&json!({
+                        "method": "Network.loadingFinished",
+                        "params": {"requestId": "req-1"}
+                    }))
+                    .unwrap()
+                }
+            }))
+            .unwrap();
+        assert_eq!(session.target_override("req-1"), None);
+        assert_eq!(session.target_override("req-2"), Some("target-p2"));
+
+        session
+            .observe_message(&json!({
+                "method": "Target.targetDestroyed",
+                "params": {"targetId": "target-p2"}
+            }))
+            .unwrap();
+        assert_eq!(session.target_override("req-2"), None);
     }
 }

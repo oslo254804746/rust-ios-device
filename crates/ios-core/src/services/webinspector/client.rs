@@ -672,13 +672,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebInspectorClient<S> {
                 .saturating_sub(event_size(&event, MAX_EVENT_BYTES)?);
             return Ok(event);
         }
-        let mut operation = WebInspectorOperation::new(self)?;
-        let mut frame = operation.client.begin_frame()?;
-        let result = recv_plist(&mut frame.io()).await;
-        let plist = frame.finish(result)?;
-        operation.commit();
-        let result = operation.client.handle_message(plist).await;
-        operation.finish(result)
+        loop {
+            let mut operation = WebInspectorOperation::new(self)?;
+            let mut frame = operation.client.begin_frame()?;
+            let result = recv_plist(&mut frame.io()).await;
+            let plist = frame.finish(result)?;
+            operation.commit();
+            match operation.client.handle_message_inner(plist).await {
+                Ok(Some(event)) => return operation.finish(Ok(event)),
+                Ok(None) => {
+                    operation.finish(Ok(()))?;
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => return operation.finish(Err(error)),
+            }
+        }
     }
 
     /// Read one event within the shorter explicit/configured total. Zero rejects
@@ -795,10 +803,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebInspectorClient<S> {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn handle_message(
         &mut self,
         message: plist::Dictionary,
     ) -> Result<WebInspectorEvent, WebInspectorError> {
+        match self.handle_message_inner(message).await? {
+            Some(event) => Ok(event),
+            None => Err(WebInspectorError::Protocol(
+                "ignored unknown _rpc_ notification".to_string(),
+            )),
+        }
+    }
+
+    async fn handle_message_inner(
+        &mut self,
+        message: plist::Dictionary,
+    ) -> Result<Option<WebInspectorEvent>, WebInspectorError> {
         let selector = required_string(&message, "__selector")?;
         let argument = message
             .get("__argument")
@@ -817,7 +838,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebInspectorClient<S> {
                 )?);
                 self.admit_metadata(Change::Availability(&availability))?;
                 self.automation_availability = Some(availability.clone());
-                Ok(WebInspectorEvent::CurrentState { availability })
+                Ok(Some(WebInspectorEvent::CurrentState { availability }))
             }
             "_rpc_reportConnectedApplicationList:" => {
                 let applications_dict = argument
@@ -867,11 +888,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebInspectorClient<S> {
                 }
                 self.connected_application_snapshot_seen = true;
 
-                Ok(WebInspectorEvent::ConnectedApplications {
+                Ok(Some(WebInspectorEvent::ConnectedApplications {
                     applications: applications.into_values().collect(),
-                })
+                }))
             }
-            "_rpc_reportConnectedDriverList:" => Ok(WebInspectorEvent::ConnectedDrivers),
+            "_rpc_reportConnectedDriverList:" => Ok(Some(WebInspectorEvent::ConnectedDrivers)),
             "_rpc_applicationSentListing:" => {
                 let application_id =
                     required_string(argument, "WIRApplicationIdentifierKey")?.to_string();
@@ -915,33 +936,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebInspectorClient<S> {
                 self.admit_metadata(Change::Pages(&application_id, &pages))?;
                 self.application_pages.insert(application_id.clone(), pages);
 
-                Ok(WebInspectorEvent::Listing {
+                Ok(Some(WebInspectorEvent::Listing {
                     application_id,
                     pages: listed_pages,
-                })
+                }))
             }
             "_rpc_applicationUpdated:" => {
                 let application = Application::from_plist(argument)?;
                 self.admit_metadata(Change::Application(&application))?;
                 self.applications
                     .insert(application.id.clone(), application.clone());
-                Ok(WebInspectorEvent::ApplicationUpdated { application })
+                Ok(Some(WebInspectorEvent::ApplicationUpdated { application }))
             }
             "_rpc_applicationConnected:" => {
                 let application = Application::from_plist(argument)?;
                 self.admit_metadata(Change::Application(&application))?;
                 self.applications
                     .insert(application.id.clone(), application.clone());
-                Ok(WebInspectorEvent::ApplicationConnected { application })
+                Ok(Some(WebInspectorEvent::ApplicationConnected {
+                    application,
+                }))
             }
             "_rpc_applicationSentData:" => {
                 let payload = extract_json_payload(argument, "WIRMessageDataKey")?;
                 let application_id =
                     optional_string(argument, "WIRApplicationIdentifierKey").map(ToOwned::to_owned);
-                Ok(WebInspectorEvent::SocketData {
+                Ok(Some(WebInspectorEvent::SocketData {
                     application_id,
                     message: payload,
-                })
+                }))
             }
             "_rpc_applicationDisconnected:" => {
                 let application_id =
@@ -954,8 +977,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebInspectorClient<S> {
                 if self.application_pages.is_empty() {
                     self.application_pages = Default::default();
                 }
-                Ok(WebInspectorEvent::ApplicationDisconnected { application_id })
+                Ok(Some(WebInspectorEvent::ApplicationDisconnected {
+                    application_id,
+                }))
             }
+            other if other.starts_with("_rpc_") => Ok(None),
             other => Err(WebInspectorError::Protocol(format!(
                 "unsupported webinspector selector '{other}'"
             ))),
@@ -1835,5 +1861,69 @@ mod tests {
             .expect("trailing blank frame");
         assert_eq!(blank.as_string(), Some(" "));
         assert!(read_plist_value(&mut peer).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn next_event_ignores_unknown_rpc_notifications_without_invalidating() {
+        let (client_stream, mut server_stream) = duplex(16 * 1024);
+        let mut client = WebInspectorClient::with_connection_id(client_stream, "TEST");
+
+        let unknown_rpc = plist::Value::Dictionary(plist::Dictionary::from_iter([
+            (
+                "__selector".to_string(),
+                plist::Value::String("_rpc_reportAutomaticInspectionCandidate:".into()),
+            ),
+            (
+                "__argument".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::new()),
+            ),
+        ]));
+        let drivers = plist::Value::Dictionary(plist::Dictionary::from_iter([
+            (
+                "__selector".to_string(),
+                plist::Value::String("_rpc_reportConnectedDriverList:".into()),
+            ),
+            (
+                "__argument".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::new()),
+            ),
+        ]));
+
+        server_stream
+            .write_all(&encode_plist(&unknown_rpc))
+            .await
+            .unwrap();
+        server_stream
+            .write_all(&encode_plist(&drivers))
+            .await
+            .unwrap();
+
+        let event = timeout(Duration::from_secs(1), client.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, WebInspectorEvent::ConnectedDrivers));
+        assert!(client.is_usable());
+
+        let non_rpc = plist::Value::Dictionary(plist::Dictionary::from_iter([
+            (
+                "__selector".to_string(),
+                plist::Value::String("malformedSelector:".into()),
+            ),
+            (
+                "__argument".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::new()),
+            ),
+        ]));
+        server_stream
+            .write_all(&encode_plist(&non_rpc))
+            .await
+            .unwrap();
+        let err = timeout(Duration::from_secs(1), client.next_event())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, WebInspectorError::Protocol(_)));
+        assert!(!client.is_usable());
     }
 }

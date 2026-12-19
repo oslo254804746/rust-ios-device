@@ -103,6 +103,9 @@ async fn run(
         )
         .await?;
     let mut client = WebInspectorClient::new(stream);
+    if device.is_some() {
+        client.set_send_trailing_blank_frame(true);
+    }
     let mut session = Session::None;
     let primary = budget
         .drive(

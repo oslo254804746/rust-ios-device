@@ -15,6 +15,23 @@ use std::{
 const MAX_PENDING: usize = 128;
 const MAX_REQUESTS: usize = 512;
 const MAX_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
+const LOADER_ID_PREFIX: &str = "loader-";
+const BINDING_MARKER: &str = "__pymobiledevice3_binding__";
+const HISTORY_BINDING: &str = "__pymobiledevice3_navigated__";
+const ISOLATED_WORLD_ID_BASE: i64 = 0x5000_0000;
+const DESCRIBED_NODE_ID_BASE: u64 = 0x7000_0000;
+const HISTORY_HOOK_JS: &str = "(function () { \
+if (window !== window.top || history.__pymobiledevice3_navigated__) { return; } \
+Object.defineProperty(history, '__pymobiledevice3_navigated__', {value: true}); \
+const debug = console.debug.bind(console); \
+const report = (kind) => debug('__pymobiledevice3_binding__', '__pymobiledevice3_navigated__', location.href, kind); \
+for (const name of ['pushState', 'replaceState']) { \
+const original = history[name]; \
+history[name] = function () { const result = original.apply(this, arguments); report(name); return result; }; \
+} \
+addEventListener('popstate', () => report('popstate')); \
+addEventListener('hashchange', () => report('hashchange')); \
+})();";
 
 #[derive(Default, Debug)]
 pub struct PageCdpOutput {
@@ -38,6 +55,20 @@ impl PageCdpOutput {
 #[derive(Debug)]
 enum Translation {
     Pass,
+    Evaluate,
+    EvaluateAwait {
+        return_by_value: bool,
+        generate_preview: Option<bool>,
+    },
+    EvaluateAwaitSettle,
+    GetProperties {
+        accessor_properties_only: bool,
+        non_indexed_properties_only: bool,
+    },
+    InitScript {
+        identifier: String,
+    },
+    InitScriptRemove,
     ContextTree {
         event: Value,
         epoch: u64,
@@ -50,10 +81,38 @@ enum Translation {
     },
     Navigate {
         frame_id: String,
+        #[allow(dead_code)]
         url: String,
+        is_main_frame: bool,
     },
+    NavigationHistory,
     Viewport,
     Screenshot,
+    GetCookies,
+    SetCookie {
+        single: bool,
+    },
+    DeleteCookie,
+    DeleteCookieUrl {
+        name: String,
+    },
+    ClearCookies,
+    EmulateNetworkConditions {
+        params: Value,
+    },
+    DescribeNode {
+        object_id: String,
+    },
+    DescribeNodeFrameTree {
+        node: Value,
+        object_id: String,
+        name: String,
+        url: String,
+        index: Option<usize>,
+    },
+    ResolveDescribedNode,
+    GetBoxModel,
+    ScrollIntoView,
     FetchAdd {
         stage: String,
     },
@@ -100,10 +159,20 @@ pub struct PageCdpAdapter {
     frame_epochs: HashMap<String, u64>,
     tree_revision: u64,
     announced_contexts: HashMap<i64, String>,
+    announced_context_events: HashMap<i64, Value>,
+    runtime_emitted_contexts: HashSet<i64>,
     realms: HashMap<i64, (String, u64)>,
     next_realm_serial: u64,
     seen_realm_ids: HashSet<i64>,
     reused_realm_ids: HashSet<i64>,
+    next_exception_id: i64,
+    next_isolated_world_id: i64,
+    isolated_world_frames: HashMap<i64, String>,
+    isolated_world_names: HashMap<i64, String>,
+    auto_world_names: Vec<String>,
+    announced_worlds: HashSet<(String, String)>,
+    init_scripts: Vec<(String, String)>,
+    bindings: Vec<(String, Option<String>)>,
     pending_runtime_enable: Option<u64>,
     runtime_enabled: bool,
     page_enabled: bool,
@@ -111,6 +180,18 @@ pub struct PageCdpAdapter {
     network_enabled: bool,
     fetch_enabled: bool,
     fetch_stage: Option<String>,
+    fetch_rules: Vec<Value>,
+    provisional_target_id: Option<String>,
+    process_swapped_awaiting_main_frame: bool,
+    history_index: usize,
+    history_forward: usize,
+    history_walking: bool,
+    last_main_url: Option<String>,
+    document_request_ids: HashMap<String, String>,
+    document_request_device_ids: HashMap<String, String>,
+    network_conditions: Option<Value>,
+    next_described_node_id: u64,
+    described_nodes: HashMap<u64, String>,
     request_meta: HashMap<String, Value>,
     paused: HashMap<String, &'static str>,
     performance_enabled: bool,
@@ -163,6 +244,194 @@ impl PageCdpAdapter {
         }
     }
 
+    fn to_client_frame_id<'a>(&'a self, frame_id: &'a str) -> &'a str {
+        if self.alias_main_frame_to_target && self.frame_id.as_deref() == Some(frame_id) {
+            self.target_id.as_deref().unwrap_or(frame_id)
+        } else {
+            frame_id
+        }
+    }
+
+    fn canonical_frame_id(&self, frame_id: &str) -> String {
+        if self.alias_main_frame_to_target && self.target_id.as_deref() == Some(frame_id) {
+            self.frame_id.clone().unwrap_or_else(|| frame_id.to_owned())
+        } else {
+            frame_id.to_owned()
+        }
+    }
+
+    fn compose_bootstrap_script(&self) -> String {
+        let mut parts = Vec::with_capacity(1 + self.bindings.len() + self.init_scripts.len());
+        parts.push(HISTORY_HOOK_JS.to_owned());
+        for (name, scope) in &self.bindings {
+            if scope.is_none() {
+                parts.push(binding_install_script(name, None));
+            }
+        }
+        for (_, source) in &self.init_scripts {
+            parts.push(source.clone());
+        }
+        parts
+            .into_iter()
+            .map(|part| format!("try {{\n{part}\n}} catch (error) {{ console.error(error); }}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn next_internal_wire_id(&mut self) -> Option<i64> {
+        if self.next_id == i64::MIN {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id -= 1;
+        Some(id)
+    }
+
+    fn push_internal_wire(&mut self, wire: &mut Vec<Value>, method: &str, params: Value) {
+        if let Some(id) = self.next_internal_wire_id() {
+            wire.push(json!({"id": id, "method": method, "params": params}));
+        }
+    }
+
+    fn next_exception_id(&mut self) -> i64 {
+        let id = self.next_exception_id;
+        self.next_exception_id = self.next_exception_id.saturating_add(1);
+        id
+    }
+
+    fn normalize_runtime_result(&mut self, result: &mut Value) {
+        if let Some(obj) = result.get_mut("result") {
+            normalize_remote_object_subtype(obj);
+        }
+        if result.get("wasThrown").and_then(Value::as_bool) == Some(true)
+            && result.get("exceptionDetails").is_none()
+        {
+            let exception_id = self.next_exception_id();
+            synthesize_exception_details(result, exception_id);
+        }
+    }
+
+    fn to_client_ids(&self, message: &mut Value) {
+        for key in ["params", "result"] {
+            let Some(body) = message.get_mut(key).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            for id_key in ["requestId", "networkId"] {
+                if let Some(req_id) = body.get(id_key).and_then(Value::as_str) {
+                    if let Some(mapped) = self.document_request_ids.get(req_id) {
+                        body.insert(id_key.to_string(), json!(mapped));
+                    }
+                }
+            }
+            if let Some(loader) = body.get("loaderId").and_then(Value::as_str) {
+                let prefixed = prefix_loader_id(loader);
+                if prefixed != loader {
+                    body.insert("loaderId".to_string(), json!(prefixed));
+                }
+            }
+            if let Some(frame) = body.get_mut("frame") {
+                prefix_loader_ids_in_frame_node(frame);
+            }
+            if let Some(tree) = body.get_mut("frameTree") {
+                prefix_loader_ids_in_tree(tree);
+            }
+        }
+    }
+
+    fn resolve_device_request_id(&self, client_request_id: &str) -> String {
+        self.document_request_device_ids
+            .get(client_request_id)
+            .cloned()
+            .unwrap_or_else(|| client_request_id.to_owned())
+    }
+
+    fn resolve_real_context_id(&self, context_id: i64) -> Option<i64> {
+        if let Some(world_frame) = self.isolated_world_frames.get(&context_id) {
+            return self.frame_contexts.get(world_frame).copied();
+        }
+        Some(context_id)
+    }
+
+    fn binding_contexts(&self, scope: Option<&str>) -> Vec<i64> {
+        match scope {
+            None => {
+                let mut ids: Vec<i64> = self.frame_contexts.values().copied().collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            }
+            Some(world_name) => {
+                let mut ids: Vec<i64> = self
+                    .isolated_world_names
+                    .iter()
+                    .filter_map(|(id, name)| (name == world_name).then_some(*id))
+                    .collect();
+                ids.sort_unstable();
+                ids
+            }
+        }
+    }
+
+    fn frame_of_object(&self, object_id: &str) -> Option<String> {
+        let parsed: Value = serde_json::from_str(object_id).ok()?;
+        let context_id = parsed.get("injectedScriptId")?.as_i64()?;
+        self.frame_contexts
+            .iter()
+            .find_map(|(frame_id, &ctx)| (ctx == context_id).then(|| frame_id.clone()))
+            .or_else(|| self.isolated_world_frames.get(&context_id).cloned())
+    }
+
+    fn mint_isolated_world(
+        &mut self,
+        canonical_frame: &str,
+        client_frame: &str,
+        world_name: &str,
+    ) -> (i64, Value, Vec<Value>) {
+        let ctx_id = self.next_isolated_world_id;
+        self.next_isolated_world_id = self.next_isolated_world_id.saturating_add(1);
+        self.isolated_world_frames
+            .insert(ctx_id, canonical_frame.to_owned());
+        self.isolated_world_names
+            .insert(ctx_id, world_name.to_owned());
+        self.announced_worlds
+            .insert((canonical_frame.to_owned(), world_name.to_owned()));
+        let unique_id = format!("{client_frame}.{ctx_id}");
+        let event = json!({
+            "method": "Runtime.executionContextCreated",
+            "params": {
+                "context": {
+                    "id": ctx_id,
+                    "origin": "",
+                    "name": world_name,
+                    "uniqueId": unique_id,
+                    "auxData": {
+                        "isDefault": false,
+                        "type": "isolated",
+                        "frameId": client_frame
+                    }
+                }
+            }
+        });
+        let mut wire = Vec::new();
+        let binding_names: Vec<String> = self
+            .bindings
+            .iter()
+            .filter(|(_, scope)| scope.as_deref() == Some(world_name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if !binding_names.is_empty() {
+            let real_ctx = self.frame_contexts.get(canonical_frame).copied();
+            for name in binding_names {
+                let mut params = json!({"expression": binding_install_script(&name, Some(ctx_id))});
+                if let Some(real_id) = real_ctx {
+                    params["contextId"] = json!(real_id);
+                }
+                self.push_internal_wire(&mut wire, "Runtime.evaluate", params);
+            }
+        }
+        (ctx_id, event, wire)
+    }
+
     fn page_context_event(&mut self, event: Value) -> PageCdpOutput {
         let context = &event["params"]["context"];
         let (Some(frame), Some(id)) = (context["frameId"].as_str(), context["id"].as_i64()) else {
@@ -182,19 +451,51 @@ impl PageCdpAdapter {
             return context_mapping_failed();
         };
         let is_default = context["type"] == "normal";
-        self.announced_contexts.insert(id, frame.to_owned());
-        let client_frame =
-            if self.alias_main_frame_to_target && self.frame_id.as_deref() == Some(frame) {
-                self.target_id.as_deref().unwrap_or(frame)
-            } else {
-                frame
-            };
-        PageCdpOutput::client(
-            json!({"method":"Runtime.executionContextCreated","params":{"context":{
-                "id":id,"name":name,"origin":origin,
-                "auxData":{"frameId":client_frame,"isDefault":is_default,"type":if is_default {"default"} else {"isolated"}}
-            }}}),
-        )
+        let frame_owned = frame.to_owned();
+        let origin_owned = origin.to_owned();
+        let name_owned = name.to_owned();
+        self.announced_contexts.insert(id, frame_owned.clone());
+        let client_frame = self.to_client_frame_id(&frame_owned).to_owned();
+        let unique_id = format!("{client_frame}.{id}");
+        let client_event = json!({"method":"Runtime.executionContextCreated","params":{"context":{
+            "id":id,"name":name_owned,"origin":origin_owned,"uniqueId":unique_id,
+            "auxData":{"frameId":client_frame,"isDefault":is_default,"type":if is_default {"default"} else {"isolated"}}
+        }}});
+        self.announced_context_events
+            .insert(id, client_event.clone());
+        self.runtime_emitted_contexts.insert(id);
+        let mut out = PageCdpOutput::client(client_event);
+        if is_default {
+            let worlds = self.auto_world_names.clone();
+            for world_name in worlds {
+                if !self
+                    .announced_worlds
+                    .contains(&(frame_owned.clone(), world_name.clone()))
+                {
+                    let (_, world_event, world_wire) =
+                        self.mint_isolated_world(&frame_owned, &client_frame, &world_name);
+                    out.client.push(world_event);
+                    out.wire.extend(world_wire);
+                }
+            }
+            let global_bindings: Vec<String> = self
+                .bindings
+                .iter()
+                .filter(|(_, scope)| scope.is_none())
+                .map(|(bname, _)| bname.clone())
+                .collect();
+            for bname in global_bindings {
+                self.push_internal_wire(
+                    &mut out.wire,
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": binding_install_script(&bname, Some(id)),
+                        "contextId": id
+                    }),
+                );
+            }
+        }
+        out
     }
     fn retire_frame(&mut self, frame: &str) -> Vec<Value> {
         self.frame_contexts.remove(frame);
@@ -202,6 +503,28 @@ impl PageCdpAdapter {
             *epoch = epoch.wrapping_add(1);
         }
         self.realms.retain(|_, (owner, _)| owner != frame);
+        let mut isolated_ids = self
+            .isolated_world_frames
+            .iter()
+            .filter_map(|(id, owner)| (owner == frame).then_some(*id))
+            .collect::<Vec<_>>();
+        isolated_ids.sort_unstable();
+        let mut destroyed = Vec::new();
+        let client_frame = self.to_client_frame_id(frame).to_owned();
+        for id in isolated_ids {
+            self.isolated_world_frames.remove(&id);
+            if let Some(world_name) = self.isolated_world_names.remove(&id) {
+                self.announced_worlds
+                    .remove(&(frame.to_owned(), world_name));
+            }
+            destroyed.push(json!({
+                "method": "Runtime.executionContextDestroyed",
+                "params": {
+                    "executionContextId": id,
+                    "executionContextUniqueId": format!("{client_frame}.{id}")
+                }
+            }));
+        }
         let mut ids = self
             .announced_contexts
             .iter()
@@ -210,8 +533,19 @@ impl PageCdpAdapter {
         ids.sort_unstable();
         for id in &ids {
             self.announced_contexts.remove(id);
+            self.announced_context_events.remove(id);
+            self.runtime_emitted_contexts.remove(id);
         }
-        ids.into_iter().map(|id| json!({"method":"Runtime.executionContextDestroyed","params":{"executionContextId":id}})).collect()
+        destroyed.extend(ids.into_iter().map(|id| {
+            json!({
+                "method": "Runtime.executionContextDestroyed",
+                "params": {
+                    "executionContextId": id,
+                    "executionContextUniqueId": format!("{client_frame}.{id}")
+                }
+            })
+        }));
+        destroyed
     }
     // WebKit binds remote objects to the same injectedScriptId used in the
     // native context event; primitive-only console calls synthesize to the
@@ -256,10 +590,20 @@ impl PageCdpAdapter {
             frame_epochs: HashMap::new(),
             tree_revision: 0,
             announced_contexts: HashMap::new(),
+            announced_context_events: HashMap::new(),
+            runtime_emitted_contexts: HashSet::new(),
             realms: HashMap::new(),
             next_realm_serial: 0,
             seen_realm_ids: HashSet::new(),
             reused_realm_ids: HashSet::new(),
+            next_exception_id: 1,
+            next_isolated_world_id: ISOLATED_WORLD_ID_BASE,
+            isolated_world_frames: HashMap::new(),
+            isolated_world_names: HashMap::new(),
+            auto_world_names: Vec::new(),
+            announced_worlds: HashSet::new(),
+            init_scripts: Vec::new(),
+            bindings: Vec::new(),
             pending_runtime_enable: None,
             runtime_enabled: false,
             page_enabled: false,
@@ -267,6 +611,18 @@ impl PageCdpAdapter {
             network_enabled: false,
             fetch_enabled: false,
             fetch_stage: None,
+            fetch_rules: Vec::new(),
+            provisional_target_id: None,
+            process_swapped_awaiting_main_frame: false,
+            history_index: 0,
+            history_forward: 0,
+            history_walking: false,
+            last_main_url: None,
+            document_request_ids: HashMap::new(),
+            document_request_device_ids: HashMap::new(),
+            network_conditions: None,
+            next_described_node_id: DESCRIBED_NODE_ID_BASE,
+            described_nodes: HashMap::new(),
             request_meta: HashMap::new(),
             paused: HashMap::new(),
             performance_enabled: false,
@@ -350,8 +706,19 @@ impl PageCdpAdapter {
         if !params.is_object() {
             return PageCdpOutput::client(error(&request, -32602, "params must be an object"));
         }
-        if let Some(err) = unverified_page_error(&request) {
-            return PageCdpOutput::client(err);
+        let bypass_unverified = matches!(
+            method.as_str(),
+            "Page.getNavigationHistory" | "Page.navigateToHistoryEntry"
+        ) || (method == "Runtime.evaluate"
+            && params.get("throwOnSideEffect").and_then(Value::as_bool) == Some(true)
+            && params
+                .get("objectGroup")
+                .and_then(Value::as_str)
+                .is_some_and(|group| matches!(group, "completion" | "argumentsHint")));
+        if !bypass_unverified {
+            if let Some(err) = unverified_page_error(&request) {
+                return PageCdpOutput::client(err);
+            }
         }
         if matches!(method.as_str(), "Fetch.enable" | "Fetch.disable")
             && self.pending.values().any(|p| {
@@ -378,11 +745,42 @@ impl PageCdpAdapter {
                         "unsupported execution context selector",
                     ));
                 }
-                if let Some(context) = params.get("contextId") {
-                    if context
-                        .as_i64()
-                        .map_or(true, |id| !self.announced_contexts.contains_key(&id))
-                    {
+                let mut eval_params = params;
+                if eval_params
+                    .get("throwOnSideEffect")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    if let Some(obj) = eval_params.as_object_mut() {
+                        obj.remove("throwOnSideEffect");
+                    }
+                }
+                translate_user_gesture(&mut eval_params);
+                if let Some(context) = eval_params.get("contextId").cloned() {
+                    let Some(ctx_id) = context.as_i64() else {
+                        return PageCdpOutput::client(error(
+                            &request,
+                            -32602,
+                            "unknown or retired execution context",
+                        ));
+                    };
+                    if let Some(world_frame) = self.isolated_world_frames.get(&ctx_id).cloned() {
+                        let real_ctx = self.frame_contexts.get(&world_frame).copied();
+                        if real_ctx.is_none()
+                            && self.frame_id.as_deref() != Some(world_frame.as_str())
+                        {
+                            return PageCdpOutput::client(error(
+                                &request,
+                                -32000,
+                                "no execution context for isolated world frame",
+                            ));
+                        }
+                        if let Some(real_id) = real_ctx {
+                            eval_params["contextId"] = json!(real_id);
+                        } else if let Some(obj) = eval_params.as_object_mut() {
+                            obj.remove("contextId");
+                        }
+                    } else if !self.announced_contexts.contains_key(&ctx_id) {
                         return PageCdpOutput::client(error(
                             &request,
                             -32602,
@@ -390,7 +788,189 @@ impl PageCdpAdapter {
                         ));
                     }
                 }
-                PageCdpOutput::wire(request)
+                let await_promise = eval_params
+                    .get("awaitPromise")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if await_promise {
+                    let return_by_value = eval_params
+                        .get("returnByValue")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let generate_preview =
+                        eval_params.get("generatePreview").and_then(Value::as_bool);
+                    if let Some(obj) = eval_params.as_object_mut() {
+                        obj.remove("awaitPromise");
+                        obj.remove("returnByValue");
+                    }
+                    self.issue(
+                        request,
+                        Translation::EvaluateAwait {
+                            return_by_value,
+                            generate_preview,
+                        },
+                        "Runtime.evaluate",
+                        eval_params,
+                        None,
+                    )
+                } else {
+                    self.issue(
+                        request,
+                        Translation::Evaluate,
+                        "Runtime.evaluate",
+                        eval_params,
+                        None,
+                    )
+                }
+            }
+            "Runtime.callFunctionOn" => {
+                let mut call_params = params;
+                translate_user_gesture(&mut call_params);
+                self.issue(
+                    request,
+                    Translation::Evaluate,
+                    "Runtime.callFunctionOn",
+                    call_params,
+                    None,
+                )
+            }
+            "Runtime.getProperties" => {
+                let Some(object_id) = params.get("objectId").and_then(Value::as_str) else {
+                    return PageCdpOutput::client(error(
+                        &request,
+                        -32602,
+                        "Runtime.getProperties requires string objectId",
+                    ));
+                };
+                let own_properties = params
+                    .get("ownProperties")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let generate_preview = params
+                    .get("generatePreview")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let accessor_properties_only = params
+                    .get("accessorPropertiesOnly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let non_indexed_properties_only = params
+                    .get("nonIndexedPropertiesOnly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.issue(
+                    request,
+                    Translation::GetProperties {
+                        accessor_properties_only,
+                        non_indexed_properties_only,
+                    },
+                    "Runtime.getProperties",
+                    json!({
+                        "objectId": object_id,
+                        "ownProperties": own_properties,
+                        "generatePreview": generate_preview
+                    }),
+                    None,
+                )
+            }
+            "Runtime.addBinding" => {
+                let Some(name) = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                else {
+                    return PageCdpOutput::client(error(
+                        &request,
+                        -32602,
+                        "Runtime.addBinding requires a non-empty string name",
+                    ));
+                };
+                let mut out = PageCdpOutput::client(reply(&request, json!({})));
+                if let Some(ctx_id) = params.get("executionContextId").and_then(Value::as_i64) {
+                    let mut eval_params =
+                        json!({"expression": binding_install_script(&name, Some(ctx_id))});
+                    if let Some(real_id) = self.resolve_real_context_id(ctx_id) {
+                        eval_params["contextId"] = json!(real_id);
+                    }
+                    self.push_internal_wire(&mut out.wire, "Runtime.evaluate", eval_params);
+                } else {
+                    let scope = params
+                        .get("executionContextName")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    if let Some(existing) = self.bindings.iter_mut().find(|(n, _)| n == &name) {
+                        existing.1 = scope.clone();
+                    } else {
+                        self.bindings.push((name.clone(), scope.clone()));
+                    }
+                    if scope.is_none() {
+                        let source = self.compose_bootstrap_script();
+                        self.push_internal_wire(
+                            &mut out.wire,
+                            "Page.setBootstrapScript",
+                            json!({"source": source}),
+                        );
+                    }
+                    for ctx_id in self.binding_contexts(scope.as_deref()) {
+                        let mut eval_params =
+                            json!({"expression": binding_install_script(&name, Some(ctx_id))});
+                        if let Some(real_id) = self.resolve_real_context_id(ctx_id) {
+                            eval_params["contextId"] = json!(real_id);
+                        }
+                        self.push_internal_wire(&mut out.wire, "Runtime.evaluate", eval_params);
+                    }
+                }
+                out
+            }
+            "Runtime.removeBinding" => {
+                let Some(name) = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                else {
+                    return PageCdpOutput::client(error(
+                        &request,
+                        -32602,
+                        "Runtime.removeBinding requires a non-empty string name",
+                    ));
+                };
+                let removed_scope = self
+                    .bindings
+                    .iter()
+                    .position(|(n, _)| n == &name)
+                    .map(|idx| self.bindings.remove(idx).1);
+                let mut out = PageCdpOutput::client(reply(&request, json!({})));
+                let is_global = matches!(removed_scope, Some(None));
+                let scope = removed_scope.flatten();
+                if is_global {
+                    let source = self.compose_bootstrap_script();
+                    self.push_internal_wire(
+                        &mut out.wire,
+                        "Page.setBootstrapScript",
+                        json!({"source": source}),
+                    );
+                }
+                let mut contexts = self.binding_contexts(scope.as_deref());
+                if is_global {
+                    contexts.extend(self.isolated_world_names.keys().copied());
+                    contexts.sort_unstable();
+                    contexts.dedup();
+                }
+                let delete_expr = format!(
+                    "delete globalThis[{}];",
+                    serde_json::to_string(&name).unwrap()
+                );
+                for ctx_id in contexts {
+                    let mut eval_params = json!({"expression": delete_expr});
+                    if let Some(real_id) = self.resolve_real_context_id(ctx_id) {
+                        eval_params["contextId"] = json!(real_id);
+                    }
+                    self.push_internal_wire(&mut out.wire, "Runtime.evaluate", eval_params);
+                }
+                out
             }
             "HeapProfiler.collectGarbage" => {
                 self.issue(request, Translation::Pass, "Heap.gc", json!({}), None)
@@ -461,13 +1041,16 @@ impl PageCdpAdapter {
             "Runtime.enable" => {
                 self.runtime_enabled = true;
                 self.pending_runtime_enable = request.get("id").and_then(Value::as_u64);
+                self.runtime_emitted_contexts.clear();
                 PageCdpOutput::wire(request)
             }
             "Runtime.disable" => {
                 self.runtime_enabled = false;
+                self.runtime_emitted_contexts.clear();
                 PageCdpOutput::wire(request)
             }
             "Page.enable" | "Page.disable" | "Console.enable" | "Console.disable" => {
+                let is_page_enable = method == "Page.enable";
                 match method.as_str() {
                     "Page.enable" => self.page_enabled = true,
                     "Page.disable" => self.page_enabled = false,
@@ -475,7 +1058,16 @@ impl PageCdpAdapter {
                     "Console.disable" => self.console_enabled = false,
                     _ => {}
                 }
-                self.issue(request, Translation::Pass, &method, params, None)
+                let mut out = self.issue(request, Translation::Pass, &method, params, None);
+                if is_page_enable && !out.wire.is_empty() {
+                    let source = self.compose_bootstrap_script();
+                    self.push_internal_wire(
+                        &mut out.wire,
+                        "Page.setBootstrapScript",
+                        json!({"source": source}),
+                    );
+                }
+                out
             }
             "Network.enable" => {
                 self.network_enabled = true;
@@ -537,7 +1129,12 @@ impl PageCdpAdapter {
             }
             "Log.enable" => {
                 self.alias_main_frame_to_target = true;
-                PageCdpOutput::client(reply(&request, json!({})))
+                let mut out = PageCdpOutput::client(reply(&request, json!({})));
+                if !self.console_enabled {
+                    self.console_enabled = true;
+                    self.push_internal_wire(&mut out.wire, "Console.enable", json!({}));
+                }
+                out
             }
             "Log.disable" | "Log.clear" => PageCdpOutput::client(reply(&request, json!({}))),
             "Page.setLifecycleEventsEnabled" => {
@@ -553,21 +1150,82 @@ impl PageCdpAdapter {
                 PageCdpOutput::client(reply(&request, json!({})))
             }
             "Page.addScriptToEvaluateOnNewDocument" => {
-                if params.get("source").and_then(Value::as_str).is_none() {
+                let Some(source) = params
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
                     return PageCdpOutput::client(error(
                         &request,
                         -32602,
                         "source must be a string",
                     ));
-                }
+                };
                 self.next_script_identifier = self.next_script_identifier.saturating_add(1);
-                PageCdpOutput::client(reply(
-                    &request,
-                    json!({"identifier": self.next_script_identifier.to_string()}),
-                ))
+                let identifier = self.next_script_identifier.to_string();
+                let world_name = params
+                    .get("worldName")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty());
+                if let Some(world_name) = world_name {
+                    if !self.auto_world_names.iter().any(|w| w == world_name) {
+                        self.auto_world_names.push(world_name.to_owned());
+                    }
+                    return PageCdpOutput::client(reply(
+                        &request,
+                        json!({"identifier": identifier}),
+                    ));
+                }
+                let run_immediately = params
+                    .get("runImmediately")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.init_scripts.push((identifier.clone(), source.clone()));
+                let composed = self.compose_bootstrap_script();
+                let mut out = self.issue(
+                    request,
+                    Translation::InitScript { identifier },
+                    "Page.setBootstrapScript",
+                    json!({"source": composed}),
+                    None,
+                );
+                if run_immediately && !out.wire.is_empty() {
+                    let mut eval_params = json!({"expression": source});
+                    if let Some(main_frame) = self.frame_id.as_deref() {
+                        if let Some(&ctx_id) = self.frame_contexts.get(main_frame) {
+                            if self.announced_contexts.contains_key(&ctx_id) {
+                                eval_params["contextId"] = json!(ctx_id);
+                            }
+                        }
+                    }
+                    self.push_internal_wire(&mut out.wire, "Runtime.evaluate", eval_params);
+                }
+                out
             }
-            "Page.removeScriptToEvaluateOnNewDocument"
-            | "Page.setFontFamilies"
+            "Page.removeScriptToEvaluateOnNewDocument" => {
+                let Some(identifier) = params.get("identifier").and_then(Value::as_str) else {
+                    return PageCdpOutput::client(error(
+                        &request,
+                        -32602,
+                        "identifier must be a string",
+                    ));
+                };
+                let before = self.init_scripts.len();
+                self.init_scripts.retain(|(id, _)| id != identifier);
+                if self.init_scripts.len() != before {
+                    let composed = self.compose_bootstrap_script();
+                    self.issue(
+                        request,
+                        Translation::InitScriptRemove,
+                        "Page.setBootstrapScript",
+                        json!({"source": composed}),
+                        None,
+                    )
+                } else {
+                    PageCdpOutput::client(reply(&request, json!({})))
+                }
+            }
+            "Page.setFontFamilies"
             | "Page.setInterceptFileChooserDialog"
             | "Target.setAutoAttach"
             | "Runtime.runIfWaitingForDebugger"
@@ -579,11 +1237,83 @@ impl PageCdpAdapter {
             | "Emulation.setGeolocationOverride" => {
                 PageCdpOutput::client(reply(&request, json!({})))
             }
-            "Page.createIsolatedWorld" => PageCdpOutput::client(error(
-                &request,
-                -32601,
-                "Page.createIsolatedWorld has no native WebKit Page domain command",
-            )),
+            "Page.createIsolatedWorld" => {
+                let raw_frame_id = match params.get("frameId") {
+                    Some(v) => match v.as_str().filter(|s| !s.is_empty()) {
+                        Some(s) => s.to_owned(),
+                        None => {
+                            return PageCdpOutput::client(error(
+                                &request,
+                                -32602,
+                                "frameId must be a nonempty string",
+                            ));
+                        }
+                    },
+                    None => self
+                        .frame_id
+                        .clone()
+                        .or_else(|| self.target_id.clone())
+                        .unwrap_or_default(),
+                };
+                let canonical_frame = self.canonical_frame_id(&raw_frame_id);
+                let client_frame = self.to_client_frame_id(&canonical_frame).to_owned();
+                let world_name = params
+                    .get("worldName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let (ctx_id, event, wire) =
+                    self.mint_isolated_world(&canonical_frame, &client_frame, world_name);
+                PageCdpOutput {
+                    wire,
+                    client: vec![
+                        event,
+                        reply(&request, json!({"executionContextId": ctx_id})),
+                    ],
+                }
+            }
+            "Page.getNavigationHistory" => {
+                let mut eval_params = json!({
+                    "expression": "(() => { const entries = window.navigation && navigation.currentEntry ? navigation.entries() : []; return { length: history.length, urls: entries.map(entry => entry.url || ''), index: entries.length ? navigation.currentEntry.index : 0, href: window.location.href || '', title: document.title || '' }; })()",
+                    "returnByValue": true
+                });
+                if let Some(main_frame) = self.frame_id.as_deref() {
+                    if let Some(&ctx_id) = self.frame_contexts.get(main_frame) {
+                        if self.announced_contexts.contains_key(&ctx_id) {
+                            eval_params["contextId"] = json!(ctx_id);
+                        }
+                    }
+                }
+                self.issue(
+                    request,
+                    Translation::NavigationHistory,
+                    "Runtime.evaluate",
+                    eval_params,
+                    None,
+                )
+            }
+            "Page.navigateToHistoryEntry" => {
+                let Some(entry_id) = params.get("entryId").and_then(Value::as_i64) else {
+                    return PageCdpOutput::client(error(
+                        &request,
+                        -32602,
+                        "entryId must be an integer",
+                    ));
+                };
+                let delta = entry_id.saturating_sub(self.history_index as i64);
+                self.history_forward = (self.history_forward as i64 - delta).max(0) as usize;
+                self.history_walking = true;
+                let mut eval_params = json!({"expression": format!("history.go({delta})")});
+                if let Some(main_frame) = self.frame_id.as_deref() {
+                    if let Some(&ctx_id) = self.frame_contexts.get(main_frame) {
+                        if self.announced_contexts.contains_key(&ctx_id) {
+                            eval_params["contextId"] = json!(ctx_id);
+                        }
+                    }
+                }
+                let mut out = PageCdpOutput::client(reply(&request, json!({})));
+                self.push_internal_wire(&mut out.wire, "Runtime.evaluate", eval_params);
+                out
+            }
             "Page.getFrameTree" | "Page.getResourceTree" => self.issue(
                 request,
                 Translation::FrameTree,
@@ -789,13 +1519,227 @@ impl PageCdpAdapter {
                     None,
                 )
             }
+            "Network.getCookies" | "Network.getAllCookies" | "Storage.getCookies" => self.issue(
+                request,
+                Translation::GetCookies,
+                "Page.getCookies",
+                json!({}),
+                None,
+            ),
+            "Network.setCookie" | "Network.setCookies" | "Storage.setCookies" => {
+                let single = method == "Network.setCookie";
+                let cookies = if single {
+                    if params.get("name").and_then(Value::as_str).is_none() {
+                        return PageCdpOutput::client(error(
+                            &request,
+                            -32602,
+                            "Network.setCookie requires string name",
+                        ));
+                    }
+                    vec![params]
+                } else {
+                    match params.get("cookies").and_then(Value::as_array) {
+                        Some(list) => list.clone(),
+                        None => {
+                            return PageCdpOutput::client(error(
+                                &request,
+                                -32602,
+                                "cookies must be an array",
+                            ));
+                        }
+                    }
+                };
+                if cookies.is_empty() {
+                    return PageCdpOutput::client(reply(&request, json!({})));
+                }
+                let converted: Vec<Value> = cookies.iter().map(cdp_cookie_to_webkit).collect();
+                let mut wire = Vec::with_capacity(converted.len());
+                for cookie in &converted[..converted.len() - 1] {
+                    self.push_internal_wire(&mut wire, "Page.setCookie", json!({"cookie": cookie}));
+                }
+                let mut out = self.issue(
+                    request,
+                    Translation::SetCookie { single },
+                    "Page.setCookie",
+                    json!({"cookie": converted[converted.len() - 1]}),
+                    None,
+                );
+                wire.extend(out.wire);
+                out.wire = wire;
+                out
+            }
+            "Network.deleteCookies" => {
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let resolved_url = params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        params
+                            .get("domain")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(|domain| {
+                                let path = params
+                                    .get("path")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("/");
+                                format!("https://{}{}", domain.trim_start_matches('.'), path)
+                            })
+                    });
+                if let Some(url) = resolved_url {
+                    self.issue(
+                        request,
+                        Translation::DeleteCookie,
+                        "Page.deleteCookie",
+                        json!({"cookieName": name, "url": url}),
+                        None,
+                    )
+                } else {
+                    self.issue(
+                        request,
+                        Translation::DeleteCookieUrl { name },
+                        "Runtime.evaluate",
+                        json!({"expression": "location.href", "returnByValue": true}),
+                        None,
+                    )
+                }
+            }
+            "Network.clearBrowserCookies" | "Storage.clearCookies" => self.issue(
+                request,
+                Translation::ClearCookies,
+                "Page.getCookies",
+                json!({}),
+                None,
+            ),
+            "Network.emulateNetworkConditions" => {
+                if params.get("offline").and_then(Value::as_bool) == Some(true) {
+                    return PageCdpOutput::client(error(
+                        &request,
+                        -32000,
+                        "WebKit cannot emulate an offline network",
+                    ));
+                }
+                let webkit_params = webkit_network_conditions(&params);
+                if webkit_params.as_object().is_some_and(|o| o.is_empty())
+                    && self.network_conditions.is_none()
+                {
+                    return PageCdpOutput::client(reply(&request, json!({})));
+                }
+                self.issue(
+                    request,
+                    Translation::EmulateNetworkConditions {
+                        params: webkit_params.clone(),
+                    },
+                    "Network.setEmulatedConditions",
+                    webkit_params,
+                    None,
+                )
+            }
+            "Network.getResponseBody" | "Network.getRequestPostData" => {
+                let mut req = request;
+                if let Some(client_id) = req
+                    .get("params")
+                    .and_then(|p| p.get("requestId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    let device_id = self.resolve_device_request_id(&client_id);
+                    if device_id != client_id {
+                        req["params"]["requestId"] = json!(device_id);
+                    }
+                }
+                PageCdpOutput::wire(req)
+            }
+            "DOM.describeNode" => {
+                let Some(object_id) = params
+                    .get("objectId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    return PageCdpOutput::wire(request);
+                };
+                self.issue(
+                    request,
+                    Translation::DescribeNode {
+                        object_id: object_id.clone(),
+                    },
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": object_id,
+                        "returnByValue": true,
+                        "functionDeclaration": "function() { if (!this.nodeType) { return null; } if (!this.tagName) { return { nodeName: this.nodeName, localName: '', nodeType: this.nodeType }; } const tag = this.tagName.toLowerCase(); const frames = Array.prototype.slice.call(this.ownerDocument.querySelectorAll('iframe, frame')); return { nodeName: this.tagName, localName: tag, nodeType: 1, isFrame: tag === 'iframe' || tag === 'frame', index: frames.indexOf(this), name: this.getAttribute ? (this.getAttribute('name') || '') : '', url: this.src || '' }; }"
+                    }),
+                    None,
+                )
+            }
+            "DOM.resolveNode" => {
+                if let Some(backend_id) = params.get("backendNodeId").and_then(Value::as_u64) {
+                    if let Some(object_id) = self.described_nodes.get(&backend_id).cloned() {
+                        return self.issue(
+                            request,
+                            Translation::ResolveDescribedNode,
+                            "Runtime.callFunctionOn",
+                            json!({
+                                "objectId": object_id,
+                                "functionDeclaration": "function() { return this; }"
+                            }),
+                            None,
+                        );
+                    }
+                }
+                PageCdpOutput::wire(request)
+            }
+            "DOM.getBoxModel" => {
+                let Some(object_id) = params.get("objectId").and_then(Value::as_str) else {
+                    return PageCdpOutput::wire(request);
+                };
+                self.issue(
+                    request,
+                    Translation::GetBoxModel,
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": object_id,
+                        "returnByValue": true,
+                        "functionDeclaration": "function() { const node = this.nodeType === Node.ELEMENT_NODE ? this : this.parentElement; if (!node || !node.isConnected) { return null; } const rect = node.getBoundingClientRect(); const style = window.getComputedStyle(node); const px = name => parseFloat(style.getPropertyValue(name)) || 0; return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: node.offsetWidth || rect.width, height: node.offsetHeight || rect.height, mt: px('margin-top'), mr: px('margin-right'), mb: px('margin-bottom'), ml: px('margin-left'), bt: px('border-top-width'), br: px('border-right-width'), bb: px('border-bottom-width'), bl: px('border-left-width'), pt: px('padding-top'), pr: px('padding-right'), pb: px('padding-bottom'), pl: px('padding-left') }; }"
+                    }),
+                    None,
+                )
+            }
+            "DOM.scrollIntoViewIfNeeded" => {
+                let Some(object_id) = params.get("objectId").and_then(Value::as_str) else {
+                    return PageCdpOutput::wire(request);
+                };
+                self.issue(
+                    request,
+                    Translation::ScrollIntoView,
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": object_id,
+                        "returnByValue": true,
+                        "functionDeclaration": "function() { const node = this.nodeType === Node.ELEMENT_NODE ? this : this.parentElement; if (!node || !node.isConnected) { return 'detached'; } if (!node.getClientRects().length) { return 'nolayout'; } node.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'}); return 'done'; }"
+                    }),
+                    None,
+                )
+            }
             "Fetch.continueRequest" | "Fetch.failRequest" | "Fetch.fulfillRequest" => {
-                let Some(request_id) = params
+                let Some(client_request_id) = params
                     .get("requestId")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                 else {
                     return PageCdpOutput::client(error(&request, -32602, "requestId is required"));
+                };
+                let request_id = if self.paused.contains_key(&client_request_id) {
+                    client_request_id
+                } else {
+                    self.resolve_device_request_id(&client_request_id)
                 };
                 let Some(stage) = self.paused.get(&request_id).copied() else {
                     return PageCdpOutput::client(error(
@@ -1059,6 +2003,95 @@ impl PageCdpAdapter {
                 ));
             };
             return match pending.translation {
+                Translation::Evaluate => {
+                    let mut result = result.clone();
+                    self.normalize_runtime_result(&mut result);
+                    PageCdpOutput::client(reply(&pending.request, result))
+                }
+                Translation::EvaluateAwait {
+                    return_by_value,
+                    generate_preview,
+                } => {
+                    let mut result = result.clone();
+                    self.normalize_runtime_result(&mut result);
+                    let was_thrown = result.get("wasThrown").and_then(Value::as_bool) == Some(true);
+                    let is_object = result
+                        .get("result")
+                        .and_then(|r| r.get("type"))
+                        .and_then(Value::as_str)
+                        == Some("object");
+                    let object_id = result
+                        .get("result")
+                        .and_then(|r| r.get("objectId"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if !was_thrown && is_object {
+                        if let Some(object_id) = object_id {
+                            let mut call_params = json!({
+                                "objectId": object_id,
+                                "functionDeclaration": "async function() { return await this; }",
+                                "awaitPromise": true,
+                                "returnByValue": return_by_value
+                            });
+                            if let Some(preview) = generate_preview {
+                                call_params["generatePreview"] = json!(preview);
+                            }
+                            return self.issue(
+                                pending.request,
+                                Translation::EvaluateAwaitSettle,
+                                "Runtime.callFunctionOn",
+                                call_params,
+                                Some(pending.deadline),
+                            );
+                        }
+                    }
+                    PageCdpOutput::client(reply(&pending.request, result))
+                }
+                Translation::EvaluateAwaitSettle => {
+                    let mut result = result.clone();
+                    self.normalize_runtime_result(&mut result);
+                    PageCdpOutput::client(reply(&pending.request, result))
+                }
+                Translation::GetProperties {
+                    accessor_properties_only,
+                    non_indexed_properties_only,
+                } => {
+                    let mut props = result
+                        .get("properties")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if accessor_properties_only {
+                        props.retain(|p| p.get("get").is_some() || p.get("set").is_some());
+                    }
+                    if non_indexed_properties_only {
+                        props.retain(|p| {
+                            !p.get("name").and_then(Value::as_str).is_some_and(|n| {
+                                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                            })
+                        });
+                    }
+                    for prop in &mut props {
+                        if let Some(obj) = prop.as_object_mut() {
+                            obj.entry("configurable".to_string())
+                                .or_insert_with(|| json!(false));
+                            obj.entry("enumerable".to_string())
+                                .or_insert_with(|| json!(false));
+                        }
+                    }
+                    let mut out = json!({"result": props});
+                    if let Some(internal) = result.get("internalProperties") {
+                        out["internalProperties"] = internal.clone();
+                    }
+                    PageCdpOutput::client(reply(&pending.request, out))
+                }
+                Translation::InitScript { identifier } => PageCdpOutput::client(reply(
+                    &pending.request,
+                    json!({"identifier": identifier}),
+                )),
+                Translation::InitScriptRemove => {
+                    PageCdpOutput::client(reply(&pending.request, json!({})))
+                }
                 Translation::ContextTree { event, .. } => {
                     let Some(tree) = result.get("frameTree").filter(|tree| valid_tree(tree)) else {
                         return context_mapping_failed();
@@ -1115,6 +2148,7 @@ impl PageCdpAdapter {
                             self.remember_frame_origins(tree);
                             self.frame_id = tree["frame"]["id"].as_str().map(str::to_owned);
                             let mut cleaned = clean_frame_tree(tree);
+                            prefix_loader_ids_in_tree(&mut cleaned);
                             if self.alias_main_frame_to_target {
                                 if let Some(tid) = self.target_id.as_deref() {
                                     alias_root_frame_id(&mut cleaned, tid);
@@ -1133,7 +2167,8 @@ impl PageCdpAdapter {
                                 let loader_id = tree["frame"]
                                     .get("loaderId")
                                     .and_then(Value::as_str)
-                                    .unwrap_or("loader-1");
+                                    .map(prefix_loader_id)
+                                    .unwrap_or_else(|| "loader-1".to_owned());
                                 if let Some(fid) = frame_id {
                                     for name in
                                         ["commit", "DOMContentLoaded", "load", "networkIdle"]
@@ -1179,7 +2214,8 @@ impl PageCdpAdapter {
                         Some(fid) => fid,
                         None => main_id.clone(),
                     };
-                    let context = if effective_frame_id != main_id {
+                    let is_main_frame = effective_frame_id == main_id;
+                    let context = if !is_main_frame {
                         let context = self
                             .frame_contexts
                             .get(&effective_frame_id)
@@ -1197,6 +2233,28 @@ impl PageCdpAdapter {
                         None
                     };
                     self.frame_id = Some(main_id);
+                    let client_frame_id = if self.alias_main_frame_to_target && is_main_frame {
+                        self.target_id
+                            .as_deref()
+                            .unwrap_or(effective_frame_id.as_str())
+                            .to_owned()
+                    } else {
+                        effective_frame_id.clone()
+                    };
+                    let trimmed = url.trim_start();
+                    if trimmed
+                        .get(..5)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                    {
+                        return PageCdpOutput::client(reply(
+                            &pending.request,
+                            json!({
+                                "frameId": client_frame_id,
+                                "errorText": "Safari blocks a navigation to a data: URL"
+                            }),
+                        ));
+                    }
+                    let current_url = find_frame_url(tree, &effective_frame_id).unwrap_or("");
                     let expression = format!(
                         "window.location.assign({})",
                         serde_json::to_string(&url).unwrap()
@@ -1205,18 +2263,45 @@ impl PageCdpAdapter {
                     if let Some(context) = context {
                         params["contextId"] = json!(context);
                     }
+                    if let Some(resolved_hash_url) =
+                        is_same_document_hash_navigation(current_url, &url)
+                    {
+                        if is_main_frame {
+                            self.last_main_url = Some(resolved_hash_url.clone());
+                        }
+                        let mut out = PageCdpOutput {
+                            wire: Vec::new(),
+                            client: vec![
+                                json!({
+                                    "method": "Page.navigatedWithinDocument",
+                                    "params": {
+                                        "frameId": client_frame_id,
+                                        "url": resolved_hash_url
+                                    }
+                                }),
+                                reply(&pending.request, json!({"frameId": client_frame_id})),
+                            ],
+                        };
+                        self.push_internal_wire(&mut out.wire, "Runtime.evaluate", params);
+                        return out;
+                    }
                     self.issue(
                         pending.request,
                         Translation::Navigate {
                             frame_id: effective_frame_id,
                             url,
+                            is_main_frame,
                         },
                         "Runtime.evaluate",
                         params,
                         Some(pending.deadline),
                     )
                 }
-                Translation::Navigate { frame_id, url } => {
+                Translation::Navigate {
+                    frame_id,
+                    url,
+                    is_main_frame,
+                } => {
                     if result.get("wasThrown").and_then(Value::as_bool) == Some(true)
                         || result.get("exceptionDetails").is_some()
                     {
@@ -1231,12 +2316,289 @@ impl PageCdpAdapter {
                             id,
                             Pending {
                                 request: pending.request,
-                                translation: Translation::Navigate { frame_id, url },
+                                translation: Translation::Navigate {
+                                    frame_id,
+                                    url,
+                                    is_main_frame,
+                                },
                                 deadline: pending.deadline,
                                 tree_revision: None,
                             },
                         );
                         PageCdpOutput::default()
+                    }
+                }
+                Translation::NavigationHistory => {
+                    let info = result.get("result").and_then(|r| r.get("value"));
+                    let href = info
+                        .and_then(|v| v.get("href"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or(self.last_main_url.as_deref())
+                        .unwrap_or("about:blank");
+                    let title = info
+                        .and_then(|v| v.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let site_urls: Vec<&str> = info
+                        .and_then(|v| v.get("urls"))
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().map(|v| v.as_str().unwrap_or("")).collect())
+                        .unwrap_or_default();
+                    let site_index = info
+                        .and_then(|v| v.get("index"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    let raw_len = info
+                        .and_then(|v| v.get("length"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1) as usize;
+                    let length = raw_len.max(site_urls.len()).max(1);
+                    let site_forward = site_urls.len().saturating_sub(1 + site_index);
+                    let forward = self.history_forward.max(site_forward).min(length - 1);
+                    let index = length - 1 - forward;
+                    self.history_index = index;
+                    let mut entries: Vec<Value> = (0..length)
+                        .map(|i| json!({"id": i, "url": href, "title": ""}))
+                        .collect();
+                    for (offset, url) in site_urls.iter().enumerate() {
+                        if !url.is_empty() {
+                            if let Some(pos) = (index + offset).checked_sub(site_index) {
+                                if pos < length {
+                                    entries[pos]["url"] = json!(url);
+                                }
+                            }
+                        }
+                    }
+                    entries[index] = json!({"id": index, "url": href, "title": title});
+                    PageCdpOutput::client(reply(
+                        &pending.request,
+                        json!({"currentIndex": index, "entries": entries}),
+                    ))
+                }
+                Translation::GetCookies => {
+                    let cookies = result
+                        .get("cookies")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().map(webkit_cookie_to_cdp).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    PageCdpOutput::client(reply(&pending.request, json!({"cookies": cookies})))
+                }
+                Translation::SetCookie { single } => {
+                    if single {
+                        PageCdpOutput::client(reply(&pending.request, json!({"success": true})))
+                    } else {
+                        PageCdpOutput::client(reply(&pending.request, json!({})))
+                    }
+                }
+                Translation::DeleteCookie => {
+                    PageCdpOutput::client(reply(&pending.request, json!({})))
+                }
+                Translation::DeleteCookieUrl { name } => {
+                    let url = result
+                        .get("result")
+                        .and_then(|r| r.get("value"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    self.issue(
+                        pending.request,
+                        Translation::DeleteCookie,
+                        "Page.deleteCookie",
+                        json!({"cookieName": name, "url": url}),
+                        Some(pending.deadline),
+                    )
+                }
+                Translation::ClearCookies => {
+                    let mut out = PageCdpOutput::client(reply(&pending.request, json!({})));
+                    if let Some(cookies) = result.get("cookies").and_then(Value::as_array) {
+                        for cookie in cookies {
+                            let name = cookie.get("name").and_then(Value::as_str).unwrap_or("");
+                            let domain = cookie
+                                .get("domain")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim_start_matches('.');
+                            let path = cookie
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("/");
+                            let scheme =
+                                if cookie.get("secure").and_then(Value::as_bool) == Some(true) {
+                                    "https"
+                                } else {
+                                    "http"
+                                };
+                            let url = format!("{scheme}://{domain}{path}");
+                            self.push_internal_wire(
+                                &mut out.wire,
+                                "Page.deleteCookie",
+                                json!({"cookieName": name, "url": url}),
+                            );
+                        }
+                    }
+                    out
+                }
+                Translation::EmulateNetworkConditions { params } => {
+                    self.network_conditions = if params.as_object().is_some_and(|o| o.is_empty()) {
+                        None
+                    } else {
+                        Some(params)
+                    };
+                    PageCdpOutput::client(reply(&pending.request, json!({})))
+                }
+                Translation::DescribeNode { object_id } => {
+                    let Some(info) = result
+                        .get("result")
+                        .and_then(|r| r.get("value"))
+                        .filter(|v| v.is_object())
+                    else {
+                        return PageCdpOutput::client(error(
+                            &pending.request,
+                            -32000,
+                            "Node is detached from document",
+                        ));
+                    };
+                    if self.described_nodes.len() >= MAX_REQUESTS {
+                        self.described_nodes.clear();
+                    }
+                    let backend_node_id = self.next_described_node_id;
+                    self.next_described_node_id = self.next_described_node_id.saturating_add(1);
+                    self.described_nodes
+                        .insert(backend_node_id, object_id.clone());
+                    let node = json!({
+                        "nodeId": 0,
+                        "backendNodeId": backend_node_id,
+                        "nodeType": info.get("nodeType").and_then(Value::as_i64).unwrap_or(1),
+                        "nodeName": info.get("nodeName").and_then(Value::as_str).unwrap_or(""),
+                        "localName": info.get("localName").and_then(Value::as_str).unwrap_or(""),
+                        "nodeValue": "",
+                        "childNodeCount": 0,
+                        "attributes": []
+                    });
+                    if info.get("isFrame").and_then(Value::as_bool) == Some(true) {
+                        let name = info
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let url = info
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let index = info
+                            .get("index")
+                            .and_then(Value::as_i64)
+                            .filter(|&i| i >= 0)
+                            .map(|i| i as usize);
+                        return self.issue(
+                            pending.request,
+                            Translation::DescribeNodeFrameTree {
+                                node,
+                                object_id,
+                                name,
+                                url,
+                                index,
+                            },
+                            "Page.getResourceTree",
+                            json!({}),
+                            Some(pending.deadline),
+                        );
+                    }
+                    PageCdpOutput::client(reply(&pending.request, json!({"node": node})))
+                }
+                Translation::DescribeNodeFrameTree {
+                    mut node,
+                    object_id,
+                    name,
+                    url,
+                    index,
+                } => {
+                    if let Some(tree) = result.get("frameTree").filter(|t| valid_tree(t)) {
+                        let matched = find_frame_in_tree(tree, &name, &url).or_else(|| {
+                            let owner = self.frame_of_object(&object_id)?;
+                            child_frame_at(tree, &owner, index?)
+                        });
+                        if let Some(fid) = matched {
+                            node["frameId"] = json!(self.to_client_frame_id(&fid));
+                        }
+                    }
+                    PageCdpOutput::client(reply(&pending.request, json!({"node": node})))
+                }
+                Translation::ResolveDescribedNode => {
+                    let Some(mut remote_object) = result
+                        .get("result")
+                        .filter(|v| v.is_object() && v.get("objectId").is_some())
+                        .cloned()
+                    else {
+                        return PageCdpOutput::client(error(
+                            &pending.request,
+                            -32000,
+                            "No node with given id found",
+                        ));
+                    };
+                    if let Some(obj) = remote_object.as_object_mut() {
+                        obj.entry("subtype".to_string())
+                            .or_insert_with(|| json!("node"));
+                    }
+                    PageCdpOutput::client(reply(&pending.request, json!({"object": remote_object})))
+                }
+                Translation::GetBoxModel => {
+                    let Some(b) = result
+                        .get("result")
+                        .and_then(|r| r.get("value"))
+                        .filter(|v| v.is_object())
+                    else {
+                        return PageCdpOutput::client(error(
+                            &pending.request,
+                            -32000,
+                            "Could not compute box model.",
+                        ));
+                    };
+                    let num = |k: &str| b.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+                    let (left, top, right, bottom) =
+                        (num("left"), num("top"), num("right"), num("bottom"));
+                    let (mt, mr, mb, ml) = (num("mt"), num("mr"), num("mb"), num("ml"));
+                    let (bt, br, bb, bl) = (num("bt"), num("br"), num("bb"), num("bl"));
+                    let (pt, pr, pb, pl) = (num("pt"), num("pr"), num("pb"), num("pl"));
+                    let quad = |l: f64, t: f64, r: f64, bo: f64| json!([l, t, r, t, r, bo, l, bo]);
+                    PageCdpOutput::client(reply(
+                        &pending.request,
+                        json!({
+                            "model": {
+                                "content": quad(left + bl + pl, top + bt + pt, right - br - pr, bottom - bb - pb),
+                                "padding": quad(left + bl, top + bt, right - br, bottom - bb),
+                                "border": quad(left, top, right, bottom),
+                                "margin": quad(left - ml, top - mt, right + mr, bottom + mb),
+                                "width": num("width") as i64,
+                                "height": num("height") as i64
+                            }
+                        }),
+                    ))
+                }
+                Translation::ScrollIntoView => {
+                    match result
+                        .get("result")
+                        .and_then(|r| r.get("value"))
+                        .and_then(Value::as_str)
+                    {
+                        Some("done") => PageCdpOutput::client(reply(&pending.request, json!({}))),
+                        Some("detached") => PageCdpOutput::client(error(
+                            &pending.request,
+                            -32000,
+                            "Node is detached from document",
+                        )),
+                        Some("nolayout") => PageCdpOutput::client(error(
+                            &pending.request,
+                            -32000,
+                            "Node does not have a layout object",
+                        )),
+                        _ => PageCdpOutput::client(error(
+                            &pending.request,
+                            -32000,
+                            "the device did not scroll the node into view",
+                        )),
                     }
                 }
                 Translation::Viewport => {
@@ -1298,11 +2660,16 @@ impl PageCdpAdapter {
                 ),
                 Translation::FetchEnable { stage } => {
                     self.fetch_enabled = true;
+                    let rule = json!({"url":".*","stage":stage,"isRegex":true});
+                    if !self.fetch_rules.iter().any(|existing| existing == &rule) {
+                        self.fetch_rules.push(rule);
+                    }
                     self.fetch_stage = Some(stage);
                     PageCdpOutput::client(reply(&pending.request, result.clone()))
                 }
                 Translation::FetchDisable => {
                     self.fetch_enabled = false;
+                    self.fetch_rules.clear();
                     self.paused.clear();
                     self.request_meta.clear();
                     let stage = self
@@ -1346,33 +2713,82 @@ impl PageCdpAdapter {
             && message.get("id").and_then(Value::as_u64) == self.pending_runtime_enable
         {
             self.pending_runtime_enable = None;
-            if message.get("result").is_some()
-                && !self.page_enabled
-                && self.realms.is_empty()
-                && self.next_id >= i64::MIN + 2
-            {
-                self.page_enabled = true;
-                let mut wire = Vec::with_capacity(3);
-                for method in ["Page.enable", "Runtime.disable", "Runtime.enable"] {
-                    let id = self.next_id;
-                    self.next_id -= 1;
-                    wire.push(json!({"id": id, "method": method, "params": {}}));
+            let mut client = Vec::new();
+            let mut ctx_ids: Vec<i64> = self
+                .announced_context_events
+                .keys()
+                .copied()
+                .filter(|id| !self.runtime_emitted_contexts.contains(id))
+                .collect();
+            ctx_ids.sort_unstable();
+            for ctx_id in ctx_ids {
+                if let Some(event) = self.announced_context_events.get(&ctx_id) {
+                    client.push(event.clone());
+                    self.runtime_emitted_contexts.insert(ctx_id);
                 }
-                return PageCdpOutput {
-                    wire,
-                    client: vec![message],
-                };
             }
-            return PageCdpOutput::client(message);
+            let mut wire = Vec::new();
+            if message.get("result").is_some() && self.next_id >= i64::MIN + 2 {
+                if !self.console_enabled {
+                    self.console_enabled = true;
+                    self.push_internal_wire(&mut wire, "Console.enable", json!({}));
+                }
+                if !self.page_enabled && self.realms.is_empty() {
+                    self.page_enabled = true;
+                    for method in ["Page.enable", "Runtime.disable", "Runtime.enable"] {
+                        self.push_internal_wire(&mut wire, method, json!({}));
+                    }
+                }
+            }
+            client.push(message);
+            return PageCdpOutput { wire, client };
         }
-        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let mut message = message;
+        if message.get("id").is_some() && message.get("result").is_some() {
+            self.normalize_runtime_result(&mut message["result"]);
+        }
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let method = method.as_str();
+        if method == "Target.targetCreated" {
+            if let Some(info) = message
+                .get("params")
+                .and_then(|p| p.get("targetInfo"))
+                .and_then(Value::as_object)
+            {
+                if info.get("isProvisional").and_then(Value::as_bool) == Some(true)
+                    && info
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map_or(true, |kind| kind == "page")
+                {
+                    if let Some(tid) = info.get("targetId").and_then(Value::as_str) {
+                        self.provisional_target_id = Some(tid.to_owned());
+                    }
+                }
+            }
+            return PageCdpOutput::default();
+        }
+        if method == "Target.targetDestroyed" {
+            if let Some(tid) = message
+                .get("params")
+                .and_then(|p| p.get("targetId"))
+                .and_then(Value::as_str)
+            {
+                if self.provisional_target_id.as_deref() == Some(tid) {
+                    self.provisional_target_id = None;
+                }
+            }
+            return PageCdpOutput::default();
+        }
         if matches!(
             method,
             "Page.defaultUserPreferencesDidChange"
                 | "CSS.nodeLayoutFlagsChanged"
                 | "DOM.willDestroyDOMNode"
-                | "Target.targetCreated"
-                | "Target.targetDestroyed"
         ) {
             return PageCdpOutput::default();
         }
@@ -1386,10 +2802,23 @@ impl PageCdpAdapter {
                 return PageCdpOutput::default();
             }
             self.tree_revision = self.tree_revision.wrapping_add(1);
+            self.frame_id = None;
+            self.provisional_target_id = None;
+            self.process_swapped_awaiting_main_frame = true;
             self.frame_origins.clear();
             self.frame_contexts.clear();
             self.announced_contexts.clear();
+            self.announced_context_events.clear();
+            self.runtime_emitted_contexts.clear();
             self.realms.clear();
+            self.isolated_world_frames.clear();
+            self.isolated_world_names.clear();
+            self.announced_worlds.clear();
+            self.document_request_ids.clear();
+            self.document_request_device_ids.clear();
+            self.request_meta.clear();
+            self.paused.clear();
+            self.described_nodes.clear();
             for epoch in self.frame_epochs.values_mut() {
                 *epoch = epoch.wrapping_add(1);
             }
@@ -1400,15 +2829,32 @@ impl PageCdpAdapter {
                 (self.network_enabled, "Network.enable"),
                 (self.console_enabled, "Console.enable"),
             ] {
-                if enabled && self.next_id != i64::MIN {
-                    let id = self.next_id;
-                    self.next_id -= 1;
-                    wire.push(json!({"id": id, "method": domain_method, "params": {}}));
+                if enabled {
+                    self.push_internal_wire(&mut wire, domain_method, json!({}));
                 }
+            }
+            if self.page_enabled || !self.init_scripts.is_empty() || !self.bindings.is_empty() {
+                let source = self.compose_bootstrap_script();
+                self.push_internal_wire(
+                    &mut wire,
+                    "Page.setBootstrapScript",
+                    json!({"source": source}),
+                );
+            }
+            if self.fetch_enabled {
+                let rules = self.fetch_rules.clone();
+                for rule in rules {
+                    self.push_internal_wire(&mut wire, "Network.addInterception", rule);
+                }
+                self.push_internal_wire(
+                    &mut wire,
+                    "Network.setInterceptionEnabled",
+                    json!({"enabled": true}),
+                );
             }
             return PageCdpOutput {
                 wire,
-                client: Vec::new(),
+                client: vec![json!({"method": "Runtime.executionContextsCleared", "params": {}})],
             };
         }
         if method == "Memory.trackingUpdate"
@@ -1497,7 +2943,12 @@ impl PageCdpAdapter {
             self.frame_origins.clear();
             self.frame_contexts.clear();
             self.announced_contexts.clear();
+            self.announced_context_events.clear();
+            self.runtime_emitted_contexts.clear();
             self.realms.clear();
+            self.isolated_world_frames.clear();
+            self.isolated_world_names.clear();
+            self.announced_worlds.clear();
             for epoch in self.frame_epochs.values_mut() {
                 *epoch = epoch.wrapping_add(1);
             }
@@ -1506,6 +2957,8 @@ impl PageCdpAdapter {
             if let Some(id) = message["params"]["executionContextId"].as_i64() {
                 self.realms.remove(&id);
                 self.frame_contexts.retain(|_, context| *context != id);
+                self.announced_context_events.remove(&id);
+                self.runtime_emitted_contexts.remove(&id);
                 if self.announced_contexts.remove(&id).is_none() {
                     return PageCdpOutput::default();
                 }
@@ -1514,6 +2967,9 @@ impl PageCdpAdapter {
             }
         }
         if method == "Console.messageAdded" {
+            if let Some(binding_event) = self.binding_event_from_console(&message) {
+                return PageCdpOutput::client(binding_event);
+            }
             let translated = self.console_event(&message);
             let mut output = PageCdpOutput::client(message);
             output.client.extend(translated);
@@ -1525,14 +2981,40 @@ impl PageCdpAdapter {
             let frame_id = frame
                 .and_then(|frame| frame.get("id"))
                 .and_then(Value::as_str)
-                .or_else(|| message["params"]["frameId"].as_str());
+                .or_else(|| message["params"]["frameId"].as_str())
+                .map(str::to_owned);
             let url = frame
                 .and_then(|frame| frame.get("url"))
                 .and_then(Value::as_str)
-                .or_else(|| message["params"]["url"].as_str());
-            if let Some(frame) = frame {
-                if frame.get("parentId").is_none() {
-                    self.frame_id = frame_id.map(str::to_owned);
+                .or_else(|| message["params"]["url"].as_str())
+                .map(str::to_owned);
+            let is_frame_navigated = method == "Page.frameNavigated";
+            let is_root_event = frame.is_some_and(|f| f.get("parentId").is_none())
+                || (!is_frame_navigated
+                    && frame_id.as_deref().is_some_and(|fid| {
+                        self.frame_id.as_deref() == Some(fid)
+                            || self.target_id.as_deref() == Some(fid)
+                    }));
+            let is_main_frame = is_root_event
+                && (self.frame_id.is_none()
+                    || self.frame_id.as_deref() == frame_id.as_deref()
+                    || (self.alias_main_frame_to_target
+                        && self.target_id.as_deref() == frame_id.as_deref())
+                    || self.process_swapped_awaiting_main_frame);
+            if is_frame_navigated && is_main_frame {
+                self.frame_id = frame_id.clone();
+                self.process_swapped_awaiting_main_frame = false;
+                if let Some(u) = &url {
+                    self.last_main_url = Some(u.clone());
+                }
+                if self.history_walking {
+                    self.history_walking = false;
+                } else {
+                    self.history_forward = 0;
+                }
+            } else if !is_frame_navigated && is_main_frame {
+                if let Some(u) = &url {
+                    self.last_main_url = Some(u.clone());
                 }
             }
             let ids: Vec<_> = self
@@ -1541,9 +3023,10 @@ impl PageCdpAdapter {
                 .filter_map(|(id, pending)| match &pending.translation {
                     Translation::Navigate {
                         frame_id: expected,
-                        url: expected_url,
-                    } if frame_id == Some(expected.as_str())
-                        && url == Some(expected_url.as_str()) =>
+                        is_main_frame: expected_main,
+                        ..
+                    } if (is_main_frame && *expected_main)
+                        || (frame_id.as_deref() == Some(expected.as_str())) =>
                     {
                         Some(*id)
                     }
@@ -1551,51 +3034,49 @@ impl PageCdpAdapter {
                 })
                 .collect();
             let mut output = PageCdpOutput::default();
-            if method == "Page.frameNavigated" {
-                if let Some(frame_id) = frame_id {
-                    let main = frame.is_some_and(|frame| frame.get("parentId").is_none());
-                    let retired = if main {
+            if is_frame_navigated {
+                if let Some(fid) = frame_id.as_deref() {
+                    let retired = if is_main_frame {
                         self.frame_epochs.keys().cloned().collect::<Vec<_>>()
                     } else {
-                        vec![frame_id.to_owned()]
+                        vec![fid.to_owned()]
                     };
-                    if main {
+                    if is_main_frame {
                         self.frame_origins.clear();
                     } else {
-                        self.frame_origins.remove(frame_id);
+                        self.frame_origins.remove(fid);
                     }
                     for retired in retired {
                         output.client.extend(self.retire_frame(&retired));
                     }
                     if let Some(origin) = frame.and_then(|frame| frame["securityOrigin"].as_str()) {
                         if self.frame_origins.len() < MAX_REQUESTS {
-                            self.frame_origins
-                                .insert(frame_id.to_owned(), origin.to_owned());
+                            self.frame_origins.insert(fid.to_owned(), origin.to_owned());
                         }
                     }
                 }
             }
-            let is_frame_navigated = method == "Page.frameNavigated";
-            let is_main_frame = frame.is_some_and(|f| f.get("parentId").is_none());
             for id in ids {
                 let pending = self.pending.remove(&id).unwrap();
+                let raw_fid = frame_id.as_deref().unwrap_or("");
                 let client_frame_id = if self.alias_main_frame_to_target && is_main_frame {
-                    self.target_id
-                        .as_deref()
-                        .unwrap_or_else(|| frame_id.unwrap())
+                    self.target_id.as_deref().unwrap_or(raw_fid)
                 } else {
-                    frame_id.unwrap()
+                    raw_fid
                 };
-                let mut result = json!({"frameId":client_frame_id});
-                if let Some(loader) = frame
-                    .and_then(|frame| frame.get("loaderId"))
-                    .filter(|loader| loader.is_string())
-                {
-                    result["loaderId"] = loader.clone();
+                let mut result = json!({"frameId": client_frame_id});
+                if is_frame_navigated {
+                    if let Some(loader) = frame
+                        .and_then(|frame| frame.get("loaderId"))
+                        .and_then(Value::as_str)
+                    {
+                        result["loaderId"] = json!(prefix_loader_id(loader));
+                    }
                 }
                 output.client.push(reply(&pending.request, result));
             }
             let mut client_message = message;
+            self.to_client_ids(&mut client_message);
             if self.alias_main_frame_to_target && is_main_frame {
                 if let Some(tid) = self.target_id.as_deref() {
                     if let Some(f) = client_message
@@ -1652,7 +3133,6 @@ impl PageCdpAdapter {
                 self.frame_origins.remove(frame);
                 destroyed = self.retire_frame(frame);
             }
-            let mut message = message;
             if let Some(params) = message.get_mut("params").and_then(Value::as_object_mut) {
                 if !params.contains_key("reason") {
                     params.insert("reason".into(), json!("remove"));
@@ -1664,19 +3144,125 @@ impl PageCdpAdapter {
             return output;
         }
         if method == "Network.requestWillBeSent" {
-            if let Some(id) = message["params"]["requestId"].as_str() {
+            if let Some(id) = message["params"]["requestId"].as_str().map(str::to_owned) {
                 if self.request_meta.len() >= MAX_REQUESTS {
                     self.request_meta.clear();
                 }
-                self.request_meta
-                    .insert(id.to_owned(), message["params"].clone());
+                let previous_nav = if message["params"].get("redirectResponse").is_some() {
+                    self.request_meta
+                        .get(&id)
+                        .and_then(|m| m.get("_navPendingId"))
+                        .and_then(Value::as_i64)
+                } else {
+                    None
+                };
+                let mut meta = message["params"].clone();
+                let req_type = message["params"].get("type").and_then(Value::as_str);
+                let req_frame = message["params"].get("frameId").and_then(Value::as_str);
+                let is_top_document = req_type == Some("Document")
+                    && (self.provisional_target_id.is_some()
+                        || self.process_swapped_awaiting_main_frame
+                        || req_frame.is_some_and(|rf| {
+                            self.frame_id.as_deref() == Some(rf)
+                                || (self.alias_main_frame_to_target
+                                    && self.target_id.as_deref() == Some(rf))
+                        }));
+                let nav_id = previous_nav.or_else(|| {
+                    if is_top_document {
+                        self.pending
+                            .iter()
+                            .filter(|(_, p)| {
+                                matches!(
+                                    p.translation,
+                                    Translation::Navigate {
+                                        is_main_frame: true,
+                                        ..
+                                    }
+                                )
+                            })
+                            .map(|(pid, _)| *pid)
+                            .min()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(nav_id) = nav_id {
+                    meta["_navPendingId"] = json!(nav_id);
+                }
+                self.request_meta.insert(id.clone(), meta);
+                if req_type == Some("Document") {
+                    if let Some(loader_id) = message["params"]
+                        .get("loaderId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if self.document_request_ids.len() >= MAX_REQUESTS {
+                            self.document_request_ids.clear();
+                            self.document_request_device_ids.clear();
+                        }
+                        let client_loader = prefix_loader_id(loader_id);
+                        self.document_request_ids
+                            .insert(id.clone(), client_loader.clone());
+                        self.document_request_device_ids.insert(client_loader, id);
+                    }
+                }
             }
+            if let Some(fid) = message
+                .get("params")
+                .and_then(|p| p.get("frameId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                let client_fid = self.to_client_frame_id(&fid).to_owned();
+                message["params"]["frameId"] = json!(client_fid);
+            }
+            self.to_client_ids(&mut message);
+            return PageCdpOutput::client(message);
         }
         if matches!(method, "Network.loadingFinished" | "Network.loadingFailed") {
-            if let Some(id) = message["params"]["requestId"].as_str() {
-                self.request_meta.remove(id);
-                self.paused.remove(id);
+            let mut client_replies = Vec::new();
+            if let Some(id) = message["params"]["requestId"].as_str().map(str::to_owned) {
+                if method == "Network.loadingFailed" {
+                    let nav_pending_id = self
+                        .request_meta
+                        .get(&id)
+                        .and_then(|m| m.get("_navPendingId"))
+                        .and_then(Value::as_i64);
+                    if let Some(nav_id) = nav_pending_id {
+                        if let Some(pending) = self.pending.remove(&nav_id) {
+                            let error_text =
+                                if message["params"].get("canceled").and_then(Value::as_bool)
+                                    == Some(true)
+                                {
+                                    "net::ERR_ABORTED"
+                                } else {
+                                    message["params"]
+                                        .get("errorText")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("net::ERR_FAILED")
+                                };
+                            let frame_id = match pending.translation {
+                                Translation::Navigate { frame_id, .. } => frame_id,
+                                _ => self.frame_id.clone().unwrap_or_default(),
+                            };
+                            let client_frame = self.to_client_frame_id(&frame_id).to_owned();
+                            client_replies.push(reply(
+                                &pending.request,
+                                json!({"frameId": client_frame, "errorText": error_text}),
+                            ));
+                        }
+                    }
+                }
+                self.request_meta.remove(&id);
+                self.paused.remove(&id);
             }
+            self.to_client_ids(&mut message);
+            client_replies.push(message);
+            return PageCdpOutput {
+                wire: Vec::new(),
+                client: client_replies,
+            };
         }
         if (self.fetch_enabled
             || self
@@ -1695,7 +3281,7 @@ impl PageCdpAdapter {
             let Some(meta) = self.request_meta.get(id) else {
                 return PageCdpOutput::client(message);
             };
-            let Some(frame_id) = meta["frameId"].as_str() else {
+            let Some(raw_frame_id) = meta["frameId"].as_str() else {
                 return PageCdpOutput::client(message);
             };
             if self.paused.len() >= MAX_REQUESTS {
@@ -1716,7 +3302,13 @@ impl PageCdpAdapter {
             let Some(request) = request.filter(|request| request.is_object()) else {
                 return PageCdpOutput::client(message);
             };
-            let mut paused = json!({"requestId":id,"networkId":id,"frameId":frame_id,"request":request,"resourceType":meta.get("type").and_then(Value::as_str).unwrap_or("Other")});
+            let client_request_id = self
+                .document_request_ids
+                .get(id)
+                .map(String::as_str)
+                .unwrap_or(id);
+            let client_frame_id = self.to_client_frame_id(raw_frame_id);
+            let mut paused = json!({"requestId":client_request_id,"networkId":client_request_id,"frameId":client_frame_id,"request":request,"resourceType":meta.get("type").and_then(Value::as_str).unwrap_or("Other")});
             if stage == "response" {
                 let response = &params["response"];
                 paused["responseStatusCode"] = response["status"].clone();
@@ -1732,7 +3324,83 @@ impl PageCdpAdapter {
             self.paused.insert(id.to_owned(), stage);
             return PageCdpOutput::client(json!({"method":"Fetch.requestPaused","params":paused}));
         }
+        if method.starts_with("Network.") {
+            if let Some(fid) = message
+                .get("params")
+                .and_then(|p| p.get("frameId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                let client_fid = self.to_client_frame_id(&fid).to_owned();
+                message["params"]["frameId"] = json!(client_fid);
+            }
+            self.to_client_ids(&mut message);
+        }
         PageCdpOutput::client(message)
+    }
+    fn binding_event_from_console(&mut self, message: &Value) -> Option<Value> {
+        let console_message = message.get("params")?.get("message")?;
+        if console_message.get("source").and_then(Value::as_str) != Some("console-api") {
+            return None;
+        }
+        let parameters = console_message.get("parameters")?.as_array()?;
+        if parameters.len() != 4
+            || parameters[0].get("value").and_then(Value::as_str) != Some(BINDING_MARKER)
+        {
+            return None;
+        }
+        let name = parameters[1]
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let payload = parameters[2]
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if name == HISTORY_BINDING {
+            let kind = parameters[3]
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            self.history_walking = false;
+            if kind == "pushState" {
+                self.history_forward = 0;
+            }
+            self.last_main_url = Some(payload.to_owned());
+            let frame_id = self
+                .frame_id
+                .as_deref()
+                .map(|fid| self.to_client_frame_id(fid))
+                .or(self.target_id.as_deref())
+                .unwrap_or("");
+            return Some(json!({
+                "method": "Page.navigatedWithinDocument",
+                "params": {
+                    "frameId": frame_id,
+                    "url": payload
+                }
+            }));
+        }
+        let execution_context_id =
+            parameters[3]
+                .get("value")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    self.frame_id
+                        .as_deref()
+                        .and_then(|f| self.frame_contexts.get(f).copied())
+                });
+        let mut params = json!({
+            "name": name,
+            "payload": payload
+        });
+        if let Some(ctx_id) = execution_context_id {
+            params["executionContextId"] = json!(ctx_id);
+        }
+        Some(json!({
+            "method": "Runtime.bindingCalled",
+            "params": params
+        }))
     }
     pub fn expired(&mut self) -> Vec<Value> {
         let now = Instant::now();
@@ -1773,6 +3441,315 @@ impl PageCdpAdapter {
         output
     }
 }
+fn prefix_loader_id(id: &str) -> String {
+    if id.is_empty() || id.starts_with(LOADER_ID_PREFIX) {
+        id.to_owned()
+    } else {
+        format!("{LOADER_ID_PREFIX}{id}")
+    }
+}
+
+fn prefix_loader_ids_in_frame_node(frame: &mut Value) {
+    if let Some(obj) = frame.as_object_mut() {
+        if let Some(loader) = obj.get("loaderId").and_then(Value::as_str) {
+            let prefixed = prefix_loader_id(loader);
+            if prefixed != loader {
+                obj.insert("loaderId".to_string(), json!(prefixed));
+            }
+        }
+    }
+}
+
+fn prefix_loader_ids_in_tree(tree: &mut Value) {
+    if let Some(frame) = tree.get_mut("frame") {
+        prefix_loader_ids_in_frame_node(frame);
+    }
+    if let Some(children) = tree.get_mut("childFrames").and_then(Value::as_array_mut) {
+        for child in children {
+            prefix_loader_ids_in_tree(child);
+        }
+    }
+}
+
+fn binding_install_script(name: &str, context_id: Option<i64>) -> String {
+    let name_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_owned());
+    let marker_json = serde_json::to_string(BINDING_MARKER).unwrap();
+    let ctx_json = match context_id {
+        Some(id) => id.to_string(),
+        None => "null".to_owned(),
+    };
+    format!(
+        "globalThis[{name_json}] = function (payload) {{ console.debug({marker_json}, {name_json}, String(payload), {ctx_json}); }};"
+    )
+}
+
+fn translate_user_gesture(params: &mut Value) {
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(gesture) = obj.remove("userGesture") {
+            let flag = gesture.as_bool().unwrap_or(false);
+            obj.insert("emulateUserGesture".to_string(), json!(flag));
+        }
+    }
+}
+
+fn normalize_remote_object_subtype(object: &mut Value) {
+    let Some(obj) = object.as_object_mut() else {
+        return;
+    };
+    if obj.get("type").and_then(Value::as_str) != Some("object") || obj.contains_key("subtype") {
+        return;
+    }
+    let subtype = match obj.get("className").and_then(Value::as_str) {
+        Some("Promise") => "promise",
+        Some("Array") => "array",
+        Some("Date") => "date",
+        Some("RegExp") => "regexp",
+        Some("Map") => "map",
+        Some("Set") => "set",
+        Some("WeakMap") => "weakmap",
+        Some("WeakSet") => "weakset",
+        Some("Proxy") => "proxy",
+        Some("ArrayBuffer") => "arraybuffer",
+        Some("DataView") => "dataview",
+        Some(
+            "Error" | "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError"
+            | "URIError" | "AggregateError",
+        ) => "error",
+        Some(
+            "Int8Array" | "Uint8Array" | "Uint8ClampedArray" | "Int16Array" | "Uint16Array"
+            | "Int32Array" | "Uint32Array" | "Float32Array" | "Float64Array" | "BigInt64Array"
+            | "BigUint64Array",
+        ) => "typedarray",
+        _ => return,
+    };
+    obj.insert("subtype".to_string(), json!(subtype));
+}
+
+fn synthesize_exception_details(result: &mut Value, exception_id: i64) {
+    let exception = result.get("result").cloned().unwrap_or(Value::Null);
+    let top_frame = result
+        .get("stackTrace")
+        .and_then(|st| st.get("callFrames"))
+        .and_then(Value::as_array)
+        .and_then(|frames| frames.first());
+    let line_number = result
+        .get("lineNumber")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            top_frame
+                .and_then(|f| f.get("lineNumber"))
+                .and_then(Value::as_i64)
+        })
+        .unwrap_or(0);
+    let column_number = result
+        .get("columnNumber")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            top_frame
+                .and_then(|f| f.get("columnNumber"))
+                .and_then(Value::as_i64)
+        })
+        .unwrap_or(0);
+    let script_id = result
+        .get("scriptId")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            top_frame
+                .and_then(|f| f.get("scriptId"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| exception.get("scriptId").and_then(Value::as_str))
+        .map(str::to_owned);
+    let text = result
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("Uncaught");
+    let mut details = json!({
+        "exceptionId": exception_id,
+        "text": text,
+        "lineNumber": line_number,
+        "columnNumber": column_number,
+        "exception": exception
+    });
+    if let Some(script_id) = script_id {
+        details["scriptId"] = json!(script_id);
+    }
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("exceptionDetails".to_string(), details);
+    }
+}
+
+fn find_frame_url<'a>(tree: &'a Value, id: &str) -> Option<&'a str> {
+    if tree["frame"]["id"].as_str() == Some(id) {
+        return tree["frame"]["url"].as_str();
+    }
+    tree.get("childFrames")
+        .and_then(Value::as_array)?
+        .iter()
+        .find_map(|child| find_frame_url(child, id))
+}
+
+fn strip_fragment_and_normalize_root(url: &str) -> String {
+    let base = url.split('#').next().unwrap_or(url);
+    if let Some(idx) = base.find("://") {
+        let rest = &base[idx + 3..];
+        if !rest.contains('/') && !rest.contains('?') {
+            return format!("{base}/");
+        }
+    }
+    base.to_owned()
+}
+
+fn is_same_document_hash_navigation(current_url: &str, requested_url: &str) -> Option<String> {
+    if requested_url.starts_with('#') && !current_url.is_empty() {
+        let base = current_url.split('#').next().unwrap_or(current_url);
+        return Some(format!("{base}{requested_url}"));
+    }
+    if !current_url.is_empty() && requested_url.contains('#') {
+        let cur = strip_fragment_and_normalize_root(current_url);
+        let req = strip_fragment_and_normalize_root(requested_url);
+        if cur == req {
+            return Some(requested_url.to_owned());
+        }
+    }
+    None
+}
+
+fn split_url_scheme_and_host(url: &str) -> (Option<&str>, Option<&str>) {
+    let Some(idx) = url.find("://") else {
+        return (None, None);
+    };
+    let scheme = &url[..idx];
+    let after = &url[idx + 3..];
+    let authority = after.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().map(|h| &host_port[..=h.len()])
+    } else {
+        host_port.split(':').next()
+    };
+    (Some(scheme), host.filter(|h| !h.is_empty()))
+}
+
+fn webkit_cookie_to_cdp(cookie: &Value) -> Value {
+    let mut c = cookie.clone();
+    let session = c.get("session").and_then(Value::as_bool) == Some(true);
+    let expires = if session {
+        json!(-1)
+    } else {
+        json!(c.get("expires").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0)
+    };
+    let size = c.get("name").and_then(Value::as_str).unwrap_or("").len()
+        + c.get("value").and_then(Value::as_str).unwrap_or("").len();
+    if let Some(obj) = c.as_object_mut() {
+        obj.insert("expires".to_string(), expires);
+        obj.insert("size".to_string(), json!(size));
+        obj.insert("priority".to_string(), json!("Medium"));
+    }
+    c
+}
+
+fn cdp_cookie_to_webkit(cookie: &Value) -> Value {
+    let url = cookie.get("url").and_then(Value::as_str).unwrap_or("");
+    let (scheme, host) = split_url_scheme_and_host(url);
+    let expires = cookie.get("expires").and_then(Value::as_f64);
+    let session = expires.map_or(true, |e| !e.is_finite() || e < 0.0);
+    let expires_ms = if session {
+        0.0
+    } else {
+        expires.unwrap() * 1000.0
+    };
+    let domain = cookie
+        .get("domain")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(host)
+        .unwrap_or("");
+    let path = cookie
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/");
+    let secure = cookie
+        .get("secure")
+        .and_then(Value::as_bool)
+        .unwrap_or(scheme == Some("https"));
+    let http_only = cookie
+        .get("httpOnly")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let same_site = cookie
+        .get("sameSite")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("None");
+    json!({
+        "name": cookie.get("name").and_then(Value::as_str).unwrap_or(""),
+        "value": cookie.get("value").and_then(Value::as_str).unwrap_or(""),
+        "domain": domain,
+        "path": path,
+        "expires": expires_ms,
+        "session": session,
+        "httpOnly": http_only,
+        "secure": secure,
+        "sameSite": same_site
+    })
+}
+
+fn webkit_network_conditions(conditions: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for (webkit_key, cdp_key) in [("bandwidth", "downloadThroughput"), ("latency", "latency")] {
+        if let Some(value) = conditions
+            .get(cdp_key)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            out.insert(webkit_key.to_string(), json!((value.round() as i64).max(1)));
+        }
+    }
+    Value::Object(out)
+}
+
+fn find_frame_in_tree(node: &Value, name: &str, url: &str) -> Option<String> {
+    fn walk(tree: &Value, name: &str, url: &str, matches: &mut Vec<String>) {
+        if let Some(frame) = tree.get("frame").and_then(Value::as_object) {
+            let fid = frame.get("id").and_then(Value::as_str);
+            let is_child = fid.is_some() && frame.get("parentId").is_some_and(|v| !v.is_null());
+            let identified = (!name.is_empty()
+                && frame.get("name").and_then(Value::as_str) == Some(name))
+                || (name.is_empty()
+                    && !url.is_empty()
+                    && frame.get("url").and_then(Value::as_str) == Some(url));
+            if is_child && identified {
+                matches.push(fid.unwrap().to_owned());
+            }
+        }
+        if let Some(children) = tree.get("childFrames").and_then(Value::as_array) {
+            for child in children {
+                walk(child, name, url, matches);
+            }
+        }
+    }
+    let mut matches = Vec::new();
+    walk(node, name, url, &mut matches);
+    (matches.len() == 1).then(|| matches.remove(0))
+}
+
+fn child_frame_at(node: &Value, parent_frame_id: &str, index: usize) -> Option<String> {
+    let children = node.get("childFrames").and_then(Value::as_array)?;
+    if node["frame"]["id"].as_str() == Some(parent_frame_id) {
+        return children
+            .get(index)?
+            .get("frame")?
+            .get("id")?
+            .as_str()
+            .map(str::to_owned);
+    }
+    children
+        .iter()
+        .find_map(|child| child_frame_at(child, parent_frame_id, index))
+}
+
 fn context_mapping_failed() -> PageCdpOutput {
     PageCdpOutput::client(
         json!({"method":"Inspector.detached","params":{"reason":"native frame origin for execution context is unavailable"}}),
@@ -2053,7 +4030,7 @@ mod tests {
             .collect();
         assert_eq!(destroyed, vec![41, 42, 43]);
         for id in [41, 42, 43] {
-            let evaluate = adapter.outgoing(json!({"id":id,"method":"Runtime.evaluate","params":{"expression":"6*7","contextId":id}}));
+            let evaluate = adapter.outgoing(json!({"id":100 + id,"method":"Runtime.evaluate","params":{"expression":"6*7","contextId":id}}));
             assert!(evaluate.wire.is_empty());
             assert_eq!(evaluate.client[0]["error"]["code"], -32602);
         }
@@ -2145,9 +4122,10 @@ mod tests {
             "cross"
         );
         assert_eq!(mapped.client[0]["params"]["context"]["id"], 41);
-        assert!(mapped.client[0]["params"]["context"]
-            .get("uniqueId")
-            .is_none());
+        assert_eq!(
+            mapped.client[0]["params"]["context"]["uniqueId"],
+            "cross.41"
+        );
         let navigated=adapter.incoming(json!({"method":"Page.frameNavigated","params":{"frame":{"id":"cross","parentId":"main","url":"https://c.test/new","securityOrigin":"https://c.test"}}}));
         assert_eq!(
             navigated.client[0]["method"],
@@ -2370,7 +4348,9 @@ mod tests {
         assert_eq!(sent.wire[0]["method"], "Page.getResourceTree");
         let response =
             adapter.incoming(json!({"id":sent.wire[0]["id"],"result":{"frameTree":tree()}}));
-        assert_eq!(response.client[0]["result"]["frameTree"], tree());
+        let mut expected_tree = tree();
+        prefix_loader_ids_in_tree(&mut expected_tree);
+        assert_eq!(response.client[0]["result"]["frameTree"], expected_tree);
         let sent = adapter.outgoing(
             json!({"id":8,"method":"Page.navigate","params":{"url":"https://host.test/new"}}),
         );
@@ -2590,5 +4570,480 @@ mod tests {
             adapter.download_behavior().map(|p| p.behavior.as_str()),
             Some("allow")
         );
+    }
+
+    #[test]
+    fn runtime_enable_enqueues_console_enable_and_announces_contexts_with_unique_id_before_reply() {
+        let mut adapter = PageCdpAdapter::with_target_id(Duration::from_secs(1), "target-1");
+        adapter.alias_main_frame_to_target = true;
+        adapter.remember_frame_origins(
+            &json!({"frame":{"id":"main","securityOrigin":"https://app.test"}}),
+        );
+        adapter.frame_id = Some("main".into());
+        // Context created prior to a Runtime.disable -> Runtime.enable cycle.
+        let created = adapter.incoming(json!({
+            "method": "Runtime.executionContextCreated",
+            "params": {"context": {"id": 7, "type": "normal", "name": "", "frameId": "main"}}
+        }));
+        assert_eq!(
+            created.client[0]["params"]["context"]["uniqueId"],
+            "target-1.7"
+        );
+        assert_eq!(
+            created.client[0]["params"]["context"]["auxData"]["frameId"],
+            "target-1"
+        );
+
+        let _ = adapter.outgoing(json!({"id": 1, "method": "Runtime.disable"}));
+        let enable = adapter.outgoing(json!({"id": 2, "method": "Runtime.enable"}));
+        assert_eq!(enable.wire.len(), 1);
+        assert_eq!(enable.wire[0]["method"], "Runtime.enable");
+
+        let ack = adapter.incoming(json!({"id": 2, "result": {}}));
+        assert!(ack.wire.iter().any(|m| m["method"] == "Console.enable"));
+        assert_eq!(ack.client.len(), 2);
+        assert_eq!(ack.client[0]["method"], "Runtime.executionContextCreated");
+        assert_eq!(ack.client[0]["params"]["context"]["uniqueId"], "target-1.7");
+        assert_eq!(ack.client[1]["id"], 2);
+        assert_eq!(ack.client[1]["result"], json!({}));
+
+        // Log.enable also enqueues Console.enable when not yet enabled.
+        let mut log_adapter = self::adapter();
+        let log_enable = log_adapter.outgoing(json!({"id": 3, "method": "Log.enable"}));
+        assert_eq!(log_enable.client[0], json!({"id": 3, "result": {}}));
+        assert!(log_enable
+            .wire
+            .iter()
+            .any(|m| m["method"] == "Console.enable"));
+    }
+
+    #[test]
+    fn runtime_evaluate_await_promise_exception_details_side_effect_and_get_properties() {
+        let mut adapter = adapter();
+        // Completion throwOnSideEffect is permitted and stripped; eager preview is rejected.
+        let eager = adapter.outgoing(json!({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {"expression": "foo()", "throwOnSideEffect": true}
+        }));
+        assert!(eager.wire.is_empty());
+        assert_eq!(eager.client[0]["error"]["code"], -32601);
+
+        let completion = adapter.outgoing(json!({
+            "id": 2,
+            "method": "Runtime.evaluate",
+            "params": {"expression": "win", "throwOnSideEffect": true, "objectGroup": "completion"}
+        }));
+        assert_eq!(completion.wire[0]["method"], "Runtime.evaluate");
+        assert!(completion.wire[0]["params"]
+            .get("throwOnSideEffect")
+            .is_none());
+        let thrown = adapter.incoming(json!({
+            "id": completion.wire[0]["id"],
+            "result": {
+                "wasThrown": true,
+                "lineNumber": 4,
+                "columnNumber": 9,
+                "scriptId": "17",
+                "result": {"type": "object", "className": "TypeError", "description": "TypeError: boom"}
+            }
+        }));
+        let details = &thrown.client[0]["result"]["exceptionDetails"];
+        assert_eq!(details["text"], "Uncaught");
+        assert_eq!(details["lineNumber"], 4);
+        assert_eq!(details["columnNumber"], 9);
+        assert_eq!(details["scriptId"], "17");
+        assert!(details["exceptionId"].as_i64().unwrap() >= 1);
+        assert_eq!(details["exception"]["subtype"], "error");
+
+        // awaitPromise chains Runtime.callFunctionOn with async function() { return await this; }.
+        let eval = adapter.outgoing(json!({
+            "id": 3,
+            "method": "Runtime.evaluate",
+            "params": {"expression": "Promise.resolve(42)", "awaitPromise": true, "returnByValue": true}
+        }));
+        assert!(eval.wire[0]["params"].get("awaitPromise").is_none());
+        assert!(eval.wire[0]["params"].get("returnByValue").is_none());
+        let chained = adapter.incoming(json!({
+            "id": eval.wire[0]["id"],
+            "result": {"result": {"type": "object", "className": "Promise", "objectId": "{\"injectedScriptId\":1,\"id\":2}"}}
+        }));
+        assert_eq!(chained.wire[0]["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            chained.wire[0]["params"]["functionDeclaration"],
+            "async function() { return await this; }"
+        );
+        assert_eq!(chained.wire[0]["params"]["awaitPromise"], true);
+        assert_eq!(chained.wire[0]["params"]["returnByValue"], true);
+        let settled = adapter.incoming(json!({
+            "id": chained.wire[0]["id"],
+            "result": {"result": {"type": "number", "value": 42}}
+        }));
+        assert_eq!(settled.client[0]["id"], 3);
+        assert_eq!(settled.client[0]["result"]["result"]["value"], 42);
+
+        // Runtime.getProperties normalizes `properties` -> `result` and filters.
+        let props_req = adapter.outgoing(json!({
+            "id": 4,
+            "method": "Runtime.getProperties",
+            "params": {"objectId": "obj-1", "accessorPropertiesOnly": false, "nonIndexedPropertiesOnly": true}
+        }));
+        let props_res = adapter.incoming(json!({
+            "id": props_req.wire[0]["id"],
+            "result": {
+                "properties": [
+                    {"name": "0", "value": {"type": "string", "value": "a"}},
+                    {"name": "foo", "value": {"type": "number", "value": 1}}
+                ]
+            }
+        }));
+        assert_eq!(
+            props_res.client[0]["result"]["result"],
+            json!([{"name": "foo", "value": {"type": "number", "value": 1}, "configurable": false, "enumerable": false}])
+        );
+    }
+
+    #[test]
+    fn bootstrap_script_bindings_isolated_world_and_process_swap_replay_fetch() {
+        let mut adapter = PageCdpAdapter::with_target_id(Duration::from_secs(1), "target-1");
+        adapter.alias_main_frame_to_target = true;
+        adapter.remember_frame_origins(
+            &json!({"frame":{"id":"webkit-1","securityOrigin":"https://a.test"}}),
+        );
+        adapter.frame_id = Some("webkit-1".into());
+        adapter.incoming(json!({
+            "method": "Runtime.executionContextCreated",
+            "params": {"context": {"id": 5, "type": "normal", "name": "", "frameId": "webkit-1"}}
+        }));
+
+        let add_binding = adapter.outgoing(json!({
+            "id": 1,
+            "method": "Runtime.addBinding",
+            "params": {"name": "sendToHost"}
+        }));
+        assert_eq!(add_binding.client[0], json!({"id": 1, "result": {}}));
+        assert!(add_binding
+            .wire
+            .iter()
+            .any(|m| m["method"] == "Page.setBootstrapScript"
+                && m["params"]["source"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sendToHost")));
+
+        let binding_ev = adapter.incoming(json!({
+            "method": "Console.messageAdded",
+            "params": {
+                "message": {
+                    "source": "console-api",
+                    "type": "log",
+                    "level": "debug",
+                    "parameters": [
+                        {"type": "string", "value": BINDING_MARKER},
+                        {"type": "string", "value": "sendToHost"},
+                        {"type": "string", "value": "hello"},
+                        {"type": "number", "value": 5}
+                    ]
+                }
+            }
+        }));
+        assert_eq!(
+            binding_ev.client[0],
+            json!({
+                "method": "Runtime.bindingCalled",
+                "params": {"name": "sendToHost", "payload": "hello", "executionContextId": 5}
+            })
+        );
+
+        let init = adapter.outgoing(json!({
+            "id": 2,
+            "method": "Page.addScriptToEvaluateOnNewDocument",
+            "params": {"source": "window.__init = true;", "runImmediately": true}
+        }));
+        assert_eq!(init.wire[0]["method"], "Page.setBootstrapScript");
+        assert!(init.wire[0]["params"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("window.__init = true;"));
+        assert!(init.wire.iter().any(|m| m["method"] == "Runtime.evaluate"
+            && m["params"]["expression"] == "window.__init = true;"));
+        let init_ack = adapter.incoming(json!({"id": init.wire[0]["id"], "result": {}}));
+        let script_id = init_ack.client[0]["result"]["identifier"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Isolated world routes evaluations back to the real frame context.
+        let iso = adapter.outgoing(json!({
+            "id": 3,
+            "method": "Page.createIsolatedWorld",
+            "params": {"frameId": "target-1", "worldName": "utility"}
+        }));
+        assert_eq!(iso.client[0]["method"], "Runtime.executionContextCreated");
+        assert_eq!(
+            iso.client[0]["params"]["context"]["auxData"]["frameId"],
+            "target-1"
+        );
+        let iso_ctx = iso.client[1]["result"]["executionContextId"]
+            .as_i64()
+            .unwrap();
+        let iso_eval = adapter.outgoing(json!({
+            "id": 4,
+            "method": "Runtime.evaluate",
+            "params": {"expression": "1+1", "contextId": iso_ctx}
+        }));
+        assert_eq!(iso_eval.wire[0]["params"]["contextId"], 5);
+
+        // Enable Fetch and trigger process swap.
+        let fetch_add = adapter.outgoing(json!({"id": 5, "method": "Fetch.enable"}));
+        let fetch_on = adapter.incoming(json!({"id": fetch_add.wire[0]["id"], "result": {}}));
+        adapter.incoming(json!({"id": fetch_on.wire[0]["id"], "result": {}}));
+
+        let swap = adapter.incoming(json!({
+            "method": "Target.didCommitProvisionalTarget",
+            "params": {"newTargetId": "page-2"}
+        }));
+        assert_eq!(swap.client[0]["method"], "Runtime.executionContextsCleared");
+        assert!(swap
+            .wire
+            .iter()
+            .any(|m| m["method"] == "Page.setBootstrapScript"
+                && m["params"]["source"]
+                    .as_str()
+                    .unwrap()
+                    .contains("window.__init = true;")));
+        assert!(swap
+            .wire
+            .iter()
+            .any(|m| m["method"] == "Network.addInterception"));
+        assert!(swap
+            .wire
+            .iter()
+            .any(|m| m["method"] == "Network.setInterceptionEnabled"
+                && m["params"]["enabled"] == true));
+
+        let rm = adapter.outgoing(json!({
+            "id": 6,
+            "method": "Page.removeScriptToEvaluateOnNewDocument",
+            "params": {"identifier": script_id}
+        }));
+        assert_eq!(rm.wire[0]["method"], "Page.setBootstrapScript");
+        assert!(!rm.wire[0]["params"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("window.__init = true;"));
+    }
+
+    #[test]
+    fn page_navigate_handles_redirects_hash_data_failure_history_and_loader_id_mapping() {
+        let mut adapter = PageCdpAdapter::with_target_id(Duration::from_secs(1), "target-1");
+        adapter.alias_main_frame_to_target = true;
+
+        // data: URL fails fast without issuing Runtime.evaluate.
+        let data_req = adapter.outgoing(json!({
+            "id": 1,
+            "method": "Page.navigate",
+            "params": {"url": "data:text/html,hi"}
+        }));
+        let data_res = adapter.incoming(json!({
+            "id": data_req.wire[0]["id"],
+            "result": {"frameTree": {"frame": {"id": "wk-1", "url": "https://example.com"}}}
+        }));
+        assert!(data_res.wire.is_empty());
+        assert_eq!(data_res.client[0]["result"]["frameId"], "target-1");
+        assert!(data_res.client[0]["result"]["errorText"]
+            .as_str()
+            .unwrap()
+            .contains("data:"));
+
+        // #hash navigation emits navigatedWithinDocument and answers without loaderId.
+        let hash_req = adapter.outgoing(json!({
+            "id": 2,
+            "method": "Page.navigate",
+            "params": {"url": "https://example.com/#part"}
+        }));
+        let hash_res = adapter.incoming(json!({
+            "id": hash_req.wire[0]["id"],
+            "result": {"frameTree": {"frame": {"id": "wk-1", "url": "https://example.com/"}}}
+        }));
+        assert_eq!(hash_res.client[0]["method"], "Page.navigatedWithinDocument");
+        assert_eq!(hash_res.client[0]["params"]["frameId"], "target-1");
+        assert_eq!(
+            hash_res.client[0]["params"]["url"],
+            "https://example.com/#part"
+        );
+        assert_eq!(hash_res.client[1]["result"], json!({"frameId": "target-1"}));
+
+        // Redirect http -> https with trailing slash commits the pending navigate.
+        let redir_req = adapter.outgoing(json!({
+            "id": 3,
+            "method": "Page.navigate",
+            "params": {"url": "http://example.com"}
+        }));
+        let redir_eval = adapter.incoming(json!({
+            "id": redir_req.wire[0]["id"],
+            "result": {"frameTree": {"frame": {"id": "wk-1", "url": "https://example.com/"}}}
+        }));
+        adapter.incoming(json!({"id": redir_eval.wire[0]["id"], "result": {}}));
+        let redir_done = adapter.incoming(json!({
+            "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "wk-1", "url": "https://example.com/", "loaderId": "99"}}
+        }));
+        assert_eq!(redir_done.client[0]["id"], 3);
+        assert_eq!(
+            redir_done.client[0]["result"],
+            json!({"frameId": "target-1", "loaderId": "loader-99"})
+        );
+
+        // Network.loadingFailed resolves pending navigation with errorText & loader- requestId.
+        let fail_req = adapter.outgoing(json!({
+            "id": 4,
+            "method": "Page.navigate",
+            "params": {"url": "https://down.test/"}
+        }));
+        let fail_eval = adapter.incoming(json!({
+            "id": fail_req.wire[0]["id"],
+            "result": {"frameTree": {"frame": {"id": "wk-1", "url": "https://example.com/"}}}
+        }));
+        adapter.incoming(json!({"id": fail_eval.wire[0]["id"], "result": {}}));
+        let sent_doc = adapter.incoming(json!({
+            "method": "Network.requestWillBeSent",
+            "params": {"requestId": "req-7", "loaderId": "42", "frameId": "wk-1", "type": "Document", "request": {"url": "https://down.test/"}}
+        }));
+        assert_eq!(sent_doc.client[0]["params"]["requestId"], "loader-42");
+        assert_eq!(sent_doc.client[0]["params"]["loaderId"], "loader-42");
+        assert_eq!(sent_doc.client[0]["params"]["frameId"], "target-1");
+
+        // Reverse lookup maps loader-42 back to device req-7.
+        let body_req = adapter.outgoing(json!({
+            "id": 5,
+            "method": "Network.getResponseBody",
+            "params": {"requestId": "loader-42"}
+        }));
+        assert_eq!(body_req.wire[0]["params"]["requestId"], "req-7");
+
+        let failed = adapter.incoming(json!({
+            "method": "Network.loadingFailed",
+            "params": {"requestId": "req-7", "canceled": false}
+        }));
+        assert_eq!(failed.client[0]["id"], 4);
+        assert_eq!(
+            failed.client[0]["result"],
+            json!({"frameId": "target-1", "errorText": "net::ERR_FAILED"})
+        );
+        assert_eq!(failed.client[1]["params"]["requestId"], "loader-42");
+
+        // Navigation history and entry traversal.
+        let hist = adapter.outgoing(json!({"id": 6, "method": "Page.getNavigationHistory"}));
+        let hist_res = adapter.incoming(json!({
+            "id": hist.wire[0]["id"],
+            "result": {"result": {"type": "object", "value": {"length": 2, "urls": ["https://a.test/", "https://b.test/"], "index": 1, "href": "https://b.test/", "title": "B"}}}
+        }));
+        assert_eq!(hist_res.client[0]["result"]["currentIndex"], 1);
+        assert_eq!(
+            hist_res.client[0]["result"]["entries"][0]["url"],
+            "https://a.test/"
+        );
+        let go = adapter.outgoing(
+            json!({"id": 7, "method": "Page.navigateToHistoryEntry", "params": {"entryId": 0}}),
+        );
+        assert_eq!(go.client[0], json!({"id": 7, "result": {}}));
+        assert_eq!(go.wire[0]["params"]["expression"], "history.go(-1)");
+    }
+
+    #[test]
+    fn cookies_emulated_conditions_and_dom_describe_node_translate_cleanly() {
+        let mut adapter = adapter();
+        let get_cookies = adapter.outgoing(json!({"id": 1, "method": "Storage.getCookies"}));
+        assert_eq!(get_cookies.wire[0]["method"], "Page.getCookies");
+        let got = adapter.incoming(json!({
+            "id": get_cookies.wire[0]["id"],
+            "result": {
+                "cookies": [
+                    {"name": "sid", "value": "abc", "session": true, "expires": 0},
+                    {"name": "pref", "value": "1", "session": false, "expires": 1_700_000_000_000.0}
+                ]
+            }
+        }));
+        assert_eq!(got.client[0]["result"]["cookies"][0]["expires"], -1);
+        assert_eq!(got.client[0]["result"]["cookies"][0]["size"], 6);
+        assert_eq!(
+            got.client[0]["result"]["cookies"][1]["expires"],
+            1_700_000_000.0
+        );
+
+        let set_cookie = adapter.outgoing(json!({
+            "id": 2,
+            "method": "Network.setCookie",
+            "params": {"name": "tok", "value": "xyz", "url": "https://example.com/app", "expires": 1_700_000_000.0}
+        }));
+        assert_eq!(set_cookie.wire[0]["method"], "Page.setCookie");
+        assert_eq!(
+            set_cookie.wire[0]["params"]["cookie"]["domain"],
+            "example.com"
+        );
+        assert_eq!(set_cookie.wire[0]["params"]["cookie"]["path"], "/");
+        assert_eq!(set_cookie.wire[0]["params"]["cookie"]["secure"], true);
+        assert_eq!(set_cookie.wire[0]["params"]["cookie"]["session"], false);
+        assert_eq!(
+            set_cookie.wire[0]["params"]["cookie"]["expires"],
+            1_700_000_000_000.0
+        );
+        let set_ack = adapter.incoming(json!({"id": set_cookie.wire[0]["id"], "result": {}}));
+        assert_eq!(set_ack.client[0]["result"], json!({"success": true}));
+
+        let offline = adapter.outgoing(json!({
+            "id": 3,
+            "method": "Network.emulateNetworkConditions",
+            "params": {"offline": true, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1}
+        }));
+        assert_eq!(offline.client[0]["error"]["code"], -32000);
+
+        let throttle = adapter.outgoing(json!({
+            "id": 4,
+            "method": "Network.emulateNetworkConditions",
+            "params": {"offline": false, "latency": 120.4, "downloadThroughput": 50000.6, "uploadThroughput": 10000}
+        }));
+        assert_eq!(throttle.wire[0]["method"], "Network.setEmulatedConditions");
+        assert_eq!(
+            throttle.wire[0]["params"],
+            json!({"bandwidth": 50001, "latency": 120})
+        );
+        adapter.incoming(json!({"id": throttle.wire[0]["id"], "result": {}}));
+
+        // DOM.describeNode on an iframe correlates with the frame tree.
+        let desc = adapter.outgoing(json!({
+            "id": 5,
+            "method": "DOM.describeNode",
+            "params": {"objectId": "{\"injectedScriptId\":1,\"id\":9}"}
+        }));
+        assert_eq!(desc.wire[0]["method"], "Runtime.callFunctionOn");
+        let desc_tree = adapter.incoming(json!({
+            "id": desc.wire[0]["id"],
+            "result": {"result": {"type": "object", "value": {"nodeName": "IFRAME", "localName": "iframe", "nodeType": 1, "isFrame": true, "index": 0, "name": "pay", "url": "https://pay.test/"}}}
+        }));
+        assert_eq!(desc_tree.wire[0]["method"], "Page.getResourceTree");
+        let described = adapter.incoming(json!({
+            "id": desc_tree.wire[0]["id"],
+            "result": {"frameTree": {"frame": {"id": "main", "url": "https://a.test/"}, "childFrames": [{"frame": {"id": "child-pay", "parentId": "main", "name": "pay", "url": "https://pay.test/"}}]}}
+        }));
+        assert_eq!(
+            described.client[0]["result"]["node"]["frameId"],
+            "child-pay"
+        );
+        assert_eq!(described.client[0]["result"]["node"]["localName"], "iframe");
+
+        // DOM.describeNode on a Document node succeeds without tagName.
+        let doc_desc = adapter.outgoing(json!({
+            "id": 6,
+            "method": "DOM.describeNode",
+            "params": {"objectId": "{\"injectedScriptId\":1,\"id\":10}"}
+        }));
+        let doc_res = adapter.incoming(json!({
+            "id": doc_desc.wire[0]["id"],
+            "result": {"result": {"type": "object", "value": {"nodeName": "#document", "localName": "", "nodeType": 9}}}
+        }));
+        assert_eq!(doc_res.client[0]["result"]["node"]["nodeType"], 9);
+        assert_eq!(doc_res.client[0]["result"]["node"]["nodeName"], "#document");
     }
 }

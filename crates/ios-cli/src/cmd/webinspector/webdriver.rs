@@ -537,6 +537,9 @@ async fn build_selenium_runtime(server: &ServerState) -> Result<SeleniumRuntime>
                     .connect(&server.udid, budget.remaining()?)
                     .await?;
                 let mut client = WebInspectorClient::new(stream);
+                if device.is_some() {
+                    client.set_send_trailing_blank_frame(true);
+                }
                 let remaining = budget.cap(&mut client)?;
                 client.start_preserving_errors(remaining).await?;
                 budget.cap(&mut client)?;

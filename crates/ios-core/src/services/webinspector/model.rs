@@ -79,10 +79,18 @@ impl Application {
             bundle_identifier: required_string(dict, "WIRApplicationBundleIdentifierKey")?
                 .to_string(),
             name: required_string(dict, "WIRApplicationNameKey")?.to_string(),
-            availability: AutomationAvailability::from_wire(required_string(
-                dict,
-                "WIRAutomationAvailabilityKey",
-            )?),
+            availability: match dict.get("WIRAutomationAvailabilityKey") {
+                Some(value) => {
+                    AutomationAvailability::from_wire(value.as_string().ok_or_else(|| {
+                        WebInspectorError::Protocol(
+                            "WIRAutomationAvailabilityKey must be a string".to_string(),
+                        )
+                    })?)
+                }
+                None => {
+                    AutomationAvailability::Unknown("WIRAutomationAvailabilityUnknown".to_string())
+                }
+            },
             is_active: required_bool(dict, "WIRIsApplicationActiveKey")?,
             is_proxy: required_bool(dict, "WIRIsApplicationProxyKey")?,
             is_ready: required_bool(dict, "WIRIsApplicationReadyKey")?,
@@ -203,5 +211,48 @@ mod tests {
             Page::from_plist("owned-private", &dictionary).unwrap().id,
             7
         );
+    }
+
+    #[test]
+    fn application_from_plist_tolerates_missing_automation_availability() {
+        let mut dict = plist::Dictionary::from_iter([
+            (
+                "WIRApplicationIdentifierKey".to_string(),
+                plist::Value::String("PID:42".into()),
+            ),
+            (
+                "WIRApplicationBundleIdentifierKey".to_string(),
+                plist::Value::String("com.apple.mobilesafari".into()),
+            ),
+            (
+                "WIRApplicationNameKey".to_string(),
+                plist::Value::String("Safari".into()),
+            ),
+            (
+                "WIRIsApplicationActiveKey".to_string(),
+                plist::Value::Boolean(true),
+            ),
+            (
+                "WIRIsApplicationProxyKey".to_string(),
+                plist::Value::Boolean(false),
+            ),
+            (
+                "WIRIsApplicationReadyKey".to_string(),
+                plist::Value::Boolean(true),
+            ),
+        ]);
+        let app = Application::from_plist(&dict).unwrap();
+        assert_eq!(
+            app.availability,
+            AutomationAvailability::Unknown("WIRAutomationAvailabilityUnknown".to_string())
+        );
+        assert_eq!(app.pid, 42);
+
+        dict.insert(
+            "WIRAutomationAvailabilityKey".to_string(),
+            plist::Value::Integer(1.into()),
+        );
+        let err = Application::from_plist(&dict).unwrap_err();
+        assert!(matches!(err, WebInspectorError::Protocol(_)));
     }
 }

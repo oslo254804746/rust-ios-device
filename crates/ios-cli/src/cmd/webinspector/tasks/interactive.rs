@@ -159,6 +159,9 @@ async fn run_owned<R: AsyncRead + Unpin, F: Future<Output = std::io::Result<()>>
         .drive(source.connect(&udid, setup), signal.as_mut())
         .await?;
     let mut client = WebInspectorClient::new(stream);
+    if device.is_some() {
+        client.set_send_trailing_blank_frame(true);
+    }
     let mut owner = Session::None;
     let initialized = setup
         .drive(
@@ -377,11 +380,12 @@ async fn evaluate(
     let remaining = cap(client, budget)?;
     // Only a completed response may continue. Wire/codec/deadline/I/O failures
     // propagate even when --continue-on-error is true, preserving their source.
+    let rewritten = super::super::shell::prepare_shell_expression(expression, false);
     let response = session
         .send_command_and_wait(
             client,
             "Runtime.evaluate",
-            runtime_evaluate_params(expression),
+            runtime_evaluate_params(&rewritten),
             remaining,
         )
         .await?;

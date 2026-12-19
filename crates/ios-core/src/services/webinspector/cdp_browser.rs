@@ -61,7 +61,7 @@ pub struct BrowserCdpState {
     browser_sessions: HashSet<String>,
     page_sessions: HashMap<String, String>, // CDP session ID -> qualified target ID
     nonflat_parents: HashMap<String, Option<String>>, // child -> owning browser session (or root)
-    target_sessions: HashMap<String, String>, // qualified target ID -> CDP session ID
+    target_sessions: HashMap<String, Vec<String>>, // qualified target ID -> CDP session IDs
     discover: bool,
     auto_attach: bool,
     auto_attach_filter: Vec<(Option<String>, bool)>,
@@ -161,7 +161,43 @@ impl BrowserCdpState {
     }
 
     pub fn target_session(&self, target_id: &str) -> Option<&str> {
-        self.target_sessions.get(target_id).map(String::as_str)
+        self.target_sessions
+            .get(target_id)
+            .and_then(|sessions| sessions.first())
+            .map(String::as_str)
+    }
+
+    pub fn target_sessions_for(&self, target_id: &str) -> &[String] {
+        self.target_sessions
+            .get(target_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn target_ids(&self) -> Vec<String> {
+        self.targets.keys().cloned().collect()
+    }
+
+    pub fn is_target_known(&self, target_id: &str) -> bool {
+        self.targets.contains_key(target_id)
+    }
+
+    pub fn attached_page_target(&self) -> Option<String> {
+        self.targets.iter().find_map(|(id, info)| {
+            (info.get("type").and_then(Value::as_str) == Some("page")
+                && self
+                    .target_sessions
+                    .get(id)
+                    .is_some_and(|sessions| !sessions.is_empty()))
+            .then(|| id.clone())
+        })
+    }
+
+    pub fn is_browser_or_root_session(&self, session_id: Option<&str>) -> bool {
+        match session_id {
+            None => true,
+            Some(id) => self.browser_sessions.contains(id),
+        }
     }
 
     pub fn target_for_session(&self, session_id: &str) -> Option<&str> {
@@ -189,14 +225,16 @@ impl BrowserCdpState {
         if !self.targets.contains_key(target_id) {
             return None;
         }
-        if let Some(session_id) = self.target_sessions.get(target_id) {
-            return Some(session_id.clone());
-        }
+        // Mint a unique CDP sessionId on every attach (e.g. Playwright's
+        // context.newCDPSession(page)); the caller multiplexes multiple
+        // sessions onto the single WebKit inspector socket per target.
         let session_id = Uuid::new_v4().to_string().to_uppercase();
         self.page_sessions
             .insert(session_id.clone(), target_id.to_string());
         self.target_sessions
-            .insert(target_id.to_string(), session_id.clone());
+            .entry(target_id.to_string())
+            .or_default()
+            .push(session_id.clone());
         if let Some(info) = self.targets.get_mut(target_id) {
             info["attached"] = Value::Bool(true);
         }
@@ -207,10 +245,17 @@ impl BrowserCdpState {
         let Some(target_id) = self.page_sessions.remove(session_id) else {
             return Vec::new();
         };
-        self.target_sessions.remove(&target_id);
+        let mut still_attached = false;
+        if let Some(sessions) = self.target_sessions.get_mut(&target_id) {
+            sessions.retain(|id| id != session_id);
+            still_attached = !sessions.is_empty();
+            if !still_attached {
+                self.target_sessions.remove(&target_id);
+            }
+        }
         let parent = self.nonflat_parents.remove(session_id);
         if let Some(info) = self.targets.get_mut(&target_id) {
-            info["attached"] = Value::Bool(false);
+            info["attached"] = Value::Bool(still_attached);
         }
         if notify {
             let mut event = self.event(
@@ -360,24 +405,28 @@ impl BrowserCdpState {
         for old in self.targets.keys() {
             if !next.contains_key(old) {
                 if preserve_sessions {
-                    if let Some(session_id) = self.target_sessions.get(old) {
-                        output.removed_sessions.push(session_id.clone());
-                    }
-                } else if let Some(session_id) = self.target_sessions.remove(old) {
-                    self.page_sessions.remove(&session_id);
-                    let parent = self.nonflat_parents.remove(&session_id);
-                    output.removed_sessions.push(session_id.clone());
-                    let mut event = self.event(
-                        "Target.detachedFromTarget",
-                        json!({"sessionId": session_id, "targetId": old}),
-                    );
-                    if let Some(parent) = parent {
-                        event.as_object_mut().unwrap().remove("sessionId");
-                        if let Some(parent) = parent {
-                            event["sessionId"] = Value::String(parent);
+                    if let Some(sessions) = self.target_sessions.get(old) {
+                        for session_id in sessions {
+                            output.removed_sessions.push(session_id.clone());
                         }
                     }
-                    output.messages.push(event);
+                } else if let Some(sessions) = self.target_sessions.remove(old) {
+                    for session_id in sessions {
+                        self.page_sessions.remove(&session_id);
+                        let parent = self.nonflat_parents.remove(&session_id);
+                        output.removed_sessions.push(session_id.clone());
+                        let mut event = self.event(
+                            "Target.detachedFromTarget",
+                            json!({"sessionId": session_id, "targetId": old}),
+                        );
+                        if let Some(parent) = parent {
+                            event.as_object_mut().unwrap().remove("sessionId");
+                            if let Some(parent) = parent {
+                                event["sessionId"] = Value::String(parent);
+                            }
+                        }
+                        output.messages.push(event);
+                    }
                 }
                 if self.discover {
                     output
@@ -620,24 +669,22 @@ impl BrowserCdpState {
                         "Target not found",
                     )]);
                 }
-                if let Some(existing) = self.target_sessions.get(target_id) {
+                if let Some(existing_sessions) = self.target_sessions.get(target_id) {
                     let nonflat = params
                         .and_then(|p| p.get("flatten"))
                         .and_then(Value::as_bool)
                         == Some(false);
-                    if nonflat != self.nonflat_parents.contains_key(existing)
-                        || (nonflat && self.nonflat_parents.get(existing) != Some(&session_id))
-                    {
-                        return BrowserCdpAction::Send(vec![error(
-                            &message,
-                            -32000,
-                            "Target already attached with another transport",
-                        )]);
+                    if let Some(existing) = existing_sessions.first() {
+                        if nonflat != self.nonflat_parents.contains_key(existing)
+                            || (nonflat && self.nonflat_parents.get(existing) != Some(&session_id))
+                        {
+                            return BrowserCdpAction::Send(vec![error(
+                                &message,
+                                -32000,
+                                "Target already attached with another transport",
+                            )]);
+                        }
                     }
-                    return BrowserCdpAction::Send(vec![reply(
-                        &message,
-                        json!({"sessionId": existing}),
-                    )]);
                 }
                 let target_id = target_id.to_string();
                 return BrowserCdpAction::Attach {
@@ -795,6 +842,34 @@ pub fn event_for_request(request: &Value, method: &str, params: Value) -> Value 
     event
 }
 
+/// Build the WebKit `Runtime.evaluate` command used by `Target.createTarget`
+/// to open a tab under an emulated user gesture.
+pub fn build_create_target_eval_request(wire_id: u64, url: &str) -> Value {
+    let url = if url.is_empty() { "about:blank" } else { url };
+    let js_url = serde_json::to_string(url).unwrap_or_else(|_| "\"about:blank\"".to_string());
+    json!({
+        "id": wire_id,
+        "method": "Runtime.evaluate",
+        "params": {
+            "expression": format!("window.open({js_url}) !== null"),
+            "emulateUserGesture": true,
+            "returnByValue": true,
+        }
+    })
+}
+
+/// Build the WebKit `Runtime.evaluate` command used by `Target.closeTarget`.
+pub fn build_close_target_eval_request(wire_id: u64) -> Value {
+    json!({
+        "id": wire_id,
+        "method": "Runtime.evaluate",
+        "params": {
+            "expression": "window.close()",
+            "returnByValue": true,
+        }
+    })
+}
+
 /// Methods with a stateful WebInspector translation in PageCdpAdapter.
 pub fn is_verified_page_domain_method(method: &str) -> bool {
     matches!(
@@ -813,6 +888,11 @@ pub fn is_verified_page_domain_method(method: &str) -> bool {
             | "Page.setFontFamilies"
             | "Page.setInterceptFileChooserDialog"
             | "Page.createIsolatedWorld"
+            | "Page.getNavigationHistory"
+            | "Page.navigateToHistoryEntry"
+            | "Storage.getCookies"
+            | "Storage.setCookies"
+            | "Storage.clearCookies"
             | "Input.dispatchMouseEvent"
             | "Input.dispatchKeyEvent"
             | "Input.insertText"
@@ -840,9 +920,16 @@ pub fn unverified_page_method(message: &Value) -> bool {
     if is_verified_page_domain_method(method) {
         return false;
     }
-    ["Page.", "Input.", "Fetch.", "Memory.", "Performance."]
-        .iter()
-        .any(|prefix| method.starts_with(prefix))
+    [
+        "Page.",
+        "Input.",
+        "Fetch.",
+        "Memory.",
+        "Performance.",
+        "Storage.",
+    ]
+    .iter()
+    .any(|prefix| method.starts_with(prefix))
         || (method == "Runtime.evaluate"
             && message
                 .get("params")
@@ -1523,5 +1610,79 @@ mod tests {
             "expression": "1+1", "contextId": 1
         }});
         assert!(adapter.invalid_context_response(&valid).is_none());
+    }
+
+    #[test]
+    fn repeated_attach_mints_unique_session_ids_and_keeps_target_attached_until_last_detach() {
+        let mut state = BrowserCdpState::new("ios-cli");
+        state.refresh(&[page("PID:42", "1", WirType::WebPage)]);
+        let req1 = json!({"id": 1, "method": "Target.attachToTarget", "params": {"targetId": "PID:42:1", "flatten": true}});
+        let req2 = json!({"id": 2, "method": "Target.attachToTarget", "params": {"targetId": "PID:42:1", "flatten": true}});
+        assert!(matches!(
+            state.handle(req1),
+            BrowserCdpAction::Attach { target_id, .. } if target_id == "PID:42:1"
+        ));
+        let first = state.register_attachment("PID:42:1").unwrap();
+        assert!(matches!(
+            state.handle(req2),
+            BrowserCdpAction::Attach { target_id, .. } if target_id == "PID:42:1"
+        ));
+        let second = state.register_attachment("PID:42:1").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(state.target_sessions_for("PID:42:1").len(), 2);
+        assert_eq!(state.target_for_session(&first), Some("PID:42:1"));
+        assert_eq!(state.target_for_session(&second), Some("PID:42:1"));
+        assert_eq!(state.attached_page_target().as_deref(), Some("PID:42:1"));
+
+        let detached_first = state.detach(&first, true);
+        assert_eq!(detached_first.len(), 1);
+        assert_eq!(
+            state.target_sessions_for("PID:42:1"),
+            std::slice::from_ref(&second)
+        );
+        assert_eq!(state.target_for_session(&first), None);
+        assert_eq!(state.target_for_session(&second), Some("PID:42:1"));
+        assert_eq!(state.attached_page_target().as_deref(), Some("PID:42:1"));
+
+        let info = sent(
+            &mut state,
+            json!({"id": 3, "method": "Target.getTargetInfo", "params": {"targetId": "PID:42:1"}}),
+        );
+        assert_eq!(info[0]["result"]["targetInfo"]["attached"], true);
+
+        let detached_second = state.detach(&second, true);
+        assert_eq!(detached_second.len(), 1);
+        assert!(state.target_sessions_for("PID:42:1").is_empty());
+        assert_eq!(state.attached_page_target(), None);
+
+        let info = sent(
+            &mut state,
+            json!({"id": 4, "method": "Target.getTargetInfo", "params": {"targetId": "PID:42:1"}}),
+        );
+        assert_eq!(info[0]["result"]["targetInfo"]["attached"], false);
+    }
+
+    #[test]
+    fn create_and_close_target_eval_requests_set_user_gesture_and_escape_url() {
+        let create = build_create_target_eval_request(9, "https://example.test/?a=\"b\"");
+        assert_eq!(create["id"], 9);
+        assert_eq!(create["method"], "Runtime.evaluate");
+        assert_eq!(create["params"]["emulateUserGesture"], true);
+        assert_eq!(create["params"]["returnByValue"], true);
+        assert!(create["params"]["expression"]
+            .as_str()
+            .unwrap()
+            .contains("window.open(\"https://example.test/?a=\\\"b\\\"\") !== null"));
+
+        let blank = build_create_target_eval_request(10, "");
+        assert_eq!(
+            blank["params"]["expression"],
+            "window.open(\"about:blank\") !== null"
+        );
+
+        let close = build_close_target_eval_request(11);
+        assert_eq!(close["id"], 11);
+        assert_eq!(close["method"], "Runtime.evaluate");
+        assert_eq!(close["params"]["expression"], "window.close()");
     }
 }

@@ -2,7 +2,9 @@ use tokio::time::Duration;
 
 pub mod cdp;
 pub mod cdp_browser;
+pub mod cdp_debugger;
 pub mod cdp_page;
+pub mod cdp_repl;
 
 mod model;
 mod wire;

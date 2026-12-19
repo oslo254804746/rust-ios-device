@@ -49,6 +49,16 @@ pub(super) async fn read_bounded_shell_line<R: AsyncBufRead + Unpin>(
     Ok(line.len())
 }
 
+/// Prepare a shell expression for evaluation using the lexical console rewriter
+/// unless `no_rewrite` is set.
+pub(super) fn prepare_shell_expression(expression: &str, no_rewrite: bool) -> String {
+    if no_rewrite {
+        expression.to_string()
+    } else {
+        ios_core::webinspector::cdp_repl::rewrite_console_expression(expression)
+    }
+}
+
 pub(super) fn runtime_evaluation_human(value: &JsonValue) -> Result<String> {
     if let Some(value) = runtime_remote_object(value).and_then(|result| result.get("value")) {
         Ok(value
@@ -103,5 +113,11 @@ mod tests {
             .await
             .expect_err("an overlong line must be rejected before evaluation");
         assert!(error.to_string().contains("input line exceeds"));
+    }
+
+    #[test]
+    fn prepare_shell_expression_respects_no_rewrite_flag() {
+        assert_eq!(prepare_shell_expression("1 + 1", true), "1 + 1");
+        assert_eq!(prepare_shell_expression("1 + 1", false), "1 + 1");
     }
 }

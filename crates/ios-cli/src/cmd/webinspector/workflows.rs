@@ -44,7 +44,23 @@ pub(super) fn runtime_evaluation_error(response: &JsonValue) -> Option<String> {
                 .unwrap_or_else(|| exception.to_string()),
         );
     }
-    let remote = runtime_remote_object(response)?;
+    let was_thrown = response
+        .get("wasThrown")
+        .and_then(JsonValue::as_bool)
+        .or_else(|| {
+            response
+                .pointer("/result/wasThrown")
+                .and_then(JsonValue::as_bool)
+        })
+        .unwrap_or(false);
+    let remote = runtime_remote_object(response);
+    if was_thrown {
+        return Some(match remote {
+            Some(remote) => format_thrown_remote_object(remote),
+            None => "JavaScript exception thrown".to_string(),
+        });
+    }
+    let remote = remote?;
     if remote.get("subtype").and_then(JsonValue::as_str) == Some("error") {
         return Some(
             remote
@@ -55,6 +71,28 @@ pub(super) fn runtime_evaluation_error(response: &JsonValue) -> Option<String> {
         );
     }
     None
+}
+
+fn format_thrown_remote_object(remote: &JsonValue) -> String {
+    if let Some(description) = remote.get("description").and_then(JsonValue::as_str) {
+        return description.to_string();
+    }
+    if let Some(value) = remote.get("value") {
+        return value
+            .as_str()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| value.to_string());
+    }
+    if let Some(unserializable) = remote
+        .get("unserializableValue")
+        .and_then(JsonValue::as_str)
+    {
+        return unserializable.to_string();
+    }
+    if remote.get("type").and_then(JsonValue::as_str) == Some("undefined") {
+        return "undefined".to_string();
+    }
+    remote.to_string()
 }
 
 fn select_inspectable_page(
@@ -250,8 +288,7 @@ pub(super) fn runtime_evaluate_params(expression: &str) -> JsonValue {
         "userGesture": true,
         "awaitPromise": false,
         "replMode": true,
-        "allowUnsafeEvalBlockedByCSP": false,
-        "uniqueContextId": "0.1"
+        "allowUnsafeEvalBlockedByCSP": false
     })
 }
 
@@ -437,6 +474,60 @@ mod tests {
         assert!(error
             .chain()
             .any(|source| source.is::<tokio::time::error::Elapsed>()));
+    }
+
+    #[test]
+    fn runtime_evaluate_params_omits_hardcoded_unique_context_id() {
+        let params = runtime_evaluate_params("1 + 1");
+        assert!(params.get("uniqueContextId").is_none());
+        assert_eq!(params["expression"], "1 + 1");
+    }
+
+    #[test]
+    fn runtime_evaluation_errors_cover_was_thrown_primitives_and_objects() {
+        let thrown_string = json!({
+            "wasThrown": true,
+            "result": {"type": "string", "value": "bad input"}
+        });
+        assert_eq!(
+            runtime_evaluation_error(&thrown_string).as_deref(),
+            Some("bad input")
+        );
+
+        let thrown_number = json!({
+            "result": {
+                "wasThrown": true,
+                "result": {"type": "number", "value": 404}
+            }
+        });
+        assert_eq!(
+            runtime_evaluation_error(&thrown_number).as_deref(),
+            Some("404")
+        );
+
+        let thrown_object = json!({
+            "wasThrown": true,
+            "result": {"type": "object", "value": {"code": "E_FAIL"}}
+        });
+        assert_eq!(
+            runtime_evaluation_error(&thrown_object).as_deref(),
+            Some(r#"{"code":"E_FAIL"}"#)
+        );
+
+        let thrown_undefined = json!({
+            "wasThrown": true,
+            "result": {"type": "undefined"}
+        });
+        assert_eq!(
+            runtime_evaluation_error(&thrown_undefined).as_deref(),
+            Some("undefined")
+        );
+
+        let thrown_bare = json!({"wasThrown": true});
+        assert_eq!(
+            runtime_evaluation_error(&thrown_bare).as_deref(),
+            Some("JavaScript exception thrown")
+        );
     }
 
     #[test]
