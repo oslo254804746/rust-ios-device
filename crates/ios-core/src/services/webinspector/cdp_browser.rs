@@ -908,6 +908,28 @@ pub fn is_verified_page_domain_method(method: &str) -> bool {
             | "Performance.disable"
             | "Performance.getMetrics"
             | "HeapProfiler.collectGarbage"
+            | "Debugger.enable"
+            | "Debugger.disable"
+            | "Debugger.setBreakpointsActive"
+            | "Debugger.setPauseOnDebuggerStatements"
+            | "Debugger.setSkipAllPauses"
+            | "Debugger.setAsyncCallStackDepth"
+            | "Debugger.setBreakpointByUrl"
+            | "Debugger.setBreakpoint"
+            | "Debugger.removeBreakpoint"
+            | "Debugger.setVariableValue"
+            | "Debugger.evaluateOnCallFrame"
+            | "Debugger.pause"
+            | "Debugger.resume"
+            | "Debugger.stepOver"
+            | "Debugger.stepInto"
+            | "Debugger.stepOut"
+            | "Debugger.getScriptSource"
+            | "Profiler.enable"
+            | "Profiler.disable"
+            | "Profiler.setSamplingInterval"
+            | "Profiler.start"
+            | "Profiler.stop"
     )
 }
 
@@ -962,15 +984,30 @@ pub fn unverified_page_error(message: &Value) -> Option<Value> {
 
 /// The JavaScriptCore inspector has one implicit execution context and no
 /// Target wrapper. Keep the small amount of state needed for that CDP view.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct JsContextCdpAdapter {
     pending_runtime_enable: Option<u64>,
     context_announced: bool,
+    console_rewrite: bool,
+}
+
+impl Default for JsContextCdpAdapter {
+    fn default() -> Self {
+        Self {
+            pending_runtime_enable: None,
+            context_announced: false,
+            console_rewrite: true,
+        }
+    }
 }
 
 const JS_CONSOLE_ENABLE_ID: i64 = -0x4000_0000;
 
 impl JsContextCdpAdapter {
+    pub fn set_console_rewrite(&mut self, enabled: bool) {
+        self.console_rewrite = enabled;
+    }
+
     pub fn invalid_context_response(&self, message: &Value) -> Option<Value> {
         if message.get("method").and_then(Value::as_str) != Some("Runtime.evaluate") {
             return None;
@@ -999,6 +1036,19 @@ impl JsContextCdpAdapter {
                 if let Some(params) = message.get_mut("params").and_then(Value::as_object_mut) {
                     params.remove("contextId");
                     params.remove("uniqueContextId");
+                    let repl_mode = params
+                        .remove("replMode")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false);
+                    if repl_mode && self.console_rewrite {
+                        if let Some(expr) = params
+                            .get("expression")
+                            .and_then(Value::as_str)
+                            .map(super::cdp_repl::rewrite_console_expression)
+                        {
+                            params.insert("expression".to_string(), json!(expr));
+                        }
+                    }
                 }
                 vec![message]
             }

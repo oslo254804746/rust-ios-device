@@ -1658,6 +1658,7 @@ where
                     }
                 }
                 crate::output::outln!("{}\n", format_live_callstack(&sample, &frames));
+                let _ = std::io::Write::flush(&mut std::io::stdout());
             }
         }
         Ok(())
@@ -1682,6 +1683,7 @@ where
             *folded_counts.entry(key).or_insert(0) += 1;
         } else if !opts.unique {
             crate::output::outln!("{}\n", format_live_callstack(&sample, &frames));
+            let _ = std::io::Write::flush(&mut std::io::stdout());
         } else {
             let proc_label = sample
                 .process
@@ -1691,6 +1693,7 @@ where
             let key = format_folded_callstack(&proc_label, &frames);
             if seen.insert(key) {
                 crate::output::outln!("{}\n", format_live_callstack(&sample, &frames));
+                let _ = std::io::Write::flush(&mut std::io::stdout());
             }
         }
     }
@@ -1702,6 +1705,7 @@ where
             crate::output::outln!("{stack} {count}");
         }
     }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
 
     loop_result?;
     if let Some(err) = stop_error {

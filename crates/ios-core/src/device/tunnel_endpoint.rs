@@ -1,6 +1,6 @@
 //! A routable endpoint inside an established CoreDevice tunnel.
 
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::str::FromStr;
 use std::{future::Future, io, time::Duration};
 
@@ -38,6 +38,9 @@ pub(super) enum TunnelEndpoint {
     DirectIpv6 {
         remote_addr: Ipv6Addr,
     },
+    DirectIpv4 {
+        remote_addr: Ipv4Addr,
+    },
 }
 
 /// Retain native dial/prelude sources across the existing XPC error boundary.
@@ -53,21 +56,31 @@ impl TunnelEndpoint {
         server_addr: &str,
         userspace_port: Option<u16>,
     ) -> Result<Self, CoreError> {
-        let remote_addr = Ipv6Addr::from_str(server_addr).map_err(|error| {
+        if let Some(proxy_port) = userspace_port {
+            let remote_addr = Ipv6Addr::from_str(server_addr).map_err(|error| {
+                super::error_context::with_kind(
+                    io::ErrorKind::InvalidData,
+                    "parse tunnel IPv6 address",
+                    error,
+                )
+            })?;
+            return Ok(Self::UserspaceProxy {
+                proxy_port,
+                remote_addr,
+            });
+        }
+
+        if let Ok(remote_addr) = Ipv6Addr::from_str(server_addr) {
+            return Ok(Self::DirectIpv6 { remote_addr });
+        }
+        let remote_addr = Ipv4Addr::from_str(server_addr).map_err(|error| {
             super::error_context::with_kind(
                 io::ErrorKind::InvalidData,
-                "parse tunnel IPv6 address",
+                "parse direct tunnel IP address",
                 error,
             )
         })?;
-
-        Ok(match userspace_port {
-            Some(proxy_port) => Self::UserspaceProxy {
-                proxy_port,
-                remote_addr,
-            },
-            None => Self::DirectIpv6 { remote_addr },
-        })
+        Ok(Self::DirectIpv4 { remote_addr })
     }
 
     /// Open a stream to `port` over this tunnel path.
@@ -90,6 +103,15 @@ impl TunnelEndpoint {
             }
             Self::DirectIpv6 { remote_addr } => {
                 let addr = SocketAddr::V6(SocketAddrV6::new(remote_addr, port, 0, 0));
+                Ok(timeout_io(
+                    TUNNEL_CONNECT_TIMEOUT,
+                    TcpStream::connect(addr),
+                    "tunnel service dial timed out",
+                )
+                .await?)
+            }
+            Self::DirectIpv4 { remote_addr } => {
+                let addr = SocketAddr::V4(SocketAddrV4::new(remote_addr, port));
                 Ok(timeout_io(
                     TUNNEL_CONNECT_TIMEOUT,
                     TcpStream::connect(addr),
@@ -238,5 +260,36 @@ mod routing_tests {
 
         assert_eq!(&header[..16], &remote_addr.octets());
         assert_eq!(u32::from_le_bytes(header[16..].try_into().unwrap()), 62000);
+    }
+
+    #[test]
+    #[cfg(feature = "tunnel")]
+    fn tunnel_endpoint_supports_direct_ipv4() {
+        let endpoint = TunnelEndpoint::resolve("127.0.0.1", None).expect("valid IPv4 endpoint");
+        assert_eq!(
+            endpoint,
+            TunnelEndpoint::DirectIpv4 {
+                remote_addr: Ipv4Addr::LOCALHOST,
+            }
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "tunnel")]
+    async fn direct_ipv4_tunnel_endpoint_connects_to_ipv4_listener() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind IPv4 listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let endpoint = TunnelEndpoint::resolve("127.0.0.1", None).expect("valid IPv4 endpoint");
+
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept IPv4 connection");
+        });
+
+        let _stream = endpoint.connect(port).await.expect("connect direct IPv4");
+        server.await.expect("join IPv4 listener");
     }
 }

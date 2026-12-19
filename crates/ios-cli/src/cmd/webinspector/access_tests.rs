@@ -50,6 +50,7 @@ async fn spawn(
         timeout: Duration::from_secs(30),
         cdp_host: "127.0.0.1".into(),
         cdp_port: port,
+        console_rewrite: true,
         access: AccessControl::from_file(fixture.path.clone())
             .await
             .unwrap(),

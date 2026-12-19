@@ -18,6 +18,7 @@ pub(super) enum Command<'a> {
         bundle_id: String,
         page_selector: &'a str,
         expression: &'a str,
+        no_rewrite: bool,
     },
     Launch {
         bundle_id: &'a str,
@@ -195,6 +196,7 @@ async fn execute(
             bundle_id,
             page_selector,
             expression,
+            no_rewrite,
         } => {
             cap(client, budget)?;
             client
@@ -225,11 +227,12 @@ async fn execute(
             session.attach(client, true, remaining).await?;
             *attached = true;
             let remaining = cap(client, budget)?;
+            let prepared = super::super::shell::prepare_shell_expression(expression, *no_rewrite);
             let response = session
                 .send_command_and_wait(
                     client,
                     "Runtime.evaluate",
-                    runtime_evaluate_params(expression),
+                    runtime_evaluate_params(&prepared),
                     remaining,
                 )
                 .await?;

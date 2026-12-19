@@ -567,12 +567,7 @@ impl ConnectedDevice {
             .map_err(CoreError::Xpc)?;
 
             let udid = rsd.udid.clone();
-            // `TunnelEndpoint::resolve` parses IPv6 addresses; represent IPv4
-            // endpoints as IPv4-mapped IPv6 until TunnelEndpoint handles IpAddr.
-            let server_address = match addr {
-                std::net::IpAddr::V6(v6) => v6.to_string(),
-                std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().to_string(),
-            };
+            let server_address = addr.to_string();
             let (handle, _cancel_rx) = crate::tunnel::manager::TunnelHandle::new(
                 udid.clone(),
                 crate::tunnel::TunnelInfo {

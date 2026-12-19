@@ -955,6 +955,7 @@ pub(super) async fn start_js(source: Arc<JsSource>) -> (u16, OwnedServer, Policy
         timeout: Duration::from_secs(2),
         cdp_host: "127.0.0.1".into(),
         cdp_port: bound.port(),
+        console_rewrite: true,
         access: AccessControl::from_file(policy.path.clone()).await.unwrap(),
         selenium_sessions: Sessions::default(),
         source,

@@ -27,6 +27,12 @@ pub(super) enum WebInspectorSub {
         bundle_id: Option<String>,
         #[arg(long)]
         page_id: String,
+        #[arg(
+            long,
+            alias = "no-console-rewrite",
+            help = "Disable lexical console REPL expression rewriting"
+        )]
+        no_rewrite: bool,
         #[arg(short = 't', long, default_value = "3.0")]
         timeout: f64,
     },
@@ -56,6 +62,12 @@ pub(super) enum WebInspectorSub {
             help = "Continue after a completed JavaScript error; transport failures stop (use --continue-on-error=false to stop)"
         )]
         continue_on_error: bool,
+        #[arg(
+            long,
+            alias = "no-console-rewrite",
+            help = "Disable lexical console REPL expression rewriting"
+        )]
+        no_rewrite: bool,
         #[arg(short = 't', long, default_value = "5.0")]
         timeout: f64,
     },
@@ -64,6 +76,12 @@ pub(super) enum WebInspectorSub {
         host: String,
         #[arg(long, default_value_t = 9222)]
         port: u16,
+        #[arg(
+            long,
+            alias = "no-rewrite",
+            help = "Disable lexical console REPL expression rewriting for replMode evaluations"
+        )]
+        no_console_rewrite: bool,
         #[arg(short = 't', long, default_value = "3.0")]
         timeout: f64,
         #[command(flatten)]
@@ -103,6 +121,7 @@ impl WebInspectorCmd {
                 app_id,
                 bundle_id,
                 page_id,
+                no_rewrite,
                 timeout,
             } => {
                 run_eval(
@@ -111,6 +130,7 @@ impl WebInspectorCmd {
                     bundle_id.unwrap_or_else(|| SAFARI_BUNDLE_ID.to_string()),
                     &page_id,
                     &expression,
+                    no_rewrite,
                     finite_duration(timeout)?,
                     json_output,
                 )
@@ -136,6 +156,7 @@ impl WebInspectorCmd {
                 page_id,
                 open_safari,
                 continue_on_error,
+                no_rewrite,
                 timeout,
             } => {
                 run_js_shell(
@@ -145,6 +166,7 @@ impl WebInspectorCmd {
                     page_id.as_deref(),
                     open_safari,
                     continue_on_error,
+                    no_rewrite,
                     finite_duration(timeout)?,
                     json_output,
                 )
@@ -153,6 +175,7 @@ impl WebInspectorCmd {
             WebInspectorSub::Cdp {
                 host,
                 port,
+                no_console_rewrite,
                 timeout,
                 access,
                 boundary,
@@ -163,6 +186,7 @@ impl WebInspectorCmd {
                     host,
                     port,
                     duration_from_secs(timeout)?,
+                    !no_console_rewrite,
                     access,
                     boundary,
                 )
@@ -268,6 +292,43 @@ mod tests {
             "9222"
         ])
         .is_ok());
+
+        let cdp_no_rewrite =
+            TestCli::try_parse_from(["webinspector", "cdp", "--no-console-rewrite"])
+                .expect("cdp --no-console-rewrite should parse");
+        assert!(matches!(
+            cdp_no_rewrite.command,
+            WebInspectorSub::Cdp {
+                no_console_rewrite: true,
+                ..
+            }
+        ));
+        let eval_no_rewrite = TestCli::try_parse_from([
+            "webinspector",
+            "eval",
+            "let x = 1; x",
+            "--page-id",
+            "7",
+            "--no-rewrite",
+        ])
+        .expect("eval --no-rewrite should parse");
+        assert!(matches!(
+            eval_no_rewrite.command,
+            WebInspectorSub::Eval {
+                no_rewrite: true,
+                ..
+            }
+        ));
+        let shell_alias =
+            TestCli::try_parse_from(["webinspector", "js-shell", "--no-console-rewrite"])
+                .expect("js-shell --no-console-rewrite alias should parse");
+        assert!(matches!(
+            shell_alias.command,
+            WebInspectorSub::JsShell {
+                no_rewrite: true,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -145,7 +145,7 @@ fn mpeg_crc(bytes: &[u8]) -> u32 {
 
 pub(super) fn spawn_decoder() -> Result<tokio::process::Child> {
     use std::process::Stdio;
-    tokio::process::Command::new("ffmpeg")
+    tokio::process::Command::new(super::resolve_ffmpeg_program())
         .args([
             "-hide_banner",
             "-loglevel",

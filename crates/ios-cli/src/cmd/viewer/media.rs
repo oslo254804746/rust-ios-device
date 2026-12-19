@@ -534,9 +534,97 @@ pub(super) fn build_aac_eld_fmp4_fragment(seq: u32, dts: u64, au: &[u8]) -> Vec<
     out
 }
 
+fn probe_ffmpeg_binary(program: &std::ffi::OsStr) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .arg("-version")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string(),
+    )
+}
+
+#[cfg(windows)]
+fn windows_ffmpeg_candidates() -> Vec<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let base = std::path::PathBuf::from(local_app_data)
+            .join("Microsoft")
+            .join("WinGet");
+        candidates.push(base.join("Links").join("ffmpeg.exe"));
+        let packages = base.join("Packages");
+        if let Ok(entries) = std::fs::read_dir(&packages) {
+            let mut pkg_dirs: Vec<_> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_dir()
+                        && path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.to_ascii_lowercase().contains("ffmpeg"))
+                })
+                .collect();
+            pkg_dirs.sort();
+            for pkg in pkg_dirs {
+                candidates.push(pkg.join("ffmpeg.exe"));
+                candidates.push(pkg.join("bin").join("ffmpeg.exe"));
+                if let Ok(children) = std::fs::read_dir(&pkg) {
+                    let mut child_dirs: Vec<_> = children
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| path.is_dir())
+                        .collect();
+                    child_dirs.sort();
+                    for child in child_dirs {
+                        candidates.push(child.join("ffmpeg.exe"));
+                        candidates.push(child.join("bin").join("ffmpeg.exe"));
+                    }
+                }
+            }
+        }
+    }
+    candidates.push(std::path::PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
+    if let Some(program_files) = std::env::var_os("ProgramFiles") {
+        candidates.push(
+            std::path::PathBuf::from(program_files)
+                .join("ffmpeg")
+                .join("bin")
+                .join("ffmpeg.exe"),
+        );
+    }
+    candidates
+}
+
+pub(super) fn resolve_ffmpeg_program() -> &'static std::ffi::OsStr {
+    static FFMPEG_PROGRAM: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+    FFMPEG_PROGRAM
+        .get_or_init(|| {
+            let default = std::ffi::OsString::from("ffmpeg");
+            if probe_ffmpeg_binary(&default).is_some() {
+                return default;
+            }
+            #[cfg(windows)]
+            for candidate in windows_ffmpeg_candidates() {
+                if candidate.is_file() && probe_ffmpeg_binary(candidate.as_os_str()).is_some() {
+                    return candidate.into_os_string();
+                }
+            }
+            default
+        })
+        .as_os_str()
+}
+
 fn spawn_audio_decoder() -> Result<tokio::process::Child> {
     use std::process::Stdio;
-    tokio::process::Command::new("ffmpeg")
+    tokio::process::Command::new(resolve_ffmpeg_program())
         .args([
             "-hide_banner",
             "-loglevel",
@@ -895,23 +983,14 @@ pub struct DecoderProbe {
 
 impl DecoderProbe {
     pub fn probe() -> Self {
-        let output = std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output();
-        match output {
-            Ok(out) if out.status.success() => {
-                let first_line = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                Self {
-                    available: true,
-                    backend: "ffmpeg",
-                    version: first_line,
-                }
-            }
-            _ => Self {
+        let program = resolve_ffmpeg_program();
+        match probe_ffmpeg_binary(program) {
+            Some(first_line) => Self {
+                available: true,
+                backend: "ffmpeg",
+                version: first_line,
+            },
+            None => Self {
                 available: false,
                 backend: "none",
                 version: "unavailable".into(),
@@ -992,7 +1071,7 @@ impl HevcDecoder {
         }
         payload.extend_from_slice(data);
 
-        let mut child = std::process::Command::new("ffmpeg")
+        let mut child = std::process::Command::new(resolve_ffmpeg_program())
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -1168,12 +1247,12 @@ pub fn decode_png(data: Bytes, timestamp_ms: u64) -> Result<DecodedFrame> {
 pub async fn capture_frame(
     udid: &str,
     native: &crate::cmd::tunnel::NativeScope,
-    coredevice_supported: bool,
+    mut coredevice_supported: bool,
 ) -> Result<DecodedFrame> {
     capture_frame_for_display(
         udid,
         native,
-        coredevice_supported,
+        &mut coredevice_supported,
         None,
         None,
         &mut None,
@@ -1185,13 +1264,13 @@ pub async fn capture_frame(
 async fn capture_frame_for_display(
     udid: &str,
     native: &crate::cmd::tunnel::NativeScope,
-    coredevice_supported: bool,
+    coredevice_supported: &mut bool,
     requested_display_id: Option<u64>,
     display_target_tx: Option<&watch::Sender<DisplayTarget>>,
     cached_target: &mut Option<DisplayTarget>,
     last_display_poll: &mut Option<std::time::Instant>,
 ) -> Result<DecodedFrame> {
-    let data = if !coredevice_supported {
+    let data = if !*coredevice_supported {
         // Match the screenshot command's product-version gate. Older iOS
         // releases use Instruments/legacy screenshot services and may fail
         // during tunnel setup with a Lockdown error that is not a fallback
@@ -1208,6 +1287,16 @@ async fn capture_frame_for_display(
         };
         let result = Box::pin(async {
             let device = Box::pin(native.connect(udid, ios_core::TunMode::Userspace)).await?;
+            if device.rsd().is_some_and(|rsd| {
+                !rsd.services
+                    .contains_key(ios_core::screencapture::SERVICE_NAME)
+            }) {
+                return Err(anyhow::Error::new(ios_core::CoreError::Xpc(
+                    ios_core::XpcError::ServiceNotFound(
+                        ios_core::screencapture::SERVICE_NAME.into(),
+                    ),
+                )));
+            }
             let refreshed = if should_refresh {
                 fetch_display_target(&device, udid, requested_display_id).await
             } else {
@@ -1260,8 +1349,9 @@ async fn capture_frame_for_display(
                     return Err(error);
                 }
                 tracing::debug!(
-                    "viewer CoreDevice screenshot unavailable; trying DTX/legacy capture"
+                    "viewer CoreDevice screenshot unavailable; latching DTX/legacy capture"
                 );
+                *coredevice_supported = false;
                 Box::pin(crate::cmd::screenshot::capture_fallback_scoped(
                     udid, native,
                 ))
@@ -1279,7 +1369,7 @@ async fn capture_frame_for_display(
 #[cfg(test)]
 fn spawn_stream_decoder() -> Result<tokio::process::Child> {
     use std::process::Stdio;
-    tokio::process::Command::new("ffmpeg")
+    tokio::process::Command::new(resolve_ffmpeg_program())
         .args([
             "-hide_banner",
             "-loglevel",
@@ -1808,7 +1898,7 @@ pub async fn produce_with_options(
             }
         }
     }
-    let coredevice_supported = tokio::select! {
+    let mut coredevice_supported = tokio::select! {
         biased;
         _ = stop.changed() => return Ok(()),
         version = Box::pin(crate::cmd::connect::probe_product_version(&udid)) =>
@@ -1834,7 +1924,7 @@ pub async fn produce_with_options(
                 Box::pin(capture_frame_for_display(
                     &udid,
                     &native,
-                    coredevice_supported,
+                    &mut coredevice_supported,
                     opts.display_id,
                     opts.display_target.as_ref(),
                     &mut cached_target,
@@ -2349,6 +2439,31 @@ mod tests {
         assert_eq!(
             classify_display_change(&a, &inner, true),
             DisplayChange::RotationChanged
+        );
+    }
+
+    #[tokio::test]
+    async fn aac_eld_fmp4_init_accepted_by_ffmpeg() {
+        if !DecoderProbe::probe().available {
+            eprintln!("skipping real AAC-ELD fMP4 ffmpeg test: ffmpeg unavailable");
+            return;
+        }
+        let mut child = spawn_audio_decoder().expect("spawn ffmpeg AAC-ELD decoder");
+        let mut stdin = child.stdin.take().expect("audio decoder stdin");
+        let init = build_aac_eld_fmp4_init(AAC_ELD_ASC_48K_STEREO_480);
+        stdin
+            .write_all(&init)
+            .await
+            .expect("write fMP4 init header to ffmpeg");
+        stdin.flush().await.expect("flush fMP4 init header");
+        drop(stdin);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .expect("ffmpeg wait timeout")
+            .expect("ffmpeg wait result");
+        assert!(
+            status.success(),
+            "ffmpeg rejected AAC-ELD fMP4 init stream: {status}"
         );
     }
 }

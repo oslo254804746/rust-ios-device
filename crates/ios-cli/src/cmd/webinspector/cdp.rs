@@ -122,16 +122,19 @@ struct CdpTargetDescriptor {
     devtools_frontend_url: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_cdp_server(
     udid: &str,
     host: String,
     port: u16,
     timeout: Duration,
+    console_rewrite: bool,
     access: ServerAccessArgs,
     boundary: HttpBoundaryArgs,
 ) -> Result<()> {
-    let (listener, state, boundary) =
+    let (listener, mut state, boundary) =
         server_state(udid, &host, port, timeout, access, boundary).await?;
+    state.console_rewrite = console_rewrite;
     serve(
         listener,
         boundary
@@ -441,8 +444,11 @@ async fn handle_cdp_socket(
                 let (application_id, page) =
                     discover_cdp_page(&mut client, page_id, budget).await?;
                 let mut session = InspectorSession::new(application_id, page.id);
-                let js_adapter =
-                    (page.page_type == WirType::JavaScript).then(JsContextCdpAdapter::default);
+                let js_adapter = (page.page_type == WirType::JavaScript).then(|| {
+                    let mut adapter = JsContextCdpAdapter::default();
+                    adapter.set_console_rewrite(server.console_rewrite);
+                    adapter
+                });
                 let remaining = budget.cap(&mut client)?;
                 session
                     .attach_unpaused(
@@ -469,7 +475,11 @@ async fn handle_cdp_socket(
             }
         }
     };
-    let mut page_adapter = js_adapter.is_none().then(|| PageCdpAdapter::new(timeout));
+    let mut page_adapter = js_adapter.is_none().then(|| {
+        let mut adapter = PageCdpAdapter::new(timeout);
+        adapter.set_console_rewrite(server.console_rewrite);
+        adapter
+    });
     let client_in_progress = client.in_progress_handle();
     let (mut sender, mut receiver) = socket.split();
     let mut taken_over = false;
@@ -1561,8 +1571,12 @@ async fn open_cdp_browser_page_at_with_timeout(
                     discover_cdp_page_at(&mut client, target_id, budget, native_page.as_ref())
                         .await?;
                 let mut inspector = InspectorSession::new(application_id, page.id);
-                let js_adapter =
-                    (page.page_type == WirType::JavaScript).then(JsContextCdpAdapter::default);
+                let console_rewrite = server.console_rewrite;
+                let js_adapter = (page.page_type == WirType::JavaScript).then(|| {
+                    let mut adapter = JsContextCdpAdapter::default();
+                    adapter.set_console_rewrite(console_rewrite);
+                    adapter
+                });
                 let remaining = budget.cap(&mut client)?;
                 inspector
                     .attach_unpaused(
@@ -1580,6 +1594,7 @@ async fn open_cdp_browser_page_at_with_timeout(
     let (input, mut receiver) = mpsc::channel(CDP_PAGE_CHANNEL);
     let (cancel, mut cancellation) = watch::channel(false);
     let timeout = server.timeout;
+    let console_rewrite = server.console_rewrite;
     let cdp_session_id = cdp_session_id.to_string();
     let page_target_id = target_id.to_string();
     let outcome = browser_tasks::outcome();
@@ -1587,9 +1602,11 @@ async fn open_cdp_browser_page_at_with_timeout(
     let task = tokio::spawn(async move {
         let _guard = guard;
         let _device = device;
-        let mut page_adapter = js_adapter
-            .is_none()
-            .then(|| PageCdpAdapter::with_target_id(timeout, page_target_id));
+        let mut page_adapter = js_adapter.is_none().then(|| {
+            let mut adapter = PageCdpAdapter::with_target_id(timeout, page_target_id);
+            adapter.set_console_rewrite(console_rewrite);
+            adapter
+        });
         let client_in_progress = client.in_progress_handle();
         let stop = async {
             loop {

@@ -22,6 +22,7 @@ fn options(json: bool) -> Options<'static> {
         page_id: Some("page-7"),
         open_safari: false,
         continue_on_error: true,
+        no_rewrite: false,
         timeout: Duration::from_secs(2),
         json,
     }

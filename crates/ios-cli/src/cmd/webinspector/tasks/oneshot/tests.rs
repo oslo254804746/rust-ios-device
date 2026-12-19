@@ -14,6 +14,7 @@ fn eval() -> Command<'static> {
         bundle_id: BUNDLE.into(),
         page_selector: "page-7",
         expression: "6*7",
+        no_rewrite: false,
     }
 }
 

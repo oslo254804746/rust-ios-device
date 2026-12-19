@@ -135,6 +135,9 @@ enum Translation {
         request_id: String,
     },
     InputDispatch,
+    DebuggerForward,
+    DebuggerSetVariableValue,
+    ProfilerStop,
 }
 #[derive(Debug)]
 struct Pending {
@@ -196,6 +199,8 @@ pub struct PageCdpAdapter {
     paused: HashMap<String, &'static str>,
     performance_enabled: bool,
     memory_metrics: Option<Value>,
+    console_rewrite: bool,
+    debugger: super::cdp_debugger::DebuggerAdapter,
     detached: bool,
 }
 impl PageCdpAdapter {
@@ -627,6 +632,8 @@ impl PageCdpAdapter {
             paused: HashMap::new(),
             performance_enabled: false,
             memory_metrics: None,
+            console_rewrite: true,
+            debugger: super::cdp_debugger::DebuggerAdapter::new(false),
             detached: false,
         }
     }
@@ -634,6 +641,9 @@ impl PageCdpAdapter {
         let mut adapter = Self::new(timeout);
         adapter.target_id = Some(target_id.into());
         adapter
+    }
+    pub fn set_console_rewrite(&mut self, enabled: bool) {
+        self.console_rewrite = enabled;
     }
     pub fn download_behavior(&self) -> Option<&super::cdp::DownloadBehaviorPolicy> {
         self.download_behavior.as_ref()
@@ -746,6 +756,21 @@ impl PageCdpAdapter {
                     ));
                 }
                 let mut eval_params = params;
+                let repl_mode = eval_params
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("replMode"))
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let mut rewrote_async = false;
+                if repl_mode && self.console_rewrite {
+                    if let Some(raw_expr) = eval_params.get("expression").and_then(Value::as_str) {
+                        let expr = super::cdp_repl::rewrite_console_expression(raw_expr);
+                        rewrote_async = expr.starts_with(
+                            "(promise => (promise.catch(() => {}), promise))((async () => {",
+                        );
+                        eval_params["expression"] = json!(expr);
+                    }
+                }
                 if eval_params
                     .get("throwOnSideEffect")
                     .and_then(Value::as_bool)
@@ -788,10 +813,11 @@ impl PageCdpAdapter {
                         ));
                     }
                 }
-                let await_promise = eval_params
-                    .get("awaitPromise")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let await_promise = rewrote_async
+                    || eval_params
+                        .get("awaitPromise")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                 if await_promise {
                     let return_by_value = eval_params
                         .get("returnByValue")
@@ -1893,7 +1919,34 @@ impl PageCdpAdapter {
                     None,
                 )
             }
-            _ => PageCdpOutput::wire(request),
+            _ => {
+                use super::cdp_debugger::DebuggerCommandAction;
+                match self.debugger.translate_command(&method, params) {
+                    DebuggerCommandAction::LocalReply(value) => {
+                        PageCdpOutput::client(reply(&request, value))
+                    }
+                    DebuggerCommandAction::Forward {
+                        method: wire_method,
+                        params: wire_params,
+                        followups,
+                    } => {
+                        let translation = if method == "Debugger.setVariableValue" {
+                            Translation::DebuggerSetVariableValue
+                        } else if method == "Profiler.stop" {
+                            Translation::ProfilerStop
+                        } else {
+                            Translation::DebuggerForward
+                        };
+                        let mut out =
+                            self.issue(request, translation, &wire_method, wire_params, None);
+                        for (f_method, f_params) in followups {
+                            self.push_internal_wire(&mut out.wire, &f_method, f_params);
+                        }
+                        out
+                    }
+                    DebuggerCommandAction::NotHandled(_) => PageCdpOutput::wire(request),
+                }
+            }
         }
     }
     pub fn is_usable(&self) -> bool {
@@ -2707,6 +2760,44 @@ impl PageCdpAdapter {
                         PageCdpOutput::client(reply(&pending.request, json!({})))
                     }
                 }
+                Translation::DebuggerForward => {
+                    PageCdpOutput::client(reply(&pending.request, result.clone()))
+                }
+                Translation::DebuggerSetVariableValue => {
+                    match super::cdp_debugger::DebuggerAdapter::translate_set_variable_value_reply(
+                        &message,
+                    ) {
+                        Ok(value) => PageCdpOutput::client(reply(&pending.request, value)),
+                        Err(err_obj) => {
+                            let code = err_obj
+                                .get("code")
+                                .and_then(Value::as_i64)
+                                .and_then(|c| i32::try_from(c).ok())
+                                .unwrap_or(-32000);
+                            let msg = err_obj
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("could not assign variable value");
+                            PageCdpOutput::client(error(&pending.request, code, msg))
+                        }
+                    }
+                }
+                Translation::ProfilerStop => {
+                    let payload = if result.get("profile").is_some() {
+                        result.clone()
+                    } else {
+                        json!({
+                            "profile": {
+                                "nodes": [],
+                                "startTime": 0,
+                                "endTime": 0,
+                                "samples": [],
+                                "timeDeltas": []
+                            }
+                        })
+                    };
+                    PageCdpOutput::client(reply(&pending.request, payload))
+                }
             };
         }
         if self.pending_runtime_enable.is_some()
@@ -2850,6 +2941,19 @@ impl PageCdpAdapter {
                     &mut wire,
                     "Network.setInterceptionEnabled",
                     json!({"enabled": true}),
+                );
+            }
+            if self.debugger.enabled {
+                self.push_internal_wire(&mut wire, "Debugger.enable", json!({}));
+                self.push_internal_wire(
+                    &mut wire,
+                    "Debugger.setBreakpointsActive",
+                    json!({"active": self.debugger.breakpoints_active}),
+                );
+                self.push_internal_wire(
+                    &mut wire,
+                    "Debugger.setPauseOnDebuggerStatements",
+                    json!({"enabled": self.debugger.breakpoints_active}),
                 );
             }
             return PageCdpOutput {
@@ -3335,6 +3439,24 @@ impl PageCdpAdapter {
                 message["params"]["frameId"] = json!(client_fid);
             }
             self.to_client_ids(&mut message);
+        }
+        if method.starts_with("Debugger.") {
+            if let Some(ctx_id) = self
+                .frame_id
+                .as_deref()
+                .and_then(|fid| self.frame_contexts.get(fid).copied())
+            {
+                self.debugger.set_default_execution_context_id(ctx_id);
+            }
+            let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+            let events = self.debugger.translate_event(method, params);
+            return PageCdpOutput {
+                wire: Vec::new(),
+                client: events
+                    .into_iter()
+                    .map(|(m, p)| json!({"method": m, "params": p}))
+                    .collect(),
+            };
         }
         PageCdpOutput::client(message)
     }
@@ -5045,5 +5167,114 @@ mod tests {
         }));
         assert_eq!(doc_res.client[0]["result"]["node"]["nodeType"], 9);
         assert_eq!(doc_res.client[0]["result"]["node"]["nodeName"], "#document");
+    }
+
+    #[test]
+    fn repl_mode_rewrites_expression_and_respects_console_rewrite_toggle() {
+        let mut adapter = PageCdpAdapter::new(Duration::from_secs(2));
+        let rewritten = adapter.outgoing(json!({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": "let x = 41; x + 1",
+                "replMode": true
+            }
+        }));
+        assert!(rewritten.wire[0]["params"].get("replMode").is_none());
+        let expr = rewritten.wire[0]["params"]["expression"].as_str().unwrap();
+        assert_ne!(expr, "let x = 41; x + 1");
+        assert!(expr.contains("x = 41"));
+
+        // Top-level await auto-enables awaitPromise settlement.
+        let awaited = adapter.outgoing(json!({
+            "id": 2,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": "await Promise.resolve(42)",
+                "replMode": true
+            }
+        }));
+        let await_expr = awaited.wire[0]["params"]["expression"].as_str().unwrap();
+        assert!(await_expr.contains("(async () => {"));
+        let settle = adapter.incoming(json!({
+            "id": awaited.wire[0]["id"],
+            "result": {"result": {"type": "object", "objectId": "obj-1"}}
+        }));
+        assert_eq!(settle.wire[0]["method"], "Runtime.callFunctionOn");
+        assert_eq!(settle.wire[0]["params"]["awaitPromise"], true);
+
+        adapter.set_console_rewrite(false);
+        let raw = adapter.outgoing(json!({
+            "id": 3,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": "let y = 7; y",
+                "replMode": true
+            }
+        }));
+        assert!(raw.wire[0]["params"].get("replMode").is_none());
+        assert_eq!(raw.wire[0]["params"]["expression"], "let y = 7; y");
+    }
+
+    #[test]
+    fn page_adapter_integrates_debugger_commands_and_events() {
+        let mut adapter = PageCdpAdapter::new(Duration::from_secs(2));
+        let enabled = adapter.outgoing(json!({"id": 1, "method": "Debugger.enable"}));
+        assert_eq!(enabled.wire.len(), 3);
+        assert_eq!(enabled.wire[0]["method"], "Debugger.enable");
+        assert_eq!(enabled.wire[1]["method"], "Debugger.setBreakpointsActive");
+        assert_eq!(
+            enabled.wire[2]["method"],
+            "Debugger.setPauseOnDebuggerStatements"
+        );
+        let reply = adapter.incoming(json!({"id": enabled.wire[0]["id"], "result": {}}));
+        assert_eq!(reply.client[0]["id"], 1);
+
+        let skip = adapter.outgoing(json!({
+            "id": 2,
+            "method": "Debugger.setSkipAllPauses",
+            "params": {"skip": true}
+        }));
+        assert_eq!(skip.wire[0]["method"], "Debugger.setBreakpointsActive");
+        assert_eq!(skip.wire[0]["params"]["active"], false);
+
+        let set_var = adapter.outgoing(json!({
+            "id": 3,
+            "method": "Debugger.setVariableValue",
+            "params": {
+                "scopeNumber": 0,
+                "variableName": "count",
+                "newValue": {"value": 9},
+                "callFrameId": "frame-1"
+            }
+        }));
+        assert_eq!(set_var.wire[0]["method"], "Debugger.evaluateOnCallFrame");
+        let set_var_ok = adapter.incoming(json!({
+            "id": set_var.wire[0]["id"],
+            "result": {"result": {"type": "number", "value": 9}}
+        }));
+        assert_eq!(set_var_ok.client[0]["id"], 3);
+        assert_eq!(set_var_ok.client[0]["result"], json!({}));
+
+        let paused = adapter.incoming(json!({
+            "method": "Debugger.paused",
+            "params": {
+                "reason": "other",
+                "callFrames": [{
+                    "callFrameId": "cf-1",
+                    "functionName": "run",
+                    "location": {"scriptId": "1", "lineNumber": 2},
+                    "scopeChain": [{"type": "closure", "object": {"objectId": "o-1"}}]
+                }]
+            }
+        }));
+        assert_eq!(paused.client[0]["method"], "Debugger.paused");
+        let resumed = adapter.incoming(json!({"method": "Debugger.resumed", "params": {}}));
+        assert_eq!(resumed.client[0]["method"], "Debugger.resumed");
+        // Duplicate resumed is suppressed when already resumed.
+        assert!(adapter
+            .incoming(json!({"method": "Debugger.resumed", "params": {}}))
+            .client
+            .is_empty());
     }
 }

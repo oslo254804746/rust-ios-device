@@ -37,6 +37,7 @@ pub(super) struct Options<'a> {
     pub(super) page_id: Option<&'a str>,
     pub(super) open_safari: bool,
     pub(super) continue_on_error: bool,
+    pub(super) no_rewrite: bool,
     pub(super) timeout: Duration,
     pub(super) json: bool,
 }
@@ -380,7 +381,7 @@ async fn evaluate(
     let remaining = cap(client, budget)?;
     // Only a completed response may continue. Wire/codec/deadline/I/O failures
     // propagate even when --continue-on-error is true, preserving their source.
-    let rewritten = super::super::shell::prepare_shell_expression(expression, false);
+    let rewritten = super::super::shell::prepare_shell_expression(expression, options.no_rewrite);
     let response = session
         .send_command_and_wait(
             client,

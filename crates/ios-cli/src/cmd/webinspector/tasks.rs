@@ -84,12 +84,14 @@ pub(super) async fn run_opened_tabs(
     oneshot::run_command(udid, oneshot::Command::Tabs, timeout, json_output).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_eval(
     udid: Option<String>,
     app_id: Option<String>,
     bundle_id: String,
     page_selector: &str,
     expression: &str,
+    no_rewrite: bool,
     timeout: Duration,
     json_output: bool,
 ) -> Result<()> {
@@ -100,6 +102,7 @@ pub(super) async fn run_eval(
             bundle_id,
             page_selector,
             expression,
+            no_rewrite,
         },
         timeout,
         json_output,
@@ -143,6 +146,7 @@ pub(super) async fn run_js_shell(
     page_id: Option<&str>,
     open_safari: bool,
     continue_on_error: bool,
+    no_rewrite: bool,
     timeout: Duration,
     json_output: bool,
 ) -> Result<()> {
@@ -154,6 +158,7 @@ pub(super) async fn run_js_shell(
             page_id,
             open_safari,
             continue_on_error,
+            no_rewrite,
             timeout,
             json: json_output,
         },

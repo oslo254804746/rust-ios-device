@@ -227,6 +227,7 @@ pub(in crate::cmd::webinspector) fn state(
         timeout,
         cdp_host: "127.0.0.1".into(),
         cdp_port: 0,
+        console_rewrite: true,
         access: AccessControl::trusted_test_local(),
         selenium_sessions: Sessions::default(),
         source,
