@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Foldable multi-display, Indigo HID, and viewer rotation/audio** (`ios-core`, `ios-cli`):
+  - Added `coredevice::build_stream_request_with_action` / `stream_invoke_with_action` and `deviceinfo` display/standby/motion/hinge-angle/spatial-orientation streams plus `ios info auth-identifiers`, `standby`, `motion`, `display --stream`, and `ios screenshot --display-unique-id`.
+  - Added Indigo digitizer (`tap`, `swipe`, `edge-swipe`, `pinch`), `NamedButton` (`Action`, `CameraControl`), `MuteSwitchState`, Apple Virtualization binary KV encoder (`HingePreset`, `FoldableOrientation`, `DisplayPanelState`), `UniversalHidServiceClient` multi-drag/unstick, `ios_core::orientation`, `ios hid` subcommands, and `ios device-control orientation`.
+  - Added viewer `--display-id`, active-display polling, frame crop/rotation and inverse coordinate mapping, touchscreen `_ServiceID` rebinding, RTCP PLI helper, and `--audio` paired AAC-ELD fMP4 -> `ffmpeg` -> s16le PCM streaming (`GET /audio.bin`).
+- **WebInspector CDP compatibility & REPL** (`ios-core`, `ios-cli`):
+  - Added `cdp_repl` lexical console expression rewriter, `cdp_debugger` script/breakpoint adapter, non-blocking target attach, expanded `Page`/`Runtime`/`Network`/`Storage` CDP compatibility, and `wda` compatibility updates.
+- **Wireless pairing, direct host connect, and global CLI overrides** (`ios-core`, `ios-cli`):
+  - Added `RemoteConnectConfig`, `connect_remote_pairing_host`, `connect_mobdev2_host`, `ConnectedDevice::connect_direct_rsd`, global `--mobdev2`/`--mobdev2-host`/`--remotepairing`/`--remotepairing-host`/`--rsd` flags, and `ios tunnel start --reconnect`.
+  - Added `SrpSession::with_pin`, `_remotepairing-manual-pairing._tcp.local.` discovery and `RPPairing` PIN pairing on `ios pair wifi`, `ios lockdown pair` / `pair-wireless` (`PairCU`), and USB-preferred/ambiguity-safe default selection in `ios forward`.
+- **XCTest filtering, WatchKill, DDI hints, and sandbox syslog** (`ios-core`, `ios-cli`):
+  - Added `select_test_configurations` with `--only-test-configuration` / `--skip-test-configuration` on `ios runtest`.
+  - Added `SharedDtxConnection::subscribe_channel_zero`, `SharedNotificationClient` (`memoryLevelNotification:` + `disable()`), and `ios apps kill --watch --bundle-id`.
+  - Added `imagemounter::ddi_services` missing-DDI warning hints (preserving `XpcError::ServiceNotFound`), `accessibility-audit list-items` locked-screen focus-timeout hints, and `ios syslog sandbox` syscall ID resolution.
+- **Live callstacks, pure-Rust symbolicator, and IPS v2 parsing** (`ios-core`, `ios-cli`):
+  - Added `CoreProfileConfig::time_profiler`, `instruments::stackshot` kcdata/`RAW_VERSION2`/`RAW_VERSION3` parser, and `ios instruments callstacks-live`.
+  - Added pure-Rust `fetchsymbols::symbolicator` (64-bit Mach-O, `dyld_shared_cache`, HTTP `POST /symbolicate` client) and `ios symbols download` default cache directory with size-match skipping and `--force`.
+  - Added IPS JSON v2 stackshot (`bug_type 288`), kernel panic (`210`), and spindump parsing in `crashreport` and `ios crash view` / `parse`.
+- **AP TSS, firmware discovery, encrypted backup inspection, and AFC WebDAV** (`ios-core`, `ios-cli`):
+  - Added `build_ap_tss_request` / `send_tss_request`, `ios restore tss`, `IpswPreflight::open_with_variant` / `--variant`, and `ios restore list-firmwares [--beta]`.
+  - Added `--password` (`IOS_BACKUP_PASSWORD`) decryption into owner-only RAII temp directories for `ios backup info` / `list` and stale `/iTunesRestore/RestoreApplications.plist` cleanup on `--skip-apps`.
+  - Added `AfcClient::walk` / `dirlist`, `ios file tree --depth`, recursive `ios file pull [--ignore-errors]`, and `axum`-backed `ios file webdav` guarded by `ServerAccessArgs` / `HttpBoundary`.
+
+### Fixed
+
+- **DDI/Cryptex, transport, viewer, WebInspector, backup/restore, and Instruments stability** (`ios-core`, `ios-cli`):
+  - Updated DDI Cryptex default build ID to `27B52` (`26.4+`), added `copy_devices()` mount fallback, auto-replace for installed-but-unmounted Cryptex, strict `(board_id, chip_id)` matching, `--replace`, and SHA-384 remount checks.
+  - Scoped macOS `remoted` handshake UUIDs, added `FIRST_REPLY_TIMEOUT`, HTTP/2 `PING` ACK, per-`(udid, host)` heartbeat singleflight with 15s `Marco` timeout, Pair-Setup TLV `TYPE_ERROR`, narrowed `tunnel serve` federation skip to connect/timeout errors, and disconnect exit on `tunnel start`.
+  - Fixed viewer `--hevc` idle keepalive, upfront iOS 27 `displayservice` check, `/status` + offline overlay, Indigo close grace period and button hold durations, WebInspector trailing blank frame gating (real TLS only) and 64 MiB CDP cap with `devtools://devtools` origin support.
+  - Fixed Backup2 `Last Backup Date` / incremental `Info.plist` preservation / atomic write / `MB_ERROR_INVALID_BACKUP`, Restore `RESTORE_BOOT_ARGS` / `restored` error handling, CoreProfileSession `"ur"` serialization / `kdebug` header skipping / `Ctrl-C` stop, PCAP per-packet flush / `Ctrl-C`, and AFC/crashreport unreadable-child handling.
+
 ## [0.1.19] — 2026-12-02
 
 ### Added

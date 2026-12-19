@@ -66,6 +66,23 @@ where
     Err(last_error.expect("nonzero RSD retry count"))
 }
 
+fn missing_rsd_service_error(service_name: &str) -> CoreError {
+    #[cfg(feature = "imagemounter")]
+    if let Some(entry) = crate::services::imagemounter::ddi_services::find_ddi_service(service_name)
+    {
+        if let Some(hint) =
+            crate::services::imagemounter::ddi_services::ddi_service_hint(entry.name)
+        {
+            tracing::warn!(
+                service = entry.name,
+                hint,
+                "missing RSD service provided by DeveloperDiskImage"
+            );
+        }
+    }
+    CoreError::Xpc(crate::XpcError::ServiceNotFound(service_name.into()))
+}
+
 #[cfg(feature = "tunnel")]
 fn with_owned_service<T>(
     directory: &crate::OwnedRsdHandshake,
@@ -74,7 +91,7 @@ fn with_owned_service<T>(
 ) -> Result<T, CoreError> {
     let service = directory
         .get_resolved_service(name)
-        .ok_or_else(|| CoreError::Xpc(crate::XpcError::ServiceNotFound(name.into())))?;
+        .ok_or_else(|| missing_rsd_service_error(name))?;
     let mut features = service.features();
     Ok(project(service.name(), service.port(), &mut features))
 }
@@ -717,9 +734,9 @@ impl ConnectedDevice {
     ) -> Result<T, CoreError> {
         #[cfg(feature = "tunnel")]
         if let Some(rsd) = self.current_rsd_catalogue() {
-            return rsd.with_resolved(service_name, project).ok_or_else(|| {
-                CoreError::Xpc(crate::XpcError::ServiceNotFound(service_name.into()))
-            });
+            return rsd
+                .with_resolved(service_name, project)
+                .ok_or_else(|| missing_rsd_service_error(service_name));
         }
         #[cfg(feature = "tunnel")]
         if let Some(rsd) = self.owned_initial_rsd.as_ref() {
@@ -754,14 +771,13 @@ impl ConnectedDevice {
             return with_owned_service(&rsd, service_name, project);
         }
         if let Some(rsd) = self.rsd.as_ref() {
-            return with_rsd_service_details(rsd, service_name, project).ok_or_else(|| {
-                CoreError::Xpc(crate::XpcError::ServiceNotFound(service_name.into()))
-            });
+            return with_rsd_service_details(rsd, service_name, project)
+                .ok_or_else(|| missing_rsd_service_error(service_name));
         }
 
         let rsd = self.resolve_rsd_with_retry().await?;
         with_rsd_service_details(&rsd, service_name, project)
-            .ok_or_else(|| CoreError::Xpc(crate::XpcError::ServiceNotFound(service_name.into())))
+            .ok_or_else(|| missing_rsd_service_error(service_name))
     }
 
     async fn resolve_rsd_with_retry(&self) -> Result<RsdHandshake, CoreError> {
@@ -1208,5 +1224,31 @@ mod tests {
         );
         drop(device);
         assert!(receiver.has_changed().is_err());
+    }
+
+    #[test]
+    fn missing_rsd_service_error_preserves_exact_service_name_for_ddi_and_other_services() {
+        let ddi_name = "com.apple.coredevice.screencaptureservice";
+        let ddi_err = missing_rsd_service_error(ddi_name);
+        assert!(matches!(
+            ddi_err,
+            CoreError::Xpc(crate::XpcError::ServiceNotFound(ref name)) if name == ddi_name
+        ));
+        #[cfg(feature = "imagemounter")]
+        assert!(
+            crate::services::imagemounter::ddi_services::is_missing_ddi_service_error(&ddi_err)
+        );
+
+        let other_name = "synthetic.private.missing";
+        let other_err = missing_rsd_service_error(other_name);
+        assert!(matches!(
+            other_err,
+            CoreError::Xpc(crate::XpcError::ServiceNotFound(ref name)) if name == other_name
+        ));
+        assert!(!format!("{other_err:?}").contains("synthetic.private"));
+        #[cfg(feature = "imagemounter")]
+        assert!(
+            !crate::services::imagemounter::ddi_services::is_missing_ddi_service_error(&other_err)
+        );
     }
 }

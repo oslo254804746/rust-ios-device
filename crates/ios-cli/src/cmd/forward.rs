@@ -27,7 +27,13 @@ pub struct ForwardCmd {
 
 impl ForwardCmd {
     pub async fn run(self, udid: Option<String>) -> Result<()> {
-        let udid = udid.ok_or_else(|| anyhow::anyhow!("--udid required for forward"))?;
+        let udid = match udid {
+            Some(udid) => udid,
+            None => {
+                let devices = ios_core::list_devices().await?;
+                select_forward_device(&devices)?
+            }
+        };
         run_port_forward(
             &udid,
             self.host_port,
@@ -36,6 +42,41 @@ impl ForwardCmd {
             self.once,
         )
         .await
+    }
+}
+
+/// Select the default target for `ios forward` when `--udid` is omitted.
+///
+/// Prefers USB over Network and rejects ambiguous multiple USB devices (or
+/// multiple network-only devices).
+pub(crate) fn select_forward_device(devices: &[ios_core::DeviceInfo]) -> Result<String> {
+    let mut usb_udids: Vec<&str> = Vec::new();
+    let mut network_udids: Vec<&str> = Vec::new();
+
+    for device in devices {
+        if device.connection_type.eq_ignore_ascii_case("USB") {
+            if !usb_udids.contains(&device.udid.as_str()) {
+                usb_udids.push(&device.udid);
+            }
+        } else if !network_udids.contains(&device.udid.as_str()) {
+            network_udids.push(&device.udid);
+        }
+    }
+
+    match usb_udids.as_slice() {
+        [only] => Ok((*only).to_string()),
+        many if many.len() > 1 => anyhow::bail!(
+            "multiple USB devices connected ({}); specify --udid",
+            many.len()
+        ),
+        _ => match network_udids.as_slice() {
+            [only] => Ok((*only).to_string()),
+            many if many.len() > 1 => anyhow::bail!(
+                "multiple network devices connected ({}); specify --udid",
+                many.len()
+            ),
+            _ => anyhow::bail!("no iOS devices connected"),
+        },
     }
 }
 
@@ -391,5 +432,50 @@ mod tests {
         assert!(validate_forward_ports(1, 1).is_ok());
         assert!(validate_forward_ports(0, 1).is_err());
         assert!(validate_forward_ports(1, 0).is_err());
+    }
+
+    fn device_info(udid: &str, connection_type: &str) -> ios_core::DeviceInfo {
+        ios_core::DeviceInfo {
+            udid: udid.into(),
+            device_id: 1,
+            connection_type: connection_type.into(),
+            product_id: 0,
+        }
+    }
+
+    #[test]
+    fn select_forward_device_prefers_usb_and_rejects_ambiguity() {
+        assert!(select_forward_device(&[]).is_err());
+        assert_eq!(
+            select_forward_device(&[device_info("net-1", "Network")]).unwrap(),
+            "net-1"
+        );
+        assert_eq!(
+            select_forward_device(&[device_info("net-1", "Network"), device_info("usb-1", "USB"),])
+                .unwrap(),
+            "usb-1"
+        );
+        assert_eq!(
+            select_forward_device(&[
+                device_info("usb-1", "USB"),
+                device_info("usb-1", "USB"),
+                device_info("net-1", "Network"),
+            ])
+            .unwrap(),
+            "usb-1"
+        );
+        let err =
+            select_forward_device(&[device_info("usb-1", "USB"), device_info("usb-2", "USB")])
+                .unwrap_err();
+        assert!(err.to_string().contains("multiple USB devices"));
+        assert!(!err.to_string().contains("usb-1"));
+
+        let err = select_forward_device(&[
+            device_info("net-1", "Network"),
+            device_info("net-2", "Network"),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("multiple network devices"));
+        assert!(!err.to_string().contains("net-1"));
     }
 }

@@ -5,6 +5,7 @@
 //!
 //! Reference: go-ios/ios/imagemounter/
 
+pub mod ddi_services;
 pub mod download;
 pub mod manifest;
 pub mod protocol;

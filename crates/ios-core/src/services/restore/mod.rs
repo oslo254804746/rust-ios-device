@@ -35,6 +35,7 @@ pub use state_machine::{
     run_experimental_restore_loop, RestoreExecutionReport, RestoreFailure, RestoreProtocolGaps,
     RestoreState, RestoreStateMachine, RestoreStepOutcome,
 };
+pub use tss::{build_ap_tss_request, send_tss_request, ApTssParams};
 
 /// Reference fixture metadata only; this does not establish a supported Update executor.
 ///

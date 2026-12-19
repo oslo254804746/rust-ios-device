@@ -28,6 +28,39 @@ impl std::fmt::Debug for ConnectOptions {
     }
 }
 
+/// Optional remote connection overrides kept separate from [`ConnectOptions`]
+/// to preserve its existing public field layout.
+#[derive(Clone, Default)]
+pub struct RemoteConnectConfig {
+    pub mobdev2_host: Option<String>,
+    pub remotepairing_host: Option<String>,
+    pub rsd_endpoint: Option<(std::net::IpAddr, u16)>,
+    pub connect_options: ConnectOptions,
+}
+
+impl std::fmt::Debug for RemoteConnectConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteConnectConfig")
+            .field(
+                "mobdev2_host",
+                &self
+                    .mobdev2_host
+                    .as_deref()
+                    .map(crate::redaction::diagnostic_id),
+            )
+            .field(
+                "remotepairing_host",
+                &self
+                    .remotepairing_host
+                    .as_deref()
+                    .map(crate::redaction::diagnostic_id),
+            )
+            .field("rsd_configured", &self.rsd_endpoint.is_some())
+            .field("connect_options", &self.connect_options)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct InternationalConfiguration {
     pub language: String,
@@ -163,9 +196,10 @@ pub use tunnel_owner::{TunnelOwner, TunnelReservation, TunnelReservationOwner};
 pub use rsd_observation::{InitialRsdProbe, InitialRsdProbeSkipReason, InitialRsdProbeState};
 
 pub use connection::{
-    connect, connect_direct_usb_tunnel, connect_direct_usb_tunnel_with_owner,
-    connect_remote_pairing_tunnel, connect_remote_pairing_tunnel_with_owner,
-    connect_tcp_lockdown_tunnel, connect_tcp_lockdown_tunnel_with_owner, connect_with_owner,
+    connect, connect_direct_usb_tunnel, connect_direct_usb_tunnel_with_owner, connect_mobdev2_host,
+    connect_remote_pairing_host, connect_remote_pairing_tunnel,
+    connect_remote_pairing_tunnel_with_owner, connect_tcp_lockdown_tunnel,
+    connect_tcp_lockdown_tunnel_with_owner, connect_with_owner,
 };
 #[cfg(feature = "tunnel")]
 pub use connection::{
@@ -236,7 +270,7 @@ mod workflow_fixture;
 #[doc(hidden)]
 pub use workflow_fixture::{workflow_loopback_fixture, workflow_loopback_fixture_with_tunnel};
 
-#[cfg(all(feature = "tunnel", any(feature = "mdns", test)))]
+#[cfg(feature = "tunnel")]
 mod tunnel_connect;
 #[cfg(feature = "tunnel")]
 mod tunnel_endpoint;

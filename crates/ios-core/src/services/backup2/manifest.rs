@@ -100,6 +100,151 @@ struct TemporaryFile {
     path: PathBuf,
 }
 
+/// Owner-only temporary backup root holding a decrypted `Manifest.db` and
+/// metadata plist copies for device-side `Info`/`List` requests. Removed on drop.
+pub(super) struct ReadableBackupDir {
+    root: PathBuf,
+    pub(super) layout: super::BackupDirectoryLayout,
+}
+
+impl Drop for ReadableBackupDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Prepare an owner-only temporary backup root with `Manifest.db` decrypted
+/// when the source backup is encrypted. Returns `Ok(None)` when unencrypted.
+pub(super) fn prepare_readable_backup_dir(
+    backup_root: &Path,
+    target_identifier: &str,
+    password: Option<&str>,
+) -> Result<Option<ReadableBackupDir>, Mobilebackup2Error> {
+    validate_backup_identifier(target_identifier)?;
+    ensure_backup_directory(backup_root, target_identifier)?;
+    let root = canonical_backup_root(backup_root)?;
+    let device_directory = safe_device_directory(&root, target_identifier)?;
+    let mut manifest_plist =
+        read_backup_dictionary(&safe_file(&device_directory, "Manifest.plist")?)?;
+    if !manifest_is_encrypted(&manifest_plist) {
+        return Ok(None);
+    }
+
+    let password = password.ok_or_else(|| {
+        Mobilebackup2Error::Protocol(
+            "encrypted backup requires --password (or IOS_BACKUP_PASSWORD) for info/list".into(),
+        )
+    })?;
+    let keybag = match manifest_plist.remove("BackupKeyBag") {
+        Some(plist::Value::Data(value)) => Zeroizing::new(value),
+        Some(_) => {
+            return Err(Mobilebackup2Error::Protocol(
+                "encrypted Manifest.plist BackupKeyBag is not data".into(),
+            ))
+        }
+        None => {
+            return Err(Mobilebackup2Error::Protocol(
+                "encrypted Manifest.plist is missing BackupKeyBag".into(),
+            ))
+        }
+    };
+    let manifest_key = match manifest_plist.remove("ManifestKey") {
+        Some(plist::Value::Data(value)) => Some(Zeroizing::new(value)),
+        Some(_) => {
+            return Err(Mobilebackup2Error::Protocol(
+                "encrypted Manifest.plist ManifestKey is not data".into(),
+            ))
+        }
+        None => None,
+    };
+    let product_version = manifest_plist
+        .get("Lockdown")
+        .and_then(plist::Value::as_dictionary)
+        .and_then(|lockdown| lockdown.get("ProductVersion"))
+        .and_then(plist::Value::as_string)
+        .ok_or_else(|| {
+            Mobilebackup2Error::Protocol(
+                "encrypted Manifest.plist is missing Lockdown.ProductVersion".into(),
+            )
+        })?;
+    let modern = is_modern_storage(product_version)?;
+
+    let temp_root = std::env::temp_dir().join(format!("ios-backup-readable-{}", Uuid::new_v4()));
+    crate::secret_file::create_secret_dir(&temp_root)?;
+    let canonical_root = canonical_backup_root(&temp_root).inspect_err(|_| {
+        let _ = fs::remove_dir_all(&temp_root);
+    })?;
+    let readable_device_dir = canonical_root.join(target_identifier);
+    let guard = ReadableBackupDir {
+        root: canonical_root.clone(),
+        layout: super::BackupDirectoryLayout {
+            root: canonical_root,
+            device_directory: readable_device_dir.clone(),
+            target_identifier: target_identifier.to_string(),
+        },
+    };
+    crate::secret_file::create_secret_dir(&readable_device_dir)?;
+
+    if modern {
+        let original_db = safe_file(&device_directory, "Manifest.db")?;
+        validate_manifest_sidecars(&original_db)?;
+        let manifest_key = manifest_key.ok_or_else(|| {
+            Mobilebackup2Error::Protocol(
+                "encrypted modern Manifest.plist is missing ManifestKey".into(),
+            )
+        })?;
+        let crypto = BackupCrypto::from_manifest(&keybag, &manifest_key, password, true)
+            .map_err(crypto_error)?;
+        let dest_db = readable_device_dir.join("Manifest.db");
+        let file = create_private_file(&dest_db)?;
+        drop(file);
+        crypto
+            .decrypt_manifest_file(&original_db, &dest_db)
+            .map_err(crypto_error)?;
+    } else {
+        let original_mbdb = safe_file(&device_directory, "Manifest.mbdb")?;
+        let _crypto = BackupCrypto::from_keybag(&keybag, password, false).map_err(crypto_error)?;
+        let mbdb_bytes = read_bounded_file(&original_mbdb, MAX_MANIFEST_DB_BYTES, "Manifest.mbdb")?;
+        write_private_bytes(&readable_device_dir.join("Manifest.mbdb"), &mbdb_bytes)?;
+    }
+
+    manifest_plist.insert("IsEncrypted".to_string(), plist::Value::Boolean(false));
+    let mut manifest_bytes = Vec::new();
+    plist::to_writer_binary(
+        &mut manifest_bytes,
+        &plist::Value::Dictionary(manifest_plist),
+    )?;
+    write_private_bytes(&readable_device_dir.join("Manifest.plist"), &manifest_bytes)?;
+
+    for name in ["Info.plist", "Status.plist"] {
+        if let Some(src) = optional_safe_file(&device_directory, name)? {
+            let bytes = read_bounded_file(&src, 16 * 1024 * 1024, name)?;
+            write_private_bytes(&readable_device_dir.join(name), &bytes)?;
+        }
+    }
+
+    Ok(Some(guard))
+}
+
+fn create_private_file(path: &Path) -> Result<std::fs::File, Mobilebackup2Error> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+        options.mode(0o600);
+    }
+    Ok(options.open(path)?)
+}
+
+fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), Mobilebackup2Error> {
+    let mut file = create_private_file(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
@@ -3357,5 +3502,73 @@ mod tests {
             .expect_err("oversized manifest sidecar must be rejected");
         assert!(error.to_string().contains("sidecar is too large"));
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn readable_backup_dir_decrypts_modern_backup_and_cleans_up_on_drop() {
+        let (root, _device, _keep_id, _drop_id) = write_encrypted_fixture("readable-dir");
+
+        // Missing password rejected before creating a temp dir.
+        let missing_err = prepare_readable_backup_dir(&root, "device-id", None)
+            .err()
+            .expect("encrypted backup requires password");
+        assert!(missing_err.to_string().contains("requires --password"));
+
+        // Wrong password returns Err cleanly.
+        assert!(prepare_readable_backup_dir(&root, "device-id", Some("wrong-password")).is_err());
+
+        // Correct password unlocks keybag and decrypts Manifest.db into an owner-only temp dir.
+        let readable = prepare_readable_backup_dir(&root, "device-id", Some("0000"))
+            .expect("readable backup dir")
+            .expect("encrypted backup should produce temp dir");
+        let temp_root = readable.root.clone();
+        let temp_device = readable.layout.device_directory.clone();
+        let temp_db = temp_device.join("Manifest.db");
+        assert!(temp_root.exists());
+        assert!(temp_db.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&temp_root).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&temp_db).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let conn =
+            open_manifest(&temp_db, true).expect("decrypted Manifest.db must open as SQLite");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM Files", [], |row| row.get(0))
+            .expect("query decrypted Files table");
+        assert!(count >= 1);
+        drop(conn);
+
+        let manifest = read_backup_dictionary(&temp_device.join("Manifest.plist")).unwrap();
+        assert_eq!(
+            manifest
+                .get("IsEncrypted")
+                .and_then(plist::Value::as_boolean),
+            Some(false)
+        );
+        assert!(!manifest.contains_key("ManifestKey"));
+        assert!(temp_device.join("Info.plist").is_file());
+        assert!(temp_device.join("Status.plist").is_file());
+
+        drop(readable);
+        assert!(!temp_root.exists(), "RAII drop guard must delete temp dir");
+
+        // Unencrypted backup yields None.
+        let (plain_root, _, _, _) = write_fixture("readable-dir-plain");
+        assert!(
+            prepare_readable_backup_dir(&plain_root, "device-id", Some("unused"))
+                .unwrap()
+                .is_none()
+        );
+
+        fs::remove_dir_all(root).expect("cleanup");
+        fs::remove_dir_all(plain_root).expect("cleanup");
     }
 }

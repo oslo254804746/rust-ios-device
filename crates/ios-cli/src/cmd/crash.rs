@@ -6,9 +6,10 @@ use anyhow::Result;
 use comfy_table::{presets::UTF8_FULL, Table};
 use futures_util::StreamExt;
 use ios_core::crashreport::{
-    flush_reports_at, flush_reports_rsd_at, matches_pattern, parse_report_bytes, prepare_reports,
-    prepare_reports_rsd, sort_parsed_reports, CrashReportClient, CrashWatchOptions,
-    ParsedCrashReport, CRASHREPORT_COPY_MOBILE_SERVICE, CRASHREPORT_MOVER_SERVICE,
+    flush_reports_at, flush_reports_rsd_at, matches_pattern, parse_ips_report_bytes,
+    parse_report_bytes, prepare_reports, prepare_reports_rsd, sort_parsed_reports,
+    CrashReportClient, CrashWatchOptions, IpsProcess, IpsReportKind, ParsedCrashReport,
+    ParsedIpsReport, CRASHREPORT_COPY_MOBILE_SERVICE, CRASHREPORT_MOVER_SERVICE,
     RSD_CRASHREPORT_COPY_MOBILE_SERVICE, RSD_CRASHREPORT_MOVER_SERVICE,
 };
 use ios_core::TunMode;
@@ -76,6 +77,39 @@ enum CrashSub {
         input: String,
         #[arg(short = 'j', long, help = "Output JSON")]
         json: bool,
+        #[arg(long, help = "Show call stacks for all processes/threads")]
+        all: bool,
+        #[arg(long, help = "Filter processes by name or PID (repeatable)")]
+        process: Vec<String>,
+        #[arg(long, help = "Only show running/on-CPU threads")]
+        running: bool,
+        #[arg(
+            long,
+            help = "Local directory containing Mach-O binaries or dyld_shared_cache"
+        )]
+        symbols_dir: Option<PathBuf>,
+        #[arg(long, help = "HTTP URL of a symbolicator server (POST /symbolicate)")]
+        symbol_server: Option<String>,
+    },
+    /// View a crash, stackshot (288), kernel panic (210), or spindump report with backtraces
+    View {
+        #[arg(help = "Local report path, or device report path/basename when using --udid")]
+        input: String,
+        #[arg(long, help = "Show call stacks for all processes/threads")]
+        all: bool,
+        #[arg(long, help = "Filter processes by name or PID (repeatable)")]
+        process: Vec<String>,
+        #[arg(long, help = "Only show running/on-CPU threads")]
+        running: bool,
+        #[arg(
+            long,
+            help = "Local directory containing Mach-O binaries or dyld_shared_cache"
+        )]
+        symbols_dir: Option<PathBuf>,
+        #[arg(long, help = "HTTP URL of a symbolicator server (POST /symbolicate)")]
+        symbol_server: Option<String>,
+        #[arg(short = 'j', long, help = "Output JSON")]
+        json: bool,
     },
     /// Parse the newest local reports by event timestamp
     ParseLatest {
@@ -127,6 +161,11 @@ impl CrashCmd {
             CrashSub::Parse { .. } | CrashSub::ParseLatest { .. }
         ) {
             return self.run_local().await;
+        }
+        if let CrashSub::View { input, .. } = &self.sub {
+            if Path::new(input).is_file() || udid.is_none() {
+                return self.run_local().await;
+            }
         }
         if let CrashSub::Sysdiagnose { .. } = &self.sub {
             return Err(anyhow::anyhow!(
@@ -384,6 +423,40 @@ impl CrashCmd {
                     }
                 }
             }
+            CrashSub::View {
+                input,
+                all,
+                process,
+                running,
+                symbols_dir,
+                symbol_server,
+                json,
+            } => {
+                let mut mover = connect_crash_service(
+                    &device,
+                    CRASHREPORT_MOVER_SERVICE,
+                    RSD_CRASHREPORT_MOVER_SERVICE,
+                )
+                .await?;
+                prepare_crash_reports(&mut mover, use_rsd).await?;
+                let stream = connect_crash_service(
+                    &device,
+                    CRASHREPORT_COPY_MOBILE_SERVICE,
+                    RSD_CRASHREPORT_COPY_MOBILE_SERVICE,
+                )
+                .await?;
+                let mut client = CrashReportClient::new(stream);
+                let data = client.read_report(&input).await?;
+                let opts = IpsViewOptions {
+                    all,
+                    processes: process,
+                    running,
+                    symbols_dir,
+                    symbol_server,
+                    json,
+                };
+                render_ips_report(&input, &data, &opts).await?;
+            }
             CrashSub::Parse { .. }
             | CrashSub::ParseLatest { .. }
             | CrashSub::Sysdiagnose { .. } => {
@@ -396,10 +469,55 @@ impl CrashCmd {
 
     async fn run_local(self) -> Result<()> {
         match self.sub {
-            CrashSub::Parse { input, json } => {
+            CrashSub::Parse {
+                input,
+                json,
+                all,
+                process,
+                running,
+                symbols_dir,
+                symbol_server,
+            } => {
                 let data = read_local_report(Path::new(&input)).await?;
-                let report = parse_report_bytes(&input, &data)?;
-                print_parsed_report(&report, json)?;
+                if all
+                    || running
+                    || !process.is_empty()
+                    || symbols_dir.is_some()
+                    || symbol_server.is_some()
+                {
+                    let opts = IpsViewOptions {
+                        all,
+                        processes: process,
+                        running,
+                        symbols_dir,
+                        symbol_server,
+                        json,
+                    };
+                    render_ips_report(&input, &data, &opts).await?;
+                } else {
+                    let report = parse_report_bytes(&input, &data)?;
+                    print_parsed_report(&report, json)?;
+                }
+            }
+            CrashSub::View {
+                input,
+                all,
+                process,
+                running,
+                symbols_dir,
+                symbol_server,
+                json,
+            } => {
+                let data = read_local_report(Path::new(&input)).await?;
+                let opts = IpsViewOptions {
+                    all,
+                    processes: process,
+                    running,
+                    symbols_dir,
+                    symbol_server,
+                    json,
+                };
+                render_ips_report(&input, &data, &opts).await?;
             }
             CrashSub::ParseLatest {
                 directory,
@@ -584,6 +702,278 @@ async fn read_local_report(path: &Path) -> Result<Vec<u8>> {
         ));
     }
     Ok(data)
+}
+
+struct IpsViewOptions {
+    all: bool,
+    processes: Vec<String>,
+    running: bool,
+    symbols_dir: Option<PathBuf>,
+    symbol_server: Option<String>,
+    json: bool,
+}
+
+async fn render_ips_report(path: &str, data: &[u8], opts: &IpsViewOptions) -> Result<()> {
+    let mut report = parse_ips_report_bytes(path, data)?;
+    symbolicate_ips_report(
+        &mut report,
+        opts.symbols_dir.as_deref(),
+        opts.symbol_server.as_deref(),
+    )
+    .await?;
+
+    if opts.json {
+        crate::output::outln!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    let rendered = format_ips_report(&report, opts);
+    crate::output::out!("{rendered}");
+    Ok(())
+}
+
+async fn symbolicate_ips_report(
+    report: &mut ParsedIpsReport,
+    symbols_dir: Option<&Path>,
+    symbol_server: Option<&str>,
+) -> Result<()> {
+    if let Some(dir) = symbols_dir {
+        let sym = ios_core::fetchsymbols::Symbolicator::load_dir(dir)?;
+        for proc_entry in &mut report.processes {
+            for thread in &mut proc_entry.threads {
+                for frame in &mut thread.frames {
+                    if frame.symbol.is_some() || frame.is_kernel {
+                        continue;
+                    }
+                    let key = frame.image_uuid.as_deref().or(frame.image_name.as_deref());
+                    let lookup = match frame.image_offset {
+                        Some(offset) => offset,
+                        None => match frame.address {
+                            Some(addr) => addr,
+                            None => continue,
+                        },
+                    };
+                    if let Some(hit) = sym.resolve(key, lookup) {
+                        frame.image_name = Some(hit.image_name);
+                        frame.symbol = hit.symbol;
+                        frame.symbol_location = hit.symbol_offset;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(url) = symbol_server {
+        let client = ios_core::fetchsymbols::RemoteSymbolicatorClient::new(url)?;
+        let mut refs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut queries = Vec::new();
+        for (p_idx, proc_entry) in report.processes.iter().enumerate() {
+            for (t_idx, thread) in proc_entry.threads.iter().enumerate() {
+                for (f_idx, frame) in thread.frames.iter().enumerate() {
+                    if frame.symbol.is_some() || frame.is_kernel {
+                        continue;
+                    }
+                    if let Some(offset) = frame.image_offset {
+                        refs.push((p_idx, t_idx, f_idx));
+                        queries.push(ios_core::fetchsymbols::SymbolicateQuery {
+                            image_uuid: frame.image_uuid.clone(),
+                            image_path: frame.image_name.clone(),
+                            offset,
+                        });
+                    }
+                }
+            }
+        }
+        if !queries.is_empty() {
+            let req = ios_core::fetchsymbols::SymbolicateRequest {
+                product_type: report.product_type.clone(),
+                build_version: None,
+                queries,
+            };
+            let resp = client.symbolicate_batch(&req).await?;
+            for ((p_idx, t_idx, f_idx), maybe_hit) in refs.into_iter().zip(resp.results) {
+                if let Some(hit) = maybe_hit {
+                    let frame = &mut report.processes[p_idx].threads[t_idx].frames[f_idx];
+                    if let Some(name) = hit.image_name {
+                        frame.image_name = Some(name);
+                    }
+                    if hit.symbol.is_some() {
+                        frame.symbol = hit.symbol;
+                        frame.symbol_location = hit.offset;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn select_ips_processes<'a>(
+    report: &'a ParsedIpsReport,
+    opts: &IpsViewOptions,
+) -> Vec<&'a IpsProcess> {
+    if !opts.processes.is_empty() {
+        return report
+            .processes
+            .iter()
+            .filter(|proc_entry| {
+                opts.processes.iter().any(|needle| {
+                    let lower = needle.to_ascii_lowercase();
+                    proc_entry.name.to_ascii_lowercase().contains(&lower)
+                        || proc_entry.pid.is_some_and(|pid| pid.to_string() == *needle)
+                })
+            })
+            .collect();
+    }
+    if opts.all || opts.running {
+        return report.processes.iter().collect();
+    }
+    if matches!(report.kind, IpsReportKind::Crash) {
+        return report.processes.iter().collect();
+    }
+    Vec::new()
+}
+
+fn format_ips_report(report: &ParsedIpsReport, opts: &IpsViewOptions) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let kind_label = match &report.kind {
+        IpsReportKind::Crash => "crash",
+        IpsReportKind::Stackshot => "stackshot",
+        IpsReportKind::KernelPanic => "kernel-panic",
+        IpsReportKind::Spindump => "spindump",
+        IpsReportKind::Other(other) => other.as_str(),
+    };
+    let _ = writeln!(out, "{kind_label} {}", report.path);
+    if let Some(bt) = &report.bug_type {
+        let _ = writeln!(out, "bug_type: {bt}");
+    }
+    if let Some(id) = &report.incident_id {
+        let _ = writeln!(out, "incident_id: {id}");
+    }
+    if let Some(ts) = &report.timestamp {
+        let _ = writeln!(out, "timestamp: {ts}");
+    }
+    if let Some(os) = &report.os_version {
+        let _ = writeln!(out, "os_version: {os}");
+    }
+    if let Some(exc) = &report.exception {
+        let _ = writeln!(out, "exception: {exc}");
+    }
+    if let Some(term) = &report.termination {
+        let _ = writeln!(out, "termination: {term}");
+    }
+    if let Some(panic) = &report.panic {
+        if let Some(msg) = &panic.panic_string {
+            let _ = writeln!(out, "panic: {msg}");
+        }
+        if let Some(caller) = panic.panic_caller {
+            let _ = writeln!(out, "panic_caller: 0x{caller:x}");
+        }
+        if let Some(name) = &panic.panicked_task_name {
+            let _ = writeln!(
+                out,
+                "panicked_task: {name} (pid {})",
+                panic.panicked_task_pid.unwrap_or(0)
+            );
+        }
+        if let Some(tid) = panic.panicked_thread_id {
+            let _ = writeln!(out, "panicked_thread: {tid}");
+        }
+        if !panic.kexts_in_backtrace.is_empty() {
+            let _ = writeln!(out, "kexts_in_backtrace:");
+            for kext in &panic.kexts_in_backtrace {
+                let _ = writeln!(out, "  {kext}");
+            }
+        }
+    }
+
+    let selected = select_ips_processes(report, opts);
+    if selected.is_empty() {
+        let _ = writeln!(
+            out,
+            "processes: {}  images: {} (pass --all, --process <NAME>, or --running to expand stacks)",
+            report.processes.len(),
+            report.images.len()
+        );
+        return out;
+    }
+
+    for proc_entry in selected {
+        let threads: Vec<_> = proc_entry
+            .threads
+            .iter()
+            .filter(|thread| {
+                if opts.running {
+                    thread.running
+                } else if !opts.all && matches!(report.kind, IpsReportKind::Crash) {
+                    thread.triggered
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if threads.is_empty() && opts.running {
+            continue;
+        }
+        let pid_text = proc_entry
+            .pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let _ = writeln!(
+            out,
+            "\n{} [{pid_text}]  {} thread(s)",
+            proc_entry.name,
+            threads.len()
+        );
+        for thread in threads {
+            let tid_text = thread
+                .id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            let mut header = format!("  Thread {tid_text}");
+            if let Some(name) = &thread.name {
+                let _ = write!(header, "  {name}");
+            }
+            if let Some(queue) = &thread.queue {
+                let _ = write!(header, "  queue={queue}");
+            }
+            if thread.triggered {
+                header.push_str("  [TRIGGERED]");
+            }
+            if thread.running {
+                header.push_str("  [RUNNING]");
+            }
+            if !thread.state.is_empty() {
+                let _ = write!(header, "  ({})", thread.state.join(","));
+            }
+            let _ = writeln!(out, "{header}");
+            for (idx, frame) in thread.frames.iter().enumerate() {
+                let image = frame
+                    .image_name
+                    .as_deref()
+                    .or(frame.image_uuid.as_deref())
+                    .unwrap_or("?");
+                let location = match (
+                    frame.symbol.as_deref(),
+                    frame.symbol_location,
+                    frame.image_offset,
+                    frame.address,
+                ) {
+                    (Some(sym), Some(off), _, _) => format!("{sym} + 0x{off:x}"),
+                    (Some(sym), None, _, _) => sym.to_string(),
+                    (None, _, Some(off), _) => format!("+ 0x{off:x}"),
+                    (None, _, None, Some(addr)) => format!("0x{addr:x}"),
+                    (None, _, None, None) => "?".to_string(),
+                };
+                let kernel_tag = if frame.is_kernel { "  (kernel)" } else { "" };
+                let _ = writeln!(out, "    {idx:>3}  {image}  {location}{kernel_tag}");
+            }
+        }
+    }
+    out
 }
 
 fn print_parsed_report(report: &ParsedCrashReport, json: bool) -> Result<()> {
@@ -837,9 +1227,41 @@ mod tests {
     #[test]
     fn parses_crash_parse_and_watch_commands() {
         let cmd = TestCli::parse_from(["crash", "parse", "report.ips", "--json"]);
-        assert!(
-            matches!(cmd.command, CrashSub::Parse { input, json } if input == "report.ips" && json)
-        );
+        assert!(matches!(
+            cmd.command,
+            CrashSub::Parse {
+                input,
+                json: true,
+                all: false,
+                running: false,
+                ..
+            } if input == "report.ips"
+        ));
+        let view = TestCli::parse_from([
+            "crash",
+            "view",
+            "stacks.ips",
+            "--all",
+            "--process",
+            "SpringBoard",
+            "--running",
+            "--symbols-dir",
+            "syms",
+            "--symbol-server",
+            "http://127.0.0.1:3993",
+        ]);
+        assert!(matches!(
+            view.command,
+            CrashSub::View {
+                input,
+                all: true,
+                process,
+                running: true,
+                symbols_dir: Some(_),
+                symbol_server: Some(_),
+                json: false,
+            } if input == "stacks.ips" && process == vec!["SpringBoard".to_string()]
+        ));
         let cmd = TestCli::parse_from([
             "crash",
             "watch",
@@ -854,6 +1276,41 @@ mod tests {
         assert!(
             matches!(cmd.command, CrashSub::Watch { pattern, timeout: Some(5), interval: 2, json } if pattern == "*.ips" && json)
         );
+    }
+
+    #[test]
+    fn format_ips_report_filters_process_and_running_threads() {
+        let raw = concat!(
+            r#"{"bug_type":"288","incident_id":"S-1"}"#,
+            "\n",
+            r#"{"binaryImages":[["U1",4096,"P","/Apps/Demo"]],"processByPid":{"1":{"pid":1,"procname":"launchd","threadById":{"10":{"id":10,"state":["TH_WAIT"],"frames":[[0,16]]}}},"42":{"pid":42,"procname":"Demo","threadById":{"20":{"id":20,"state":["TH_RUN"],"frames":[[0,32]]},"21":{"id":21,"state":["TH_WAIT"],"frames":[[0,64]]}}}}}"#
+        );
+        let parsed = super::parse_ips_report_bytes("stacks.ips", raw.as_bytes()).unwrap();
+        let running_only = super::IpsViewOptions {
+            all: false,
+            processes: Vec::new(),
+            running: true,
+            symbols_dir: None,
+            symbol_server: None,
+            json: false,
+        };
+        let text = super::format_ips_report(&parsed, &running_only);
+        assert!(text.contains("Demo [42]"));
+        assert!(text.contains("Thread 20"));
+        assert!(!text.contains("Thread 21"));
+        assert!(!text.contains("launchd"));
+
+        let by_proc = super::IpsViewOptions {
+            all: false,
+            processes: vec!["launchd".into()],
+            running: false,
+            symbols_dir: None,
+            symbol_server: None,
+            json: false,
+        };
+        let proc_text = super::format_ips_report(&parsed, &by_proc);
+        assert!(proc_text.contains("launchd [1]"));
+        assert!(!proc_text.contains("Demo [42]"));
     }
 
     #[test]

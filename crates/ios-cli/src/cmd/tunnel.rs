@@ -132,6 +132,11 @@ enum TunnelSub {
         userspace: bool,
         #[arg(long, help = "Print only RSD host and port for shell scripts")]
         script_mode: bool,
+        #[arg(
+            long,
+            help = "Automatically reconnect with bounded backoff when the tunnel disconnects"
+        )]
+        reconnect: bool,
     },
     /// Run a local HTTP tunnel manager that auto-creates tunnels for connected devices
     Serve {
@@ -185,6 +190,7 @@ impl TunnelCmd {
             TunnelSub::Start {
                 userspace,
                 script_mode,
+                reconnect,
             } => {
                 let udid =
                     udid.ok_or_else(|| anyhow::anyhow!("--udid required for tunnel start"))?;
@@ -193,7 +199,7 @@ impl TunnelCmd {
                 } else {
                     TunMode::Kernel
                 };
-                run_tunnel_start(&udid, tun_mode, script_mode).await?;
+                run_tunnel_start_with_reconnect(&udid, tun_mode, script_mode, reconnect).await?;
             }
             TunnelSub::Serve {
                 userspace,
@@ -336,6 +342,15 @@ async fn tunnel_manager_request(
 }
 
 pub async fn run_tunnel_start(udid: &str, tun_mode: TunMode, script_mode: bool) -> Result<()> {
+    run_tunnel_start_with_reconnect(udid, tun_mode, script_mode, false).await
+}
+
+pub async fn run_tunnel_start_with_reconnect(
+    udid: &str,
+    tun_mode: TunMode,
+    script_mode: bool,
+    reconnect: bool,
+) -> Result<()> {
     let opts = ConnectOptions {
         tun_mode,
         pair_record_path: None,
@@ -355,19 +370,55 @@ pub async fn run_tunnel_start(udid: &str, tun_mode: TunMode, script_mode: bool) 
         crate::output::write_error_line(format_args!("tunnel: connecting ({mode})..."))?;
     }
 
-    let native = retirement::Registry::new()?;
-    standalone::prepare(
-        native,
-        standalone::Request {
-            udid,
-            opts,
-            mode,
-            script_mode,
+    if !reconnect {
+        let native = retirement::Registry::new()?;
+        return standalone::prepare(
+            native,
+            standalone::Request {
+                udid,
+                opts,
+                mode,
+                script_mode,
+            },
+            standalone::NativeConnector,
+            standalone::NativeReporter,
+            tokio::signal::ctrl_c(),
+        )?
+        .await;
+    }
+
+    standalone::run_with_reconnect(
+        |stop_rx, became_ready| {
+            let opts = opts.clone();
+            async move {
+                let native = retirement::Registry::new()?;
+                let reporter =
+                    standalone::FlaggingReporter::new(standalone::NativeReporter, became_ready);
+                standalone::prepare(
+                    native,
+                    standalone::Request {
+                        udid,
+                        opts,
+                        mode,
+                        script_mode,
+                    },
+                    standalone::NativeConnector,
+                    reporter,
+                    standalone::wait_for_stop(stop_rx),
+                )?
+                .await
+            }
         },
-        standalone::NativeConnector,
-        standalone::NativeReporter,
         tokio::signal::ctrl_c(),
-    )?
+        |attempt, delay, err| {
+            let _ = crate::output::write_error_line(format_args!(
+                "tunnel disconnected (attempt {}, {}); reconnecting in {}s...",
+                attempt + 1,
+                crate::output::error_message(err),
+                delay.as_secs()
+            ));
+        },
+    )
     .await
 }
 
@@ -5555,5 +5606,42 @@ mod tests {
         assert_eq!(del_resp.status(), StatusCode::BAD_REQUEST);
 
         task.abort();
+    }
+
+    #[test]
+    fn tunnel_start_parses_reconnect_flag() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            cmd: TunnelCmd,
+        }
+
+        let default_cmd = TestCli::parse_from(["tunnel", "start"]);
+        match default_cmd.cmd.sub {
+            TunnelSub::Start { reconnect, .. } => assert!(!reconnect),
+            _ => panic!("expected tunnel start"),
+        }
+
+        let reconnect_cmd = TestCli::parse_from([
+            "tunnel",
+            "start",
+            "--userspace",
+            "--reconnect",
+            "--script-mode",
+        ]);
+        match reconnect_cmd.cmd.sub {
+            TunnelSub::Start {
+                userspace,
+                script_mode,
+                reconnect,
+            } => {
+                assert!(userspace);
+                assert!(script_mode);
+                assert!(reconnect);
+            }
+            _ => panic!("expected tunnel start"),
+        }
     }
 }

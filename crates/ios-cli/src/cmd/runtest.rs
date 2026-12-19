@@ -13,7 +13,9 @@ use ios_core::testmanager::results::{
     write_junit_xml_atomic, write_junit_xml_atomic_with_diagnostic, TestRunRecorder, TestRunSummary,
 };
 use ios_core::testmanager::workflow::{InstalledAppInfo, TestLaunchPlan};
-use ios_core::testmanager::xctestrun::{parse_xctestrun_file, TestConfiguration};
+use ios_core::testmanager::xctestrun::{
+    parse_xctestrun_file, select_test_configurations, SchemeData, TestConfiguration,
+};
 use ios_core::testmanager::TestmanagerClient;
 use ios_core::MuxClient;
 use ios_core::XctCapabilities;
@@ -72,6 +74,20 @@ pub struct RunTestCmd {
     )]
     pub configuration: Option<String>,
     #[arg(
+        long = "only-test-configuration",
+        value_name = "NAME",
+        conflicts_with = "configuration",
+        help = "Only run named TestConfigurations entries from format v2 .xctestrun files (repeatable)"
+    )]
+    pub only_test_configuration: Vec<String>,
+    #[arg(
+        long = "skip-test-configuration",
+        value_name = "NAME",
+        conflicts_with = "configuration",
+        help = "Skip named TestConfigurations entries from format v2 .xctestrun files (repeatable)"
+    )]
+    pub skip_test_configuration: Vec<String>,
+    #[arg(
         long,
         help = "Select a TestTargets entry by runner bundle id or test bundle name"
     )]
@@ -110,70 +126,160 @@ impl RunTestCmd {
         );
         let validated_configs = parse_xctestrun_file(&self.xctestrun)
             .with_context(|| format!("failed to parse {}", self.xctestrun.display()))?;
-        let config = select_configuration(&validated_configs, self.configuration.as_deref())
-            .context("selected test configuration does not exist")?;
-        let scheme = select_test_target(config, self.test_target.as_deref())
-            .context("selected test target does not exist")?;
+        let selections = resolve_run_selections(
+            &validated_configs,
+            self.configuration.as_deref(),
+            &self.only_test_configuration,
+            &self.skip_test_configuration,
+            self.test_target.as_deref(),
+        )?;
         if let Some(path) = &self.workflow.install_runner {
-            anyhow::ensure!(
-                crate::cmd::test_workflow::package_bundle_id(path)?
-                    == scheme.test_host_bundle_identifier,
-                "installed runner package identifier does not match xctestrun selection"
-            );
+            let runner_id = crate::cmd::test_workflow::package_bundle_id(path)?;
+            for (_, scheme) in &selections {
+                anyhow::ensure!(
+                    runner_id == scheme.test_host_bundle_identifier,
+                    "installed runner package identifier does not match xctestrun selection"
+                );
+            }
         }
         if let Some(path) = &self.workflow.install_app {
             let id = crate::cmd::test_workflow::package_bundle_id(path)?;
-            anyhow::ensure!(infer_target_bundle_id(scheme, None).as_deref() == Some(id.as_str()),
-                "installation requires an explicit matching UITargetAppBundleIdentifier in xctestrun");
+            for (_, scheme) in &selections {
+                anyhow::ensure!(
+                    infer_target_bundle_id(scheme, None).as_deref() == Some(id.as_str()),
+                    "installation requires an explicit matching UITargetAppBundleIdentifier in xctestrun"
+                );
+            }
         }
         anyhow::ensure!(
             self.startup_timeout_secs > 0 && (!self.wait || self.result_timeout_secs > 0),
             "XCTest startup and result deadlines must be greater than zero"
         );
-        let deadline = Instant::now()
-            .checked_add(Duration::from_secs(
-                self.startup_timeout_secs
-                    .checked_add(self.result_timeout_secs)
-                    .ok_or_else(|| crate::output::input_decision("XCTest timeout is too large"))?,
-            ))
+        let per_run_timeout_secs = self
+            .startup_timeout_secs
+            .checked_add(self.result_timeout_secs)
             .ok_or_else(|| crate::output::input_decision("XCTest timeout is too large"))?;
-        let monitored_bundle_ids = std::iter::once(scheme.test_host_bundle_identifier.clone())
-            .chain(infer_target_bundle_id(scheme, None))
-            .collect();
+        let total = selections.len();
+        let manage_shared_install = total > 1
+            && (self.workflow.install_app.is_some() || self.workflow.install_runner.is_some());
+        let mut shared_tracker =
+            crate::cmd::test_workflow::AppLifecycleTracker::new(self.workflow.uninstall_on_finish);
 
-        let engine = crate::cmd::test_workflow::TestWorkflowEngine::new(
-            &udid,
-            &self.workflow,
-            deadline,
-            self.wait,
-            self.junit_output.as_deref(),
-        );
-
-        let options = crate::cmd::test_workflow::TestWorkflowRunOptions {
-            startup_timeout: Duration::from_secs(self.startup_timeout_secs),
-            result_timeout: Duration::from_secs(self.result_timeout_secs),
-            json_output: true,
-            untested_banner: true,
-            untested_receipt: true,
-            monitored_bundle_ids,
-        };
-
-        engine
-            .run(options, |device| {
-                Box::pin(async move {
-                    let configs = parse_xctestrun_file(&self.xctestrun)
-                        .with_context(|| format!("failed to parse {}", self.xctestrun.display()))?;
-                    build_plan_from_xctestrun(
-                        device,
-                        &self.xctestrun,
-                        &configs,
-                        self.configuration.as_deref(),
-                        self.test_target.as_deref(),
+        if manage_shared_install {
+            let install_deadline = Instant::now()
+                .checked_add(Duration::from_secs(per_run_timeout_secs))
+                .ok_or_else(|| crate::output::input_decision("XCTest timeout is too large"))?;
+            let install_res = async {
+                if let Some(app_path) = self.workflow.install_app.as_deref() {
+                    tokio::time::timeout_at(
+                        install_deadline,
+                        crate::cmd::test_workflow::install_package_if_present(
+                            &udid,
+                            Some(app_path),
+                            &mut shared_tracker,
+                        ),
                     )
                     .await
+                    .context("XCTest deadline expired during application package installation")??;
+                }
+                if let Some(runner_path) = self.workflow.install_runner.as_deref() {
+                    tokio::time::timeout_at(
+                        install_deadline,
+                        crate::cmd::test_workflow::install_package_if_present(
+                            &udid,
+                            Some(runner_path),
+                            &mut shared_tracker,
+                        ),
+                    )
+                    .await
+                    .context("XCTest deadline expired during test runner package installation")??;
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            if let Err(err) = install_res {
+                return crate::cmd::test_workflow::combine_results(
+                    Err(err),
+                    shared_tracker.cleanup(&udid).await,
+                    "workflow application cleanup failed",
+                );
+            }
+        }
+
+        let mut first_error: Option<anyhow::Error> = None;
+        let mut failure_count = 0usize;
+
+        for (index, (config_name, scheme)) in selections.into_iter().enumerate() {
+            let deadline = Instant::now()
+                .checked_add(Duration::from_secs(per_run_timeout_secs))
+                .ok_or_else(|| crate::output::input_decision("XCTest timeout is too large"))?;
+            let monitored_bundle_ids = std::iter::once(scheme.test_host_bundle_identifier.clone())
+                .chain(infer_target_bundle_id(&scheme, None))
+                .collect();
+            let mut workflow_for_run = self.workflow.clone();
+            if manage_shared_install {
+                workflow_for_run.install_app = None;
+                workflow_for_run.install_runner = None;
+                workflow_for_run.uninstall_on_finish = false;
+            }
+            let junit_for_run = self.junit_output.as_deref().map(|base| {
+                junit_path_for_selection(base, index, total, &config_name, &scheme.test_bundle_path)
+            });
+
+            let engine = crate::cmd::test_workflow::TestWorkflowEngine::new(
+                &udid,
+                &workflow_for_run,
+                deadline,
+                self.wait,
+                junit_for_run.as_deref(),
+            );
+            let options = crate::cmd::test_workflow::TestWorkflowRunOptions {
+                startup_timeout: Duration::from_secs(self.startup_timeout_secs),
+                result_timeout: Duration::from_secs(self.result_timeout_secs),
+                json_output: true,
+                untested_banner: index == 0,
+                untested_receipt: true,
+                monitored_bundle_ids,
+            };
+
+            let run_result = engine
+                .run(options, move |device| {
+                    Box::pin(
+                        async move { build_plan_for_scheme(device, &config_name, &scheme).await },
+                    )
                 })
-            })
-            .await
+                .await;
+
+            if let Err(err) = run_result {
+                failure_count += 1;
+                if first_error.is_none() {
+                    first_error = Some(err);
+                } else {
+                    let _ = crate::output::write_error_line(format_args!(
+                        "Additional XCTest selection failed: {}",
+                        crate::output::error_message(&err)
+                    ));
+                }
+            }
+        }
+
+        let outcome = match first_error {
+            None => Ok(()),
+            Some(err) if failure_count == 1 => Err(err),
+            Some(err) => Err(err.context(format!(
+                "{failure_count} of {total} selected XCTest configuration/target runs failed"
+            ))),
+        };
+
+        if manage_shared_install {
+            crate::cmd::test_workflow::combine_results(
+                outcome,
+                shared_tracker.cleanup(&udid).await,
+                "workflow application cleanup failed",
+            )
+        } else {
+            outcome
+        }
     }
 }
 
@@ -1024,28 +1130,11 @@ async fn upload_legacy_xctest_configuration(
     Ok(())
 }
 
-async fn build_plan_from_xctestrun(
+async fn build_plan_for_scheme(
     device: &ConnectedDevice,
-    xctestrun_path: &Path,
-    configs: &[TestConfiguration],
-    configuration_name: Option<&str>,
-    test_target: Option<&str>,
+    configuration_name: &str,
+    scheme: &SchemeData,
 ) -> Result<(String, TestLaunchPlan)> {
-    let config = select_configuration(configs, configuration_name).ok_or_else(|| {
-        anyhow::anyhow!(
-            "test configuration {:?} not found in {}",
-            configuration_name,
-            xctestrun_path.display()
-        )
-    })?;
-    let scheme = select_test_target(config, test_target).ok_or_else(|| {
-        anyhow::anyhow!(
-            "test target {:?} not found in configuration {:?}",
-            test_target,
-            config.name
-        )
-    })?;
-
     let runner = lookup_installed_app(device, &scheme.test_host_bundle_identifier).await?;
     let target = match infer_target_bundle_id(scheme, None) {
         Some(bundle_id) => Some(lookup_installed_app(device, &bundle_id).await?),
@@ -1061,7 +1150,96 @@ async fn build_plan_from_xctestrun(
         None => None,
     };
     let plan = TestLaunchPlan::from_scheme(scheme, runner, target);
-    Ok((config.name.clone(), plan))
+    Ok((configuration_name.to_string(), plan))
+}
+
+fn resolve_run_selections(
+    configs: &[TestConfiguration],
+    configuration: Option<&str>,
+    only_test_configuration: &[String],
+    skip_test_configuration: &[String],
+    test_target: Option<&str>,
+) -> Result<Vec<(String, SchemeData)>> {
+    if only_test_configuration.is_empty() && skip_test_configuration.is_empty() {
+        let config = select_configuration(configs, configuration)
+            .context("selected test configuration does not exist")?;
+        let scheme = select_test_target(config, test_target)
+            .context("selected test target does not exist")?;
+        return Ok(vec![(config.name.clone(), scheme.clone())]);
+    }
+
+    if configuration.is_some() {
+        return Err(crate::output::input_decision(
+            "--configuration cannot be combined with --only-test-configuration or --skip-test-configuration",
+        ));
+    }
+
+    let selected_configs =
+        select_test_configurations(configs, only_test_configuration, skip_test_configuration)
+            .map_err(anyhow::Error::new)?;
+
+    let mut selections = Vec::new();
+    for config in selected_configs {
+        if let Some(target) = test_target {
+            if let Some(scheme) = select_test_target(&config, Some(target)) {
+                selections.push((config.name.clone(), scheme.clone()));
+            }
+        } else {
+            for scheme in config.test_targets {
+                selections.push((config.name.clone(), scheme));
+            }
+        }
+    }
+    if selections.is_empty() {
+        return Err(crate::output::input_decision(
+            "no matching test targets remain in the selected test configurations",
+        ));
+    }
+    Ok(selections)
+}
+
+fn junit_path_for_selection(
+    base: &Path,
+    index: usize,
+    total: usize,
+    config_name: &str,
+    bundle_path: &str,
+) -> PathBuf {
+    if total <= 1 {
+        return base.to_path_buf();
+    }
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("results");
+    let ext = base.extension().and_then(|e| e.to_str());
+    let sanitize = |value: &str| -> String {
+        value
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let target = test_bundle_name_from_path(bundle_path).unwrap_or_default();
+    let suffix = match (config_name.is_empty(), target.is_empty()) {
+        (false, false) => format!("{}-{}", sanitize(config_name), sanitize(&target)),
+        (false, true) => sanitize(config_name),
+        (true, false) => sanitize(&target),
+        (true, true) => "target".to_string(),
+    };
+    let filename = match ext {
+        Some(ext) if !ext.is_empty() => format!("{stem}-{}-{suffix}.{ext}", index + 1),
+        _ => format!("{stem}-{}-{suffix}", index + 1),
+    };
+    match base.parent() {
+        Some(parent) => parent.join(filename),
+        None => PathBuf::from(filename),
+    }
 }
 
 fn select_configuration<'a>(
@@ -1507,5 +1685,141 @@ mod tests {
         );
         assert!(parsed.command.workflow.uninstall_on_finish);
         assert_eq!(parsed.command.workflow.rerun_failed, 3);
+    }
+
+    #[test]
+    fn parses_repeatable_configuration_filter_flags_and_conflicts_with_configuration() {
+        let parsed = TestCli::parse_from([
+            "runtest",
+            "Tests.xctestrun",
+            "--only-test-configuration",
+            "Smoke",
+            "--only-test-configuration",
+            "Regression",
+            "--skip-test-configuration",
+            "Regression",
+        ]);
+        assert_eq!(
+            parsed.command.only_test_configuration,
+            vec!["Smoke".to_string(), "Regression".to_string()]
+        );
+        assert_eq!(
+            parsed.command.skip_test_configuration,
+            vec!["Regression".to_string()]
+        );
+
+        assert!(TestCli::try_parse_from([
+            "runtest",
+            "Tests.xctestrun",
+            "--configuration",
+            "Smoke",
+            "--only-test-configuration",
+            "Smoke",
+        ])
+        .is_err());
+        assert!(TestCli::try_parse_from([
+            "runtest",
+            "Tests.xctestrun",
+            "--configuration",
+            "Smoke",
+            "--skip-test-configuration",
+            "Regression",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn resolve_run_selections_preserves_default_and_filters_multiple_configs() {
+        let make_scheme = |runner: &str, bundle: &str| SchemeData {
+            test_host_bundle_identifier: runner.to_string(),
+            test_bundle_path: bundle.to_string(),
+            skip_test_identifiers: Vec::new(),
+            only_test_identifiers: Vec::new(),
+            is_ui_test_bundle: false,
+            command_line_arguments: Vec::new(),
+            environment_variables: HashMap::new(),
+            testing_environment_variables: HashMap::new(),
+            ui_target_app_environment_variables: HashMap::new(),
+            ui_target_app_command_line_arguments: Vec::new(),
+            ui_target_app_path: String::new(),
+        };
+        let configs = vec![
+            TestConfiguration {
+                name: "Unit".to_string(),
+                test_targets: vec![
+                    make_scheme("com.example.UnitA", "UnitA.xctest"),
+                    make_scheme("com.example.UnitB", "UnitB.xctest"),
+                ],
+            },
+            TestConfiguration {
+                name: "UI".to_string(),
+                test_targets: vec![make_scheme("com.example.UI", "UITests.xctest")],
+            },
+        ];
+
+        // Default behavior with no flags keeps only the first config's first target.
+        let default = super::resolve_run_selections(&configs, None, &[], &[], None).unwrap();
+        assert_eq!(default.len(), 1);
+        assert_eq!(default[0].0, "Unit");
+        assert_eq!(
+            default[0].1.test_host_bundle_identifier,
+            "com.example.UnitA"
+        );
+
+        // Explicit --only-test-configuration executes all targets in order.
+        let only = super::resolve_run_selections(
+            &configs,
+            None,
+            &["UI".to_string(), "Unit".to_string()],
+            &[],
+            None,
+        )
+        .unwrap();
+        let summary: Vec<(&str, &str)> = only
+            .iter()
+            .map(|(c, s)| (c.as_str(), s.test_host_bundle_identifier.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Unit", "com.example.UnitA"),
+                ("Unit", "com.example.UnitB"),
+                ("UI", "com.example.UI"),
+            ]
+        );
+
+        // --skip-test-configuration removes matching configs after --only.
+        let both = super::resolve_run_selections(
+            &configs,
+            None,
+            &["Unit".to_string(), "UI".to_string()],
+            &["Unit".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].0, "UI");
+
+        // Unknown --only-test-configuration surfaces InvalidInput.
+        let err =
+            super::resolve_run_selections(&configs, None, &["Unknown".to_string()], &[], None)
+                .unwrap_err();
+        assert_eq!(
+            ios_core::classify_error(err.as_ref()),
+            ios_core::ErrorClass::InvalidInput
+        );
+    }
+
+    #[test]
+    fn junit_path_for_selection_keeps_single_and_disambiguates_multiple() {
+        let base = PathBuf::from("out/results.xml");
+        assert_eq!(
+            super::junit_path_for_selection(&base, 0, 1, "Unit", "UnitA.xctest"),
+            PathBuf::from("out/results.xml")
+        );
+        assert_eq!(
+            super::junit_path_for_selection(&base, 1, 2, "UI Suite", "UITests.xctest"),
+            PathBuf::from("out/results-2-UI_Suite-UITests.xml")
+        );
     }
 }

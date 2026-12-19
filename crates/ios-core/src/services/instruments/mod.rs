@@ -28,6 +28,7 @@ pub mod network;
 pub mod notifications;
 pub mod process_control;
 pub mod screenshot;
+pub mod stackshot;
 #[cfg(test)]
 mod sysmon_tests;
 pub mod tap;
@@ -53,11 +54,19 @@ pub use network::{
     ConnectionDetectionEvent, ConnectionUpdateEvent, InterfaceDetectionEvent, NetworkMonitorClient,
     NetworkMonitorConfig, NetworkMonitorEvent, SharedNetworkMonitorClient, SocketAddress,
 };
-pub use notifications::{NotificationClient, NotificationEvent};
+pub use notifications::{NotificationClient, NotificationEvent, SharedNotificationClient};
 pub use process_control::{ProcessControl, ProcessInfo};
 pub use screenshot::{
     take_screenshot_dtx, take_screenshot_dtx as start_screenshot, take_screenshot_dtx_shared,
     SharedScreenshotClient,
+};
+pub use stackshot::{
+    format_folded_callstack, format_live_callstack, is_stackshot_chunk, parse_kcdata_stackshot,
+    CallstackSample, CallstackStreamParser, KdebugRecord, LoadedImage, ResolvedCallstackFrame,
+    SharedCacheLoadInfo, Stackshot, StackshotError, StackshotProcess, StackshotThread,
+    ThreadMapEntry, KCDATA_BUFFER_BEGIN_STACKSHOT, KDEBUG_HEADER_V2_SIZE, KDEBUG_RAW_VERSION2,
+    KDEBUG_RAW_VERSION3, KDEBUG_RAW_VERSION_SIZE, KDEBUG_RECORD_SIZE, KDEBUG_THREADMAP_ENTRY_SIZE,
+    KDEBUG_V2_EVENTS_ALIGNMENT,
 };
 pub use tap::TapClient;
 

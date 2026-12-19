@@ -222,6 +222,33 @@ impl LockdownClient {
         })
     }
 
+    /// Perform classic USB `Pair` on a raw (non-TLS) lockdown stream.
+    #[cfg(any(feature = "tunnel", feature = "supervised-pair"))]
+    pub async fn pair_classic<S>(
+        stream: &mut S,
+        system_buid: &str,
+        host_name: &str,
+    ) -> Result<crate::lockdown::PairedLockdownRecord, LockdownError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        crate::lockdown::wireless_pair::pair_classic(stream, system_buid, host_name).await
+    }
+
+    /// Perform wireless PIN `PairCU` on a raw (non-TLS) lockdown stream.
+    #[cfg(feature = "tunnel")]
+    pub async fn pair_cu<S>(
+        stream: &mut S,
+        system_buid: &str,
+        host_name: &str,
+        pin: &str,
+    ) -> Result<crate::lockdown::PairedLockdownRecord, LockdownError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        crate::lockdown::wireless_pair::pair_cu(stream, system_buid, host_name, pin).await
+    }
+
     /// Get a value from lockdown.
     pub async fn get_value(
         &mut self,

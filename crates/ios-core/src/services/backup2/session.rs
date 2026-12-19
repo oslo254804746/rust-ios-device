@@ -24,7 +24,7 @@ use super::deadline::{timeout_error, DeviceOperation, DeviceOperationTimeoutPhas
 use super::filter::should_preserve_backup_file;
 use super::lifecycle::{await_operation, finish_results};
 #[cfg(feature = "backup2-manifest")]
-use super::manifest::patch_backup_directory;
+use super::manifest::{patch_backup_directory, prepare_readable_backup_dir, ReadableBackupDir};
 use super::protocol::{
     copy_transfer_payload, derive_required_free_space, discard_transfer_payload,
     insert_file_failure, insufficient_disk_space_message, invalid_backup_message,
@@ -405,6 +405,60 @@ where
         operation.finish_timed(result)
     }
 
+    /// Query backup metadata, unlocking and decrypting `Manifest.db` into an
+    /// owner-only temporary directory when the backup is encrypted and a password is supplied.
+    pub async fn info_with_password(
+        &mut self,
+        backup_root: &Path,
+        target_identifier: &str,
+        source_identifier: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<Option<plist::Value>, Mobilebackup2Error> {
+        let operation = self.begin_operation(self.operation_timeout())?;
+        let result = await_operation(
+            operation.deadline,
+            operation.client.info_with_password_inner(
+                backup_root,
+                target_identifier,
+                source_identifier,
+                password,
+            ),
+        )
+        .await;
+        operation.finish_timed(result)
+    }
+
+    async fn info_with_password_inner(
+        &mut self,
+        backup_root: &Path,
+        target_identifier: &str,
+        source_identifier: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<Option<plist::Value>, Mobilebackup2Error> {
+        validate_backup_identifier(target_identifier)?;
+        if let Some(source_identifier) = source_identifier {
+            validate_backup_identifier(source_identifier)?;
+        }
+        let layout_identifier = source_identifier.unwrap_or(target_identifier);
+        let (layout, readable) =
+            prepare_info_or_list_layout(backup_root, layout_identifier, password).await?;
+        let _ = self.version_exchange_inner().await?;
+
+        self.device_link
+            .send_process_message(&InfoRequest {
+                message_name: "Info",
+                target_identifier,
+                source_identifier,
+            })
+            .await?;
+
+        let run_result = self.run_loop(&layout).await;
+        let decrypted = readable.is_some();
+        let finished = self.finish_session(run_result).await;
+        drop(readable);
+        Ok(finished?.map(|value| rewrite_encrypted_flag(value, decrypted)))
+    }
+
     async fn info_inner(
         &mut self,
         backup_root: &Path,
@@ -454,6 +508,59 @@ where
         )
         .await;
         operation.finish_timed(result)
+    }
+
+    /// List backup entries, unlocking and decrypting `Manifest.db` into an
+    /// owner-only temporary directory when the backup is encrypted and a password is supplied.
+    pub async fn list_with_password(
+        &mut self,
+        backup_root: &Path,
+        target_identifier: &str,
+        source_identifier: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<Option<plist::Value>, Mobilebackup2Error> {
+        let operation = self.begin_operation(self.operation_timeout())?;
+        let result = await_operation(
+            operation.deadline,
+            operation.client.list_with_password_inner(
+                backup_root,
+                target_identifier,
+                source_identifier,
+                password,
+            ),
+        )
+        .await;
+        operation.finish_timed(result)
+    }
+
+    async fn list_with_password_inner(
+        &mut self,
+        backup_root: &Path,
+        target_identifier: &str,
+        source_identifier: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<Option<plist::Value>, Mobilebackup2Error> {
+        validate_backup_identifier(target_identifier)?;
+        if let Some(source_identifier) = source_identifier {
+            validate_backup_identifier(source_identifier)?;
+        }
+        let source_identifier = source_identifier.unwrap_or(target_identifier);
+        let (layout, readable) =
+            prepare_info_or_list_layout(backup_root, source_identifier, password).await?;
+        let _ = self.version_exchange_inner().await?;
+
+        self.device_link
+            .send_process_message(&ListRequest {
+                message_name: "List",
+                target_identifier,
+                source_identifier,
+            })
+            .await?;
+
+        let run_result = self.run_loop(&layout).await;
+        let finished = self.finish_session(run_result).await;
+        drop(readable);
+        finished
     }
 
     async fn list_inner(
@@ -1384,6 +1491,94 @@ fn should_suppress_disconnect_error(error: &DeviceLinkError) -> bool {
     )
 }
 
+#[cfg(feature = "afc")]
+impl Mobilebackup2Client<()> {
+    /// Device path where staged app reinstall manifests are written during backup restore.
+    pub const RESTORE_APPLICATIONS_PATH: &'static str = "/iTunesRestore/RestoreApplications.plist";
+
+    /// Remove a stale `/iTunesRestore/RestoreApplications.plist` when restoring with
+    /// `--skip-apps` (or when `Info.plist` carries no `Applications` entry), ignoring
+    /// `ObjectNotFound`.
+    pub async fn remove_stale_restore_applications<A>(
+        afc: &mut crate::services::afc::AfcClient<A>,
+    ) -> Result<(), crate::services::afc::AfcError>
+    where
+        A: AsyncRead + AsyncWrite + Unpin,
+    {
+        use crate::services::afc::{AfcError, AfcStatusCode};
+        match afc.remove(Self::RESTORE_APPLICATIONS_PATH).await {
+            Ok(()) | Err(AfcError::Status(AfcStatusCode::ObjectNotFound)) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(feature = "backup2-manifest")]
+async fn prepare_info_or_list_layout(
+    backup_root: &Path,
+    layout_identifier: &str,
+    password: Option<&str>,
+) -> Result<(BackupDirectoryLayout, Option<ReadableBackupDir>), Mobilebackup2Error> {
+    let root = backup_root.to_path_buf();
+    let id = layout_identifier.to_owned();
+    let password = password.map(|pw| Zeroizing::new(pw.to_owned()));
+    run_blocking(move || {
+        if let Some(readable) =
+            prepare_readable_backup_dir(&root, &id, password.as_deref().map(String::as_str))?
+        {
+            let layout = readable.layout.clone();
+            Ok((layout, Some(readable)))
+        } else {
+            ensure_backup_directory(&root, &id)?;
+            let layout = create_runtime_layout(&root, &id)?;
+            Ok((layout, None))
+        }
+    })
+    .await
+}
+
+#[cfg(not(feature = "backup2-manifest"))]
+async fn prepare_info_or_list_layout(
+    backup_root: &Path,
+    layout_identifier: &str,
+    password: Option<&str>,
+) -> Result<(BackupDirectoryLayout, Option<()>), Mobilebackup2Error> {
+    let root = backup_root.to_path_buf();
+    let id = layout_identifier.to_owned();
+    let has_password = password.is_some();
+    run_blocking(move || {
+        ensure_backup_directory(&root, &id)?;
+        let layout = create_runtime_layout(&root, &id)?;
+        let manifest_path =
+            metadata_file_path(&layout.root, &layout.target_identifier, "Manifest.plist")?;
+        let manifest = read_backup_dictionary(&manifest_path)?;
+        if manifest
+            .get("IsEncrypted")
+            .and_then(plist_value_to_bool)
+            .unwrap_or(false)
+            || has_password
+        {
+            return Err(Mobilebackup2Error::Protocol(
+                "encrypted backup info/list requires the ios-core backup2-manifest feature".into(),
+            ));
+        }
+        Ok((layout, None))
+    })
+    .await
+}
+
+fn rewrite_encrypted_flag(value: plist::Value, decrypted: bool) -> plist::Value {
+    if !decrypted {
+        return value;
+    }
+    match value {
+        plist::Value::String(text) => {
+            plist::Value::String(text.replacen("encrypted=0", "encrypted=1", 1))
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
@@ -2268,5 +2463,56 @@ mod tests {
         assert!(!should_suppress_disconnect_error(
             &DeviceLinkError::Protocol("disconnect protocol mismatch".into(),)
         ));
+    }
+
+    #[test]
+    fn rewrite_encrypted_flag_updates_only_first_occurrence_when_decrypted() {
+        let input = plist::Value::String("name=test encrypted=0 extra=encrypted=0".into());
+        assert_eq!(
+            rewrite_encrypted_flag(input.clone(), true),
+            plist::Value::String("name=test encrypted=1 extra=encrypted=0".into())
+        );
+        assert_eq!(rewrite_encrypted_flag(input.clone(), false), input);
+    }
+
+    #[cfg(feature = "afc")]
+    #[tokio::test]
+    async fn remove_stale_restore_applications_ignores_not_found_and_propagates_other_errors() {
+        use crate::proto::afc::{AfcHeader, AfcOpcode, AFC_MAGIC};
+        use crate::services::afc::{AfcClient, AfcError, AfcStatusCode};
+        use zerocopy::{FromBytes, IntoBytes};
+
+        for (code, expect_ok) in [(0u64, true), (8u64, true), (10u64, false)] {
+            let (client_stream, mut peer) = duplex(1024);
+            let server = tokio::spawn(async move {
+                let mut hdr_buf = [0u8; AfcHeader::SIZE];
+                peer.read_exact(&mut hdr_buf).await.unwrap();
+                let hdr = AfcHeader::ref_from_bytes(&hdr_buf).unwrap();
+                assert_eq!(hdr.magic.get(), AFC_MAGIC);
+                assert_eq!(hdr.operation.get(), AfcOpcode::RemovePath as u64);
+                let hp_len = hdr.this_len.get() as usize - AfcHeader::SIZE;
+                let mut hp = vec![0u8; hp_len];
+                peer.read_exact(&mut hp).await.unwrap();
+                assert_eq!(
+                    hp,
+                    format!("{}\0", Mobilebackup2Client::<()>::RESTORE_APPLICATIONS_PATH)
+                        .as_bytes()
+                );
+                let reply = AfcHeader::new(hdr.packet_num.get(), AfcOpcode::Status, 8, 0);
+                peer.write_all(reply.as_bytes()).await.unwrap();
+                peer.write_all(&code.to_le_bytes()).await.unwrap();
+            });
+            let mut afc = AfcClient::new(client_stream);
+            let result = Mobilebackup2Client::remove_stale_restore_applications(&mut afc).await;
+            if expect_ok {
+                assert!(result.is_ok(), "status code {code} should succeed");
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(AfcError::Status(AfcStatusCode::PermDenied))
+                ));
+            }
+            server.await.unwrap();
+        }
     }
 }

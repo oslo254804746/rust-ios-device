@@ -26,6 +26,7 @@ use super::primitive_enc::{encode_primitive_dict, PrimArg};
 use super::types::{DtxMessage, DtxPayload, NSObject};
 
 const DEFAULT_CHANNEL_QUEUE_CAPACITY: usize = 256;
+const CHANNEL_ZERO_QUEUE_CAPACITY: usize = 256;
 const WRITER_QUEUE_CAPACITY: usize = 256;
 const MAX_SHARED_PENDING_REPLIES: usize = 1024;
 
@@ -133,6 +134,7 @@ struct SharedState {
     terminal_error: Option<TerminalError>,
     pending_replies: HashMap<u32, oneshot::Sender<Result<DtxMessage, DtxError>>>,
     channels: HashMap<i32, Arc<ChannelQueue>>,
+    channel_zero_subscribers: Vec<mpsc::Sender<DtxMessage>>,
 }
 
 struct SharedDtxCore {
@@ -176,6 +178,7 @@ impl SharedDtxCore {
                 .unwrap_or_else(|| TerminalError::from_dtx(&err));
             let pending: Vec<_> = state.pending_replies.drain().collect();
             let channels: Vec<_> = state.channels.drain().map(|(_, q)| q).collect();
+            state.channel_zero_subscribers.clear();
             (pending, channels, terminal)
         };
 
@@ -194,6 +197,7 @@ impl SharedDtxCore {
             let terminal = state.terminal_error.clone();
             let pending: Vec<_> = state.pending_replies.drain().collect();
             let channels: Vec<_> = state.channels.drain().map(|(_, q)| q).collect();
+            state.channel_zero_subscribers.clear();
             (pending, channels, terminal)
         };
 
@@ -256,6 +260,23 @@ impl SharedDtxCore {
         if let Some(queue) = removed {
             queue.close_and_clear();
         }
+    }
+
+    fn broadcast_channel_zero(&self, msg: &DtxMessage) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .channel_zero_subscribers
+            .retain(|tx| match tx.try_send(msg.clone()) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!(
+                        identifier = msg.identifier,
+                        "DTX channel-0 subscriber queue full; dropping unsolicited message"
+                    );
+                    true
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            });
     }
 
     async fn send_frame(&self, frame: Bytes) -> Result<(), DtxError> {
@@ -378,6 +399,7 @@ impl SharedDtxConnection {
                 terminal_error: None,
                 pending_replies: HashMap::new(),
                 channels: HashMap::new(),
+                channel_zero_subscribers: Vec::new(),
             }),
             // Start identifier at 5 and channel_code at 1 to match DtxConnection/go-ios.
             next_id: AtomicU32::new(5),
@@ -411,6 +433,29 @@ impl SharedDtxConnection {
     /// Whether the multiplexed connection is still open and free of terminal errors.
     pub fn is_usable(&self) -> bool {
         self.inner.core.is_usable()
+    }
+
+    /// Subscribe to unsolicited channel-0 `MethodInvocation` frames (such as
+    /// `applicationStateNotification:` and `memoryLevelNotification:`).
+    ///
+    /// Subscribers receive a bounded queue; slow consumers drop newer frames
+    /// instead of stalling the reader loop, and closed receivers are pruned
+    /// automatically. Returns `None` from the receiver once the connection closes.
+    pub fn subscribe_channel_zero(&self) -> mpsc::Receiver<DtxMessage> {
+        let (tx, rx) = mpsc::channel(CHANNEL_ZERO_QUEUE_CAPACITY);
+        let mut state = self
+            .inner
+            .core
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state
+            .channel_zero_subscribers
+            .retain(|sub| !sub.is_closed());
+        if !state.closed && state.terminal_error.is_none() {
+            state.channel_zero_subscribers.push(tx);
+        }
+        rx
     }
 
     /// Request a new DTX channel by service identifier on channel 0 and return an
@@ -863,8 +908,9 @@ async fn run_reader_task<R>(
             continue;
         }
 
-        // 2. Peer-initiated channel 0 control traffic (e.g. capability announcements
-        //    or `_channelCanceled:`).
+        // 2. Peer-initiated channel 0 control traffic (e.g. capability announcements,
+        //    `_channelCanceled:`, or unsolicited notifications such as
+        //    `applicationStateNotification:` and `memoryLevelNotification:`).
         if msg.channel_code == 0 {
             if msg.expects_reply {
                 let _ = writer_tx.try_send(WriterCommand::Send {
@@ -872,12 +918,14 @@ async fn run_reader_task<R>(
                     done: None,
                 });
             }
+            let mut is_channel_canceled = false;
             if let DtxPayload::MethodInvocation {
                 ref selector,
                 ref args,
             } = msg.payload
             {
                 if selector == "_channelCanceled:" {
+                    is_channel_canceled = true;
                     if let Some(canceled) = args.first().and_then(|v| match v {
                         NSObject::Int(n) => i32::try_from(*n).ok(),
                         NSObject::Uint(n) => i32::try_from(*n).ok(),
@@ -892,6 +940,9 @@ async fn run_reader_task<R>(
                         }
                     }
                 }
+            }
+            if !is_channel_canceled && matches!(msg.payload, DtxPayload::MethodInvocation { .. }) {
+                core.broadcast_channel_zero(&msg);
             }
             continue;
         }
@@ -1375,5 +1426,138 @@ mod tests {
             .await
             .expect("dropping all handles must close transport so peer observes EOF")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_dtx_channel_zero_fans_out_and_prunes_closed_subscribers() {
+        let (client, mut peer) = tokio::io::duplex(8192);
+        let shared = SharedDtxConnection::new(client);
+
+        let mut rx_keep = shared.subscribe_channel_zero();
+        let rx_drop = shared.subscribe_channel_zero();
+        let mut rx_also = shared.subscribe_channel_zero();
+        drop(rx_drop);
+
+        let (release_eof_tx, release_eof_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            // Unsolicited channel-0 push expecting ACK (should auto-ACK and fan out).
+            let sel = nskeyedarchiver_encode::archive_string("applicationStateNotification:");
+            let aux = encode_primitive_dict(&[PrimArg::Bytes(Bytes::from(
+                nskeyedarchiver_encode::archive_dict(vec![(
+                    "appName".to_string(),
+                    plist::Value::String("Demo".to_string()),
+                )]),
+            ))]);
+            peer.write_all(&encode_dtx(
+                42,
+                0,
+                0,
+                true,
+                MSG_METHOD_INVOCATION,
+                &sel,
+                &aux,
+            ))
+            .await
+            .unwrap();
+
+            let ack = read_dtx_frame(&mut peer).await.unwrap();
+            assert_eq!(ack.identifier, 42);
+            assert_eq!(ack.conversation_idx, 1);
+
+            // Second unsolicited notification (memoryLevelNotification:).
+            let mem_sel = nskeyedarchiver_encode::archive_string("memoryLevelNotification:");
+            peer.write_all(&encode_dtx(
+                43,
+                0,
+                0,
+                false,
+                MSG_METHOD_INVOCATION,
+                &mem_sel,
+                &[],
+            ))
+            .await
+            .unwrap();
+
+            // `_channelCanceled:` must be handled internally without forwarding.
+            let cancel_sel = nskeyedarchiver_encode::archive_string("_channelCanceled:");
+            let cancel_aux = encode_primitive_dict(&[PrimArg::Int32(99)]);
+            peer.write_all(&encode_dtx(
+                44,
+                0,
+                0,
+                false,
+                MSG_METHOD_INVOCATION,
+                &cancel_sel,
+                &cancel_aux,
+            ))
+            .await
+            .unwrap();
+
+            let _ = release_eof_rx.await;
+            drop(peer);
+        });
+
+        for rx in [&mut rx_keep, &mut rx_also] {
+            let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .expect("first notification");
+            assert_eq!(first.identifier, 42);
+            assert!(matches!(
+                first.payload,
+                DtxPayload::MethodInvocation { ref selector, .. }
+                if selector == "applicationStateNotification:"
+            ));
+
+            let second = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .expect("second notification");
+            assert_eq!(second.identifier, 43);
+            assert!(matches!(
+                second.payload,
+                DtxPayload::MethodInvocation { ref selector, .. }
+                if selector == "memoryLevelNotification:"
+            ));
+        }
+
+        // Closed receiver must have been pruned while the connection is still live.
+        {
+            let state = shared
+                .inner
+                .core
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(state.channel_zero_subscribers.len(), 2);
+        }
+
+        let _ = release_eof_tx.send(());
+        for rx in [&mut rx_keep, &mut rx_also] {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "channel-0 subscribers must close cleanly on EOF and skip _channelCanceled:"
+            );
+        }
+
+        // Closed receiver must have been pruned from the subscriber list.
+        {
+            let state = shared
+                .inner
+                .core
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(state.channel_zero_subscribers.is_empty());
+        }
+
+        // Subscribing after EOF returns an immediately closed receiver.
+        let mut rx_after = shared.subscribe_channel_zero();
+        assert!(rx_after.recv().await.is_none());
+
+        server.await.unwrap();
     }
 }

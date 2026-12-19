@@ -58,6 +58,9 @@ enum RestoreSub {
         /// Restore behavior: Update (default) or Erase
         #[arg(long, default_value = "Update")]
         behavior: String,
+        /// Exact BuildIdentity Info.Variant name to select
+        #[arg(long)]
+        variant: Option<String>,
         /// Specific updaters to query (e.g. T200, Rose, SE, Vinyl, Savage, Centauri). Defaults to all peripheral updaters except Baseband
         #[arg(long)]
         updater: Vec<String>,
@@ -74,6 +77,66 @@ enum RestoreSub {
         #[arg(long, default_value_t = 30)]
         timeout_secs: u64,
     },
+    /// Build (and optionally send) an AP IMG4 TSS signing request for an IPSW
+    Tss {
+        /// Path to local IPSW ZIP archive
+        #[arg(long)]
+        ipsw: std::path::PathBuf,
+        /// Restore behavior: Update (default) or Erase
+        #[arg(long, default_value = "Update")]
+        behavior: String,
+        /// Exact BuildIdentity Info.Variant name to select
+        #[arg(long)]
+        variant: Option<String>,
+        /// Optional path to write the TSS response plist (or {Request, Response} with --envelope)
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+        /// Overwrite --out if it already exists
+        #[arg(long)]
+        force: bool,
+        /// Save --out as a {Request, Response} envelope compatible with `restore update --tss`
+        #[arg(long)]
+        envelope: bool,
+        /// Include @BBTicket = true in the AP TSS request
+        #[arg(long)]
+        bb_ticket: bool,
+        /// Build and print the TSS request without contacting Apple's signing server
+        #[arg(long)]
+        dry_run: bool,
+        /// Explicit ECID (hex or decimal) override
+        #[arg(long)]
+        ecid: Option<String>,
+        /// Explicit ApBoardID (hex or decimal) override
+        #[arg(long)]
+        board_id: Option<String>,
+        /// Explicit ApChipID (hex or decimal) override
+        #[arg(long)]
+        chip_id: Option<String>,
+        /// Explicit hardware DeviceClass override (e.g. d63ap)
+        #[arg(long)]
+        device_class: Option<String>,
+        /// Explicit hex ApNonce override
+        #[arg(long)]
+        ap_nonce_hex: Option<String>,
+        /// Explicit hex SepNonce override
+        #[arg(long)]
+        sep_nonce_hex: Option<String>,
+        /// Overall timeout in seconds
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
+    },
+    /// List signed release firmwares (ipsw.me) or newest beta/RC builds (AppleDB)
+    ListFirmwares {
+        /// ProductType (e.g. iPhone14,2). Defaults to the connected device's ProductType.
+        #[arg(long)]
+        product_type: Option<String>,
+        /// List the newest beta and RC builds from AppleDB instead of signed ipsw.me releases
+        #[arg(long)]
+        beta: bool,
+        /// HTTP timeout in seconds
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+    },
     /// Read-only restore Update inspection; execution is not implemented
     Update {
         /// Path to local IPSW ZIP archive
@@ -85,6 +148,9 @@ enum RestoreSub {
         /// Restore behavior: Update (default) or Erase
         #[arg(long, default_value = "Update")]
         behavior: String,
+        /// Exact BuildIdentity Info.Variant name to select
+        #[arg(long)]
+        variant: Option<String>,
         /// Required confirmation for running restore update
         #[arg(long)]
         force: bool,
@@ -106,6 +172,9 @@ enum RestoreSub {
         /// Restore behavior: Update (default) or Erase
         #[arg(long, default_value = "Update")]
         behavior: String,
+        /// Exact BuildIdentity Info.Variant name to select
+        #[arg(long)]
+        variant: Option<String>,
         /// Explicit ApBoardID (hex or decimal)
         #[arg(long, default_value = "0x0c")]
         board_id: String,
@@ -132,207 +201,272 @@ enum RestoreSub {
 
 impl RestoreCmd {
     pub async fn run(self, udid: Option<String>, json: bool) -> Result<()> {
-        if let RestoreSub::SimulateRestore {
-            ipsw,
-            tss,
-            behavior,
-            board_id,
-            chip_id,
-            device_class,
-            ecid,
-            ap_nonce_hex,
-            confirm_simulation,
-            timeout_secs,
-        } = self.sub
-        {
-            crate::output::require_force(
-                confirm_simulation,
-                "run simulated restore pipeline",
-                "simulation requires explicit --confirm-simulation and never touches physical hardware",
-            )?;
-            return handle_simulate_restore(
+        match self.sub {
+            RestoreSub::SimulateRestore {
                 ipsw,
                 tss,
                 behavior,
+                variant,
                 board_id,
                 chip_id,
                 device_class,
                 ecid,
                 ap_nonce_hex,
+                confirm_simulation,
                 timeout_secs,
-                json,
-            )
-            .await;
-        }
-        let udid = udid.ok_or_else(|| anyhow::anyhow!("--udid required for restore"))?;
-        // Guard before connecting: these three change device state, unlike the
-        // read-only queries below.
-        match &self.sub {
-            RestoreSub::EnterRecovery { force } => crate::output::require_force(
-                *force,
-                "put the device into recovery mode",
-                "the device leaves normal operation until it is restored or force-restarted",
-            )?,
-            RestoreSub::DelayRecoveryImage { force } => crate::output::require_force(
-                *force,
-                "set delay-recovery-image",
-                "this changes how the device boots into recovery",
-            )?,
-            RestoreSub::Reboot { force } => crate::output::require_force(
-                *force,
-                "reboot the device",
-                "the device restarts immediately and any running session is lost",
-            )?,
-            RestoreSub::Update {
-                force,
-                dry_run,
-                tss,
-                ..
-            } if !*dry_run => {
+            } => {
                 crate::output::require_force(
-                    *force,
-                    "execute experimental restore update",
-                    "this operation attempts to modify device firmware",
+                    confirm_simulation,
+                    "run simulated restore pipeline",
+                    "simulation requires explicit --confirm-simulation and never touches physical hardware",
                 )?;
-                ensure_update_prerequisites(*dry_run, tss.as_deref())?;
+                handle_simulate_restore(
+                    ipsw,
+                    tss,
+                    behavior,
+                    variant,
+                    board_id,
+                    chip_id,
+                    device_class,
+                    ecid,
+                    ap_nonce_hex,
+                    timeout_secs,
+                    json,
+                )
+                .await
             }
-            _ => {}
-        }
-
-        let success_message = match &self.sub {
-            RestoreSub::EnterRecovery { .. } => Some("Recovery request accepted."),
-            RestoreSub::DelayRecoveryImage { .. } => Some("Delay recovery image request accepted."),
-            RestoreSub::Reboot { .. } => Some("Reboot request accepted."),
-            _ => None,
-        };
-        let total = match &self.sub {
-            RestoreSub::Update { timeout_secs, .. }
-            | RestoreSub::PreflightRequests { timeout_secs, .. } => Some(*timeout_secs),
-            _ => None,
-        };
-        let deadline = total
-            .map(|secs| {
-                anyhow::ensure!(secs > 0, "timeout must be positive");
-                tokio::time::Instant::now()
-                    .checked_add(Duration::from_secs(secs))
-                    .ok_or_else(|| anyhow::anyhow!("restore deadline overflow"))
-            })
-            .transpose()?;
-        let connection = connect(
-            &udid,
-            ConnectOptions {
-                tun_mode: TunMode::Userspace,
-                pair_record_path: None,
-                skip_tunnel: false,
-            },
-        );
-        let device = if let Some(deadline) = deadline {
-            tokio::select! {
-                biased;
-                _ = tokio::signal::ctrl_c() => return Err(std::io::Error::other(ios_core::OperationCancelled::new()).into()),
-                result = tokio::time::timeout_at(deadline, connection) => result??,
-            }
-        } else {
-            connection.await?
-        };
-
-        match self.sub {
-            RestoreSub::PreflightRequests {
+            RestoreSub::ListFirmwares {
+                product_type,
+                beta,
+                timeout_secs,
+            } => handle_list_firmwares(udid, product_type, beta, timeout_secs, json).await,
+            RestoreSub::Tss {
                 ipsw,
                 behavior,
+                variant,
+                out,
+                force,
+                envelope,
+                bb_ticket,
+                dry_run,
+                ecid,
+                board_id,
+                chip_id,
+                device_class,
+                ap_nonce_hex,
+                sep_nonce_hex,
+                timeout_secs,
+            } => {
+                handle_tss(
+                    udid,
+                    TssCmdArgs {
+                        ipsw,
+                        behavior,
+                        variant,
+                        out,
+                        force,
+                        envelope,
+                        bb_ticket,
+                        dry_run,
+                        ecid,
+                        board_id,
+                        chip_id,
+                        device_class,
+                        ap_nonce_hex,
+                        sep_nonce_hex,
+                        timeout_secs,
+                    },
+                    json,
+                )
+                .await
+            }
+            other => run_with_device(other, udid, json).await,
+        }
+    }
+}
+
+async fn run_with_device(sub: RestoreSub, udid: Option<String>, json: bool) -> Result<()> {
+    let udid = udid.ok_or_else(|| anyhow::anyhow!("--udid required for restore"))?;
+    // Guard before connecting: these three change device state, unlike the
+    // read-only queries below.
+    match &sub {
+        RestoreSub::EnterRecovery { force } => crate::output::require_force(
+            *force,
+            "put the device into recovery mode",
+            "the device leaves normal operation until it is restored or force-restarted",
+        )?,
+        RestoreSub::DelayRecoveryImage { force } => crate::output::require_force(
+            *force,
+            "set delay-recovery-image",
+            "this changes how the device boots into recovery",
+        )?,
+        RestoreSub::Reboot { force } => crate::output::require_force(
+            *force,
+            "reboot the device",
+            "the device restarts immediately and any running session is lost",
+        )?,
+        RestoreSub::Update {
+            force,
+            dry_run,
+            tss,
+            ..
+        } if !*dry_run => {
+            crate::output::require_force(
+                *force,
+                "execute experimental restore update",
+                "this operation attempts to modify device firmware",
+            )?;
+            ensure_update_prerequisites(*dry_run, tss.as_deref())?;
+        }
+        _ => {}
+    }
+
+    let success_message = match &sub {
+        RestoreSub::EnterRecovery { .. } => Some("Recovery request accepted."),
+        RestoreSub::DelayRecoveryImage { .. } => Some("Delay recovery image request accepted."),
+        RestoreSub::Reboot { .. } => Some("Reboot request accepted."),
+        _ => None,
+    };
+    let total = match &sub {
+        RestoreSub::Update { timeout_secs, .. }
+        | RestoreSub::PreflightRequests { timeout_secs, .. } => Some(*timeout_secs),
+        _ => None,
+    };
+    let deadline = total
+        .map(|secs| {
+            anyhow::ensure!(secs > 0, "timeout must be positive");
+            tokio::time::Instant::now()
+                .checked_add(Duration::from_secs(secs))
+                .ok_or_else(|| anyhow::anyhow!("restore deadline overflow"))
+        })
+        .transpose()?;
+    let connection = connect(
+        &udid,
+        ConnectOptions {
+            tun_mode: TunMode::Userspace,
+            pair_record_path: None,
+            skip_tunnel: false,
+        },
+    );
+    let device = if let Some(deadline) = deadline {
+        tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => return Err(std::io::Error::other(ios_core::OperationCancelled::new()).into()),
+            result = tokio::time::timeout_at(deadline, connection) => result??,
+        }
+    } else {
+        connection.await?
+    };
+
+    match sub {
+        RestoreSub::PreflightRequests {
+            ipsw,
+            behavior,
+            variant,
+            updater,
+            board_id,
+            chip_id,
+            device_class,
+            timeout_secs,
+        } => {
+            let operation = handle_preflight_requests(
+                &device,
+                ipsw,
+                behavior,
+                variant,
                 updater,
                 board_id,
                 chip_id,
                 device_class,
                 timeout_secs,
-            } => {
-                let operation = handle_preflight_requests(
-                    &device,
-                    ipsw,
-                    behavior,
-                    updater,
-                    board_id,
-                    chip_id,
-                    device_class,
-                    timeout_secs,
-                    json,
-                );
-                return tokio::select! {
-                    biased;
-                    _ = tokio::signal::ctrl_c() => Err(std::io::Error::other(ios_core::OperationCancelled::new()).into()),
-                    result = tokio::time::timeout_at(deadline.expect("preflight deadline"), operation) => result?,
-                };
-            }
-            RestoreSub::Update {
+                json,
+            );
+            return tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => Err(std::io::Error::other(ios_core::OperationCancelled::new()).into()),
+                result = tokio::time::timeout_at(deadline.expect("preflight deadline"), operation) => result?,
+            };
+        }
+        RestoreSub::Update {
+            ipsw,
+            tss,
+            behavior,
+            variant,
+            force: _,
+            dry_run,
+            timeout_secs,
+        } => {
+            let operation = handle_update(
+                &device,
                 ipsw,
                 tss,
                 behavior,
-                force: _,
+                variant,
                 dry_run,
                 timeout_secs,
-            } => {
-                let operation =
-                    handle_update(&device, ipsw, tss, behavior, dry_run, timeout_secs, json);
-                return tokio::select! {
-                    biased;
-                    _ = tokio::signal::ctrl_c() => Err(std::io::Error::other(ios_core::OperationCancelled::new()).into()),
-                    result = tokio::time::timeout_at(deadline.expect("update inspection deadline"), operation) => result?,
-                };
-            }
-            _ => {}
+                json,
+            );
+            return tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => Err(std::io::Error::other(ios_core::OperationCancelled::new()).into()),
+                result = tokio::time::timeout_at(deadline.expect("update inspection deadline"), operation) => result?,
+            };
         }
+        _ => {}
+    }
 
-        let stream = device
-            .connect_rsd_service(ios_core::restore::SERVICE_NAME)
-            .await?;
-        let mut client = ios_core::restore::RestoreServiceClient::connect(stream).await?;
+    let stream = device
+        .connect_rsd_service(ios_core::restore::SERVICE_NAME)
+        .await?;
+    let mut client = ios_core::restore::RestoreServiceClient::connect(stream).await?;
 
-        if let RestoreSub::Events {
-            count,
-            timeout_secs,
-        } = self.sub
-        {
-            let events = read_restore_events(&mut client, count, timeout_secs).await?;
-            let rendered: Vec<_> = events
-                .iter()
-                .map(ios_core::restore::restore_lifecycle_event_to_json)
-                .collect();
-            if json {
-                crate::output::outln!("{}", serde_json::to_string_pretty(&rendered)?);
-            } else {
-                for event in rendered {
-                    crate::output::outln!("{}", serde_json::to_string_pretty(&event)?);
-                }
-            }
-            return Ok(());
-        }
-
-        let response = match self.sub {
-            RestoreSub::EnterRecovery { .. } => client.enter_recovery().await?,
-            RestoreSub::DelayRecoveryImage { .. } => client.delay_recovery_image().await?,
-            RestoreSub::Reboot { .. } => client.reboot().await?,
-            RestoreSub::PreflightInfo => client.get_preflight_info().await?,
-            RestoreSub::Nonces => client.get_nonces().await?,
-            RestoreSub::AppParameters => client.get_app_parameters().await?,
-            RestoreSub::RestoreLang { language } => client.restore_lang(language).await?,
-            RestoreSub::Events { .. }
-            | RestoreSub::PreflightRequests { .. }
-            | RestoreSub::Update { .. }
-            | RestoreSub::SimulateRestore { .. } => unreachable!("handled above"),
-        };
-
-        let rendered =
-            ios_core::restore::xpc_value_to_json(&ios_core::XpcValue::Dictionary(response.clone()));
+    if let RestoreSub::Events {
+        count,
+        timeout_secs,
+    } = sub
+    {
+        let events = read_restore_events(&mut client, count, timeout_secs).await?;
+        let rendered: Vec<_> = events
+            .iter()
+            .map(ios_core::restore::restore_lifecycle_event_to_json)
+            .collect();
         if json {
             crate::output::outln!("{}", serde_json::to_string_pretty(&rendered)?);
-        } else if let Some(message) = success_message {
-            crate::output::outln!("{message}");
         } else {
-            crate::output::outln!("{}", serde_json::to_string_pretty(&rendered)?);
+            for event in rendered {
+                crate::output::outln!("{}", serde_json::to_string_pretty(&event)?);
+            }
         }
-
-        Ok(())
+        return Ok(());
     }
+
+    let response = match sub {
+        RestoreSub::EnterRecovery { .. } => client.enter_recovery().await?,
+        RestoreSub::DelayRecoveryImage { .. } => client.delay_recovery_image().await?,
+        RestoreSub::Reboot { .. } => client.reboot().await?,
+        RestoreSub::PreflightInfo => client.get_preflight_info().await?,
+        RestoreSub::Nonces => client.get_nonces().await?,
+        RestoreSub::AppParameters => client.get_app_parameters().await?,
+        RestoreSub::RestoreLang { language } => client.restore_lang(language).await?,
+        RestoreSub::Events { .. }
+        | RestoreSub::PreflightRequests { .. }
+        | RestoreSub::Tss { .. }
+        | RestoreSub::ListFirmwares { .. }
+        | RestoreSub::Update { .. }
+        | RestoreSub::SimulateRestore { .. } => unreachable!("handled above"),
+    };
+
+    let rendered =
+        ios_core::restore::xpc_value_to_json(&ios_core::XpcValue::Dictionary(response.clone()));
+    if json {
+        crate::output::outln!("{}", serde_json::to_string_pretty(&rendered)?);
+    } else if let Some(message) = success_message {
+        crate::output::outln!("{message}");
+    } else {
+        crate::output::outln!("{}", serde_json::to_string_pretty(&rendered)?);
+    }
+
+    Ok(())
 }
 
 fn parse_id_u64(s: &str) -> Result<u64> {
@@ -418,6 +552,7 @@ async fn handle_preflight_requests(
     device: &ios_core::ConnectedDevice,
     ipsw: std::path::PathBuf,
     behavior: String,
+    variant: Option<String>,
     updater: Vec<String>,
     board_id_opt: Option<String>,
     chip_id_opt: Option<String>,
@@ -459,7 +594,11 @@ async fn handle_preflight_requests(
         device_class: &device_class,
         restore_behavior: &behavior,
     };
-    let mut ipsw_preflight = ios_core::restore::preflight::IpswPreflight::open(file, selector)?;
+    let mut ipsw_preflight = ios_core::restore::preflight::IpswPreflight::open_with_variant(
+        file,
+        selector,
+        variant.as_deref(),
+    )?;
 
     let target_product_version = Some(read_device_version(device, "ProductVersion").await?);
     let target_build_version = Some(read_device_version(device, "BuildVersion").await?);
@@ -534,11 +673,13 @@ async fn handle_preflight_requests(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_update(
     device: &ios_core::ConnectedDevice,
     ipsw: std::path::PathBuf,
     tss: Option<std::path::PathBuf>,
     behavior: String,
+    variant: Option<String>,
     dry_run: bool,
     _timeout_secs: u64,
     json: bool,
@@ -570,7 +711,11 @@ async fn handle_update(
         device_class: &device_class,
         restore_behavior: &behavior,
     };
-    let mut ipsw_preflight = ios_core::restore::preflight::IpswPreflight::open(file, selector)?;
+    let mut ipsw_preflight = ios_core::restore::preflight::IpswPreflight::open_with_variant(
+        file,
+        selector,
+        variant.as_deref(),
+    )?;
     ipsw_preflight.verify_hardware_evidence(board_id, chip_id, &device_class)?;
     let components = ipsw_preflight.validate_components(32 * 1024 * 1024 * 1024)?;
 
@@ -695,6 +840,7 @@ async fn handle_simulate_restore(
     ipsw: std::path::PathBuf,
     tss: std::path::PathBuf,
     behavior: String,
+    variant: Option<String>,
     board_id_str: String,
     chip_id_str: String,
     device_class: String,
@@ -727,8 +873,11 @@ async fn handle_simulate_restore(
         device_class: &device_class,
         restore_behavior: &behavior,
     };
-    let mut ipsw_preflight =
-        ios_core::restore::preflight::IpswPreflight::open(ipsw_file, selector)?;
+    let mut ipsw_preflight = ios_core::restore::preflight::IpswPreflight::open_with_variant(
+        ipsw_file,
+        selector,
+        variant.as_deref(),
+    )?;
     ipsw_preflight.verify_hardware_evidence(board_id, chip_id, &device_class)?;
     let components = ipsw_preflight.validate_components(32 * 1024 * 1024 * 1024)?;
 
@@ -1025,6 +1174,546 @@ where
     Ok(events)
 }
 
+const IPSWME_API: &str = "https://api.ipsw.me/v4/device/";
+const APPLEDB_API: &str = "https://api.appledb.dev/ios/";
+const APPLEDB_BETAS_TO_LIST: usize = 8;
+const MAX_CATALOG_RESPONSE: usize = 16 * 1024 * 1024;
+
+struct TssCmdArgs {
+    ipsw: std::path::PathBuf,
+    behavior: String,
+    variant: Option<String>,
+    out: Option<std::path::PathBuf>,
+    force: bool,
+    envelope: bool,
+    bb_ticket: bool,
+    dry_run: bool,
+    ecid: Option<String>,
+    board_id: Option<String>,
+    chip_id: Option<String>,
+    device_class: Option<String>,
+    ap_nonce_hex: Option<String>,
+    sep_nonce_hex: Option<String>,
+    timeout_secs: u64,
+}
+
+async fn handle_tss(udid: Option<String>, args: TssCmdArgs, json: bool) -> Result<()> {
+    anyhow::ensure!(args.timeout_secs > 0, "timeout must be positive");
+    if let Some(ref out_path) = args.out {
+        crate::cmd::file::ensure_local_overwrite_allowed(out_path, args.force)?;
+    }
+
+    let need_device = args.ecid.is_none()
+        || args.board_id.is_none()
+        || args.chip_id.is_none()
+        || args.device_class.is_none()
+        || (!args.dry_run && args.ap_nonce_hex.is_none());
+
+    let device = if need_device {
+        let udid = udid.ok_or_else(|| {
+            anyhow::anyhow!(
+                "--udid required for restore tss unless --ecid, --board-id, --chip-id, --device-class (and --ap-nonce-hex) are supplied"
+            )
+        })?;
+        Some(
+            tokio::time::timeout(
+                Duration::from_secs(args.timeout_secs),
+                connect(
+                    &udid,
+                    ConnectOptions {
+                        tun_mode: TunMode::Userspace,
+                        pair_record_path: None,
+                        skip_tunnel: false,
+                    },
+                ),
+            )
+            .await??,
+        )
+    } else {
+        None
+    };
+
+    let board_id = match args.board_id {
+        Some(ref s) => parse_id_u64(s)?,
+        None => {
+            let dev = device.as_ref().expect("device queried");
+            let val = read_lockdown_fallback(dev, "BoardId", "ApBoardID").await?;
+            parse_plist_u64(&val).ok_or_else(|| anyhow::anyhow!("non-numeric BoardId"))?
+        }
+    };
+    let chip_id = match args.chip_id {
+        Some(ref s) => parse_id_u64(s)?,
+        None => {
+            let dev = device.as_ref().expect("device queried");
+            let val = read_lockdown_fallback(dev, "ChipID", "ApChipID").await?;
+            parse_plist_u64(&val).ok_or_else(|| anyhow::anyhow!("non-numeric ChipID"))?
+        }
+    };
+    let ecid = match args.ecid {
+        Some(ref s) => parse_id_u64(s)?,
+        None => {
+            let dev = device.as_ref().expect("device queried");
+            let val = dev.lockdown_get_value(Some("UniqueChipID")).await?;
+            parse_plist_u64(&val).ok_or_else(|| anyhow::anyhow!("non-numeric ECID"))?
+        }
+    };
+    let device_class = match args.device_class {
+        Some(s) => s,
+        None => {
+            let dev = device.as_ref().expect("device queried");
+            let val = read_lockdown_fallback(dev, "HardwareModel", "DeviceClass").await?;
+            val.as_string()
+                .map(|s| s.to_ascii_lowercase())
+                .ok_or_else(|| anyhow::anyhow!("non-string HardwareModel"))?
+        }
+    };
+
+    let mut ap_nonce = match args.ap_nonce_hex {
+        Some(ref h) => Some(
+            hex::decode(h.trim()).map_err(|e| anyhow::anyhow!("invalid --ap-nonce-hex: {e}"))?,
+        ),
+        None => None,
+    };
+    let mut sep_nonce = match args.sep_nonce_hex {
+        Some(ref h) => Some(
+            hex::decode(h.trim()).map_err(|e| anyhow::anyhow!("invalid --sep-nonce-hex: {e}"))?,
+        ),
+        None => None,
+    };
+
+    if (ap_nonce.is_none() || sep_nonce.is_none()) && device.is_some() {
+        let dev = device.as_ref().expect("device queried");
+        let stream = dev
+            .connect_rsd_service(ios_core::restore::SERVICE_NAME)
+            .await?;
+        let mut client = ios_core::restore::RestoreServiceClient::connect(stream).await?;
+        let nonces = client.get_nonces().await?;
+        if ap_nonce.is_none() {
+            ap_nonce = nonces.get("ApNonce").and_then(|v| match v {
+                ios_core::XpcValue::Data(b) => Some(b.to_vec()),
+                _ => None,
+            });
+        }
+        if sep_nonce.is_none() {
+            sep_nonce = nonces.get("SEPNonce").and_then(|v| match v {
+                ios_core::XpcValue::Data(b) => Some(b.to_vec()),
+                _ => None,
+            });
+        }
+    }
+
+    let file = std::fs::File::open(&args.ipsw)
+        .map_err(|e| anyhow::anyhow!("failed to open IPSW at {}: {e}", args.ipsw.display()))?;
+    let selector = ios_core::restore::preflight::IpswIdentitySelector {
+        board_id,
+        chip_id,
+        device_class: &device_class,
+        restore_behavior: &args.behavior,
+    };
+    let ipsw_preflight = ios_core::restore::preflight::IpswPreflight::open_with_variant(
+        file,
+        selector,
+        args.variant.as_deref(),
+    )?;
+
+    let params = ios_core::restore::tss::ApTssParams {
+        ecid,
+        board_id: Some(board_id),
+        chip_id: Some(chip_id),
+        ap_nonce,
+        sep_nonce,
+        request_bb_ticket: args.bb_ticket,
+        ..ios_core::restore::tss::ApTssParams::default()
+    };
+    let request = ios_core::restore::tss::build_ap_tss_request(ipsw_preflight.identity(), &params)?;
+
+    if args.dry_run {
+        let rendered = plist_dict_to_json(&request);
+        if json {
+            crate::output::outln!("{}", serde_json::to_string_pretty(&rendered)?);
+        } else {
+            crate::output::outln!("AP TSS request (dry run; not sent):");
+            crate::output::outln!("{}", serde_json::to_string_pretty(&rendered)?);
+        }
+        return Ok(());
+    }
+
+    let response = ios_core::restore::tss::send_tss_request(&request).await?;
+    if let Some(ref out_path) = args.out {
+        let payload_value = if args.envelope {
+            plist::Value::Dictionary(plist::Dictionary::from_iter([
+                ("Request".to_string(), plist::Value::Dictionary(request)),
+                (
+                    "Response".to_string(),
+                    plist::Value::Dictionary(response.clone()),
+                ),
+            ]))
+        } else {
+            plist::Value::Dictionary(response.clone())
+        };
+        let mut bytes = Vec::new();
+        plist::to_writer_xml(&mut bytes, &payload_value)?;
+        crate::cmd::file::write_local_bytes_atomic(out_path, &bytes, args.force).await?;
+    }
+
+    let rendered = plist_dict_to_json(&response);
+    crate::output::outln!("{}", serde_json::to_string_pretty(&rendered)?);
+    Ok(())
+}
+
+fn plist_dict_to_json(dict: &plist::Dictionary) -> serde_json::Value {
+    serde_json::Value::Object(
+        dict.iter()
+            .map(|(k, v)| (k.clone(), plist_value_to_json(v)))
+            .collect(),
+    )
+}
+
+fn plist_value_to_json(value: &plist::Value) -> serde_json::Value {
+    match value {
+        plist::Value::Boolean(b) => serde_json::Value::Bool(*b),
+        plist::Value::Integer(i) => {
+            if let Some(u) = i.as_unsigned() {
+                serde_json::Value::from(u)
+            } else if let Some(s) = i.as_signed() {
+                serde_json::Value::from(s)
+            } else {
+                serde_json::Value::Null
+            }
+        }
+        plist::Value::Real(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        plist::Value::String(s) => serde_json::Value::String(s.clone()),
+        plist::Value::Data(bytes) => serde_json::Value::String(hex::encode(bytes)),
+        plist::Value::Date(d) => serde_json::Value::String(d.to_xml_format()),
+        plist::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(plist_value_to_json).collect())
+        }
+        plist::Value::Dictionary(dict) => plist_dict_to_json(dict),
+        plist::Value::Uid(uid) => serde_json::Value::from(uid.get()),
+        _ => serde_json::Value::Null,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct FirmwareListing {
+    product_type: String,
+    version: String,
+    build_id: String,
+    url: String,
+    sha256: Option<String>,
+    signed: bool,
+    beta: bool,
+    rc: bool,
+    source: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppleDbCandidate {
+    key: String,
+    major: u64,
+    train: char,
+    build_num: u64,
+    is_beta: bool,
+    suffix: String,
+}
+
+fn validate_product_type(product_type: &str) -> Result<()> {
+    let valid = !product_type.is_empty()
+        && product_type.len() <= 64
+        && product_type
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b',' | b'-' | b'_'));
+    anyhow::ensure!(valid, "invalid --product-type");
+    Ok(())
+}
+
+fn parse_ipswme_firmwares(product_type: &str, body: &[u8]) -> Result<Vec<FirmwareListing>> {
+    let root: serde_json::Value = serde_json::from_slice(body)?;
+    let firmwares = root
+        .get("firmwares")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("ipsw.me response missing firmwares array"))?;
+    let mut out = Vec::new();
+    for entry in firmwares {
+        if entry.get("signed").and_then(serde_json::Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(version) = entry.get("version").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(build_id) = entry.get("buildid").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(url) = entry.get("url").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        out.push(FirmwareListing {
+            product_type: product_type.to_string(),
+            version: version.to_string(),
+            build_id: build_id.to_string(),
+            url: url.to_string(),
+            sha256: entry
+                .get("sha256sum")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string),
+            signed: true,
+            beta: false,
+            rc: false,
+            source: "ipsw.me",
+        });
+    }
+    Ok(out)
+}
+
+fn select_appledb_candidates(
+    product_type: &str,
+    index: &[String],
+    limit: usize,
+) -> Vec<AppleDbCandidate> {
+    let os_str = if product_type.starts_with("iPad") {
+        "iPadOS"
+    } else {
+        "iOS"
+    };
+    let pattern = format!(r"^{os_str};(\d+)([A-Z])(\d+)([a-z]?)$");
+    let Ok(re) = regex::Regex::new(&pattern) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<(AppleDbCandidate, usize)> = index
+        .iter()
+        .filter_map(|key| {
+            let caps = re.captures(key)?;
+            let major = caps.get(1)?.as_str().parse::<u64>().ok()?;
+            let train = caps.get(2)?.as_str().chars().next()?;
+            let build_str = caps.get(3)?.as_str();
+            let build_num = build_str.parse::<u64>().ok()?;
+            let suffix = caps.get(4).map(|m| m.as_str()).unwrap_or("").to_string();
+            let is_beta = !suffix.is_empty();
+            Some((
+                AppleDbCandidate {
+                    key: key.clone(),
+                    major,
+                    train,
+                    build_num,
+                    is_beta,
+                    suffix,
+                },
+                build_str.len(),
+            ))
+        })
+        .collect();
+
+    // Newest first; a train's RCs (empty suffix) sort ahead of its betas.
+    matches.sort_by(|(a, _), (b, _)| {
+        let ka = (a.major, a.train, !a.is_beta, a.build_num, a.suffix.as_str());
+        let kb = (b.major, b.train, !b.is_beta, b.build_num, b.suffix.as_str());
+        kb.cmp(&ka)
+    });
+
+    let betas: Vec<AppleDbCandidate> = matches
+        .iter()
+        .filter(|(c, len)| c.is_beta && *len == 4)
+        .take(limit)
+        .map(|(c, _)| c.clone())
+        .collect();
+
+    let mut rc_candidates = Vec::new();
+    if let Some(newest_beta) = betas.first() {
+        rc_candidates = matches
+            .iter()
+            .filter(|(c, _)| {
+                !c.is_beta && c.major == newest_beta.major && c.train == newest_beta.train
+            })
+            .take(limit)
+            .map(|(c, _)| c.clone())
+            .collect();
+    }
+
+    rc_candidates.extend(betas);
+    rc_candidates
+}
+
+fn parse_appledb_build(
+    product_type: &str,
+    candidate: &AppleDbCandidate,
+    build: &serde_json::Value,
+) -> Option<FirmwareListing> {
+    let is_rc = build
+        .get("rc")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if !candidate.is_beta && !is_rc {
+        return None;
+    }
+    let sources = build.get("sources").and_then(serde_json::Value::as_array)?;
+    let source = sources.iter().find(|s| {
+        s.get("type").and_then(serde_json::Value::as_str) == Some("ipsw")
+            && s.get("deviceMap")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|map| map.iter().any(|d| d.as_str() == Some(product_type)))
+    })?;
+    let all_links = source.get("links").and_then(serde_json::Value::as_array)?;
+    let active_links: Vec<&serde_json::Value> = all_links
+        .iter()
+        .filter(|link| {
+            link.get("active")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true)
+        })
+        .collect();
+    let chosen_link = active_links
+        .iter()
+        .copied()
+        .find(|link| {
+            link.get("preferred")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        })
+        .or_else(|| active_links.first().copied())?;
+    let url = chosen_link.get("url").and_then(serde_json::Value::as_str)?;
+    let version = build.get("version").and_then(serde_json::Value::as_str)?;
+    let build_id = build.get("build").and_then(serde_json::Value::as_str)?;
+    let signed = match build.get("signed") {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Array(devices)) => {
+            devices.iter().any(|d| d.as_str() == Some(product_type))
+        }
+        _ => false,
+    };
+    let sha256 = source
+        .get("hashes")
+        .and_then(|h| h.get("sha2-256"))
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string);
+
+    Some(FirmwareListing {
+        product_type: product_type.to_string(),
+        version: version.to_string(),
+        build_id: build_id.to_string(),
+        url: url.to_string(),
+        sha256,
+        signed,
+        beta: candidate.is_beta,
+        rc: !candidate.is_beta && is_rc,
+        source: "appledb",
+    })
+}
+
+async fn fetch_bounded_json(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
+    let mut response = client
+        .get(url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "firmware catalog request failed: {}",
+                ios_core::redaction::diagnostic_error(&e)
+            )
+        })?;
+    if !response.status().is_success() {
+        anyhow::bail!("firmware catalog returned HTTP {}", response.status());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        anyhow::anyhow!(
+            "firmware catalog read failed: {}",
+            ios_core::redaction::diagnostic_error(&e)
+        )
+    })? {
+        if chunk.len() > MAX_CATALOG_RESPONSE - body.len() {
+            anyhow::bail!("firmware catalog response exceeds 16 MiB limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn handle_list_firmwares(
+    udid: Option<String>,
+    product_type: Option<String>,
+    beta: bool,
+    timeout_secs: u64,
+    json: bool,
+) -> Result<()> {
+    anyhow::ensure!(timeout_secs > 0, "timeout must be positive");
+    let product_type = match product_type {
+        Some(pt) => pt,
+        None => {
+            let udid = udid.ok_or_else(|| {
+                anyhow::anyhow!("--product-type or --udid is required for restore list-firmwares")
+            })?;
+            let device = connect(
+                &udid,
+                ConnectOptions {
+                    tun_mode: TunMode::Userspace,
+                    pair_record_path: None,
+                    skip_tunnel: true,
+                },
+            )
+            .await?;
+            read_device_version(&device, "ProductType").await?
+        }
+    };
+    validate_product_type(&product_type)?;
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(timeout_secs))
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()?;
+
+    let firmwares = if beta {
+        let index_bytes = fetch_bounded_json(&client, &format!("{APPLEDB_API}index.json")).await?;
+        let index: Vec<String> = serde_json::from_slice(&index_bytes)?;
+        let candidates = select_appledb_candidates(&product_type, &index, APPLEDB_BETAS_TO_LIST);
+        let mut results = Vec::new();
+        for candidate in &candidates {
+            let url = format!("{APPLEDB_API}{}.json", candidate.key);
+            let build_bytes = fetch_bounded_json(&client, &url).await?;
+            let build_json: serde_json::Value = serde_json::from_slice(&build_bytes)?;
+            if let Some(item) = parse_appledb_build(&product_type, candidate, &build_json) {
+                results.push(item);
+            }
+        }
+        if results.is_empty() {
+            let os_str = if product_type.starts_with("iPad") {
+                "iPadOS"
+            } else {
+                "iOS"
+            };
+            anyhow::bail!(
+                "AppleDB lists no IPSW for {product_type} in the {} newest {os_str} beta/RC candidates",
+                candidates.len()
+            );
+        }
+        results
+    } else {
+        let url = format!("{IPSWME_API}{product_type}");
+        let body = fetch_bounded_json(&client, &url).await?;
+        parse_ipswme_firmwares(&product_type, &body)?
+    };
+
+    if json {
+        crate::output::outln!("{}", serde_json::to_string_pretty(&firmwares)?);
+    } else {
+        for fw in &firmwares {
+            let tag = if fw.rc {
+                "rc"
+            } else if fw.beta {
+                "beta"
+            } else if fw.signed {
+                "signed"
+            } else {
+                "unsigned"
+            };
+            crate::output::outln!("{}\t{}\t{}\t{}", fw.version, fw.build_id, tag, fw.url);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -1036,6 +1725,7 @@ mod tests {
         let cmd = RestoreCmd {
             sub: RestoreSub::Update {
                 ipsw: "missing.ipsw".into(),
+                variant: None,
                 tss: None,
                 behavior: "Update".into(),
                 force: true,
@@ -1059,6 +1749,7 @@ mod tests {
         let cmd = RestoreCmd {
             sub: RestoreSub::Update {
                 ipsw: "missing.ipsw".into(),
+                variant: None,
                 tss: Some("missing-but-supplied.plist".into()),
                 behavior: "Update".into(),
                 force: true,
@@ -1593,6 +2284,7 @@ mod tests {
                 ipsw: "nonexistent.ipsw".into(),
                 tss: "nonexistent.shsh".into(),
                 behavior: "Update".into(),
+                variant: None,
                 board_id: "0x0c".into(),
                 chip_id: "0x8110".into(),
                 device_class: "d63ap".into(),
@@ -1729,6 +2421,7 @@ mod tests {
                 ipsw: ipsw_path,
                 tss: tss_path,
                 behavior: "Update".into(),
+                variant: None,
                 board_id: "0x0c".into(),
                 chip_id: "0x8110".into(),
                 device_class: "d63ap".into(),
@@ -1740,5 +2433,157 @@ mod tests {
         };
         cmd.run(None, true).await.unwrap();
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn parse_ipswme_firmwares_filters_only_signed() {
+        let payload = serde_json::json!({
+            "firmwares": [
+                {
+                    "version": "18.1",
+                    "buildid": "22B83",
+                    "url": "https://updates.cdn-apple.com/18.1.ipsw",
+                    "sha256sum": "abcd",
+                    "signed": true
+                },
+                {
+                    "version": "17.5.1",
+                    "buildid": "21F90",
+                    "url": "https://updates.cdn-apple.com/17.5.1.ipsw",
+                    "signed": false
+                }
+            ]
+        });
+        let list =
+            parse_ipswme_firmwares("iPhone14,2", &serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].version, "18.1");
+        assert_eq!(list[0].build_id, "22B83");
+        assert_eq!(list[0].sha256.as_deref(), Some("abcd"));
+        assert!(list[0].signed && !list[0].beta && !list[0].rc);
+        assert_eq!(list[0].source, "ipsw.me");
+    }
+
+    #[test]
+    fn appledb_candidate_selection_and_parsing_include_rc_of_newest_beta_train() {
+        let index = vec![
+            "iOS;24A100.json".into(),
+            "iOS;24B5100a".into(),
+            "iOS;24B5110a".into(),
+            "iOS;24B119".into(),
+            "iOS;24B120".into(),
+            "iOS;24B5110b".into(),
+            "iPadOS;24B5110a".into(),
+            "iOS;24A5001a".into(),
+        ];
+        let candidates = select_appledb_candidates("iPhone14,2", &index, 2);
+        let keys: Vec<&str> = candidates.iter().map(|c| c.key.as_str()).collect();
+        // RCs of newest beta train (24B) come ahead of the 2 newest betas (24B5110b, 24B5110a).
+        assert_eq!(
+            keys,
+            vec!["iOS;24B120", "iOS;24B119", "iOS;24B5110b", "iOS;24B5110a"]
+        );
+
+        // Non-RC release entry in the RC candidate slot is ignored.
+        let non_rc_release = serde_json::json!({
+            "version": "19.1",
+            "build": "24B119",
+            "rc": false,
+            "sources": []
+        });
+        assert!(parse_appledb_build("iPhone14,2", &candidates[1], &non_rc_release).is_none());
+
+        // RC entry selects preferred active IPSW link and parses per-device signed array.
+        let rc_build = serde_json::json!({
+            "version": "19.1 RC",
+            "build": "24B120",
+            "rc": true,
+            "signed": ["iPhone14,2"],
+            "sources": [
+                {
+                    "type": "ota",
+                    "deviceMap": ["iPhone14,2"],
+                    "links": [{ "url": "https://example.invalid/ota.zip", "active": true }]
+                },
+                {
+                    "type": "ipsw",
+                    "deviceMap": ["iPhone14,2"],
+                    "hashes": { "sha2-256": "deadbeef" },
+                    "links": [
+                        { "url": "https://example.invalid/inactive.ipsw", "active": false, "preferred": true },
+                        { "url": "https://example.invalid/fallback.ipsw", "active": true, "preferred": false },
+                        { "url": "https://example.invalid/preferred.ipsw", "active": true, "preferred": true }
+                    ]
+                }
+            ]
+        });
+        let parsed = parse_appledb_build("iPhone14,2", &candidates[0], &rc_build).unwrap();
+        assert_eq!(parsed.build_id, "24B120");
+        assert_eq!(parsed.url, "https://example.invalid/preferred.ipsw");
+        assert_eq!(parsed.sha256.as_deref(), Some("deadbeef"));
+        assert!(parsed.rc && !parsed.beta && parsed.signed);
+
+        // Beta entry parses properly even when signed is absent/false.
+        let beta_build = serde_json::json!({
+            "version": "19.1 beta 2",
+            "build": "24B5110b",
+            "sources": [
+                {
+                    "type": "ipsw",
+                    "deviceMap": ["iPhone14,2"],
+                    "links": [{ "url": "https://example.invalid/beta.ipsw" }]
+                }
+            ]
+        });
+        let parsed_beta = parse_appledb_build("iPhone14,2", &candidates[2], &beta_build).unwrap();
+        assert!(parsed_beta.beta && !parsed_beta.rc && !parsed_beta.signed);
+
+        // Product type validation rejects path traversal / query injection.
+        assert!(validate_product_type("iPhone14,2").is_ok());
+        assert!(validate_product_type("../bad").is_err());
+        assert!(validate_product_type("iPhone14,2?x=1").is_err());
+    }
+
+    #[test]
+    fn parses_restore_tss_list_firmwares_and_variant_flags() {
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            restore: RestoreCmd,
+        }
+        let tss = TestCli::try_parse_from([
+            "restore",
+            "tss",
+            "--ipsw",
+            "fw.ipsw",
+            "--variant",
+            "Research Darwin Cloud Customer Erase Install (IPSW)",
+            "--dry-run",
+            "--bb-ticket",
+            "--ecid",
+            "42",
+        ])
+        .expect("restore tss should parse");
+        assert!(matches!(
+            tss.restore.sub,
+            RestoreSub::Tss {
+                dry_run: true,
+                bb_ticket: true,
+                ..
+            }
+        ));
+
+        let list = TestCli::try_parse_from([
+            "restore",
+            "list-firmwares",
+            "--product-type",
+            "iPhone14,2",
+            "--beta",
+        ])
+        .expect("restore list-firmwares should parse");
+        assert!(matches!(
+            list.restore.sub,
+            RestoreSub::ListFirmwares { beta: true, .. }
+        ));
     }
 }

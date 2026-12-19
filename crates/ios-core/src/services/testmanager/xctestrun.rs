@@ -116,6 +116,58 @@ fn parse_version_2(root: Value) -> Result<Vec<TestConfiguration>, XctestRunError
     Ok(parsed.test_configurations)
 }
 
+/// Select `TestConfigurations` using `xcodebuild` / `go-ios` precedence:
+///
+/// 1. When both `only` and `skip` are empty, or for format v1 files (a single
+///    unnamed configuration), return all configurations in file order.
+/// 2. If `only` is non-empty, validate that every requested name is defined
+///    (returning an `InvalidInput` error otherwise) and keep matching entries
+///    in file order.
+/// 3. Remove any configuration whose name is present in `skip`.
+/// 4. If no configurations remain, return an `InvalidInput` error.
+pub fn select_test_configurations(
+    configurations: &[TestConfiguration],
+    only: &[String],
+    skip: &[String],
+) -> Result<Vec<TestConfiguration>, XctestRunError> {
+    let no_options = only.is_empty() && skip.is_empty();
+    let format_version_1 = configurations.len() == 1 && configurations[0].name.is_empty();
+    if no_options || format_version_1 {
+        return Ok(configurations.to_vec());
+    }
+
+    let defined_names: Vec<&str> = configurations.iter().map(|c| c.name.as_str()).collect();
+    for requested in only {
+        if !defined_names.contains(&requested.as_str()) {
+            return Err(XctestRunError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "test configuration {requested:?} isn't defined in the xctestrun file, it defines: {}",
+                    defined_names.join(", ")
+                ),
+            )));
+        }
+    }
+
+    let selected: Vec<TestConfiguration> = configurations
+        .iter()
+        .filter(|configuration| {
+            let wanted = only.is_empty() || only.iter().any(|name| name == &configuration.name);
+            let skipped = skip.iter().any(|name| name == &configuration.name);
+            wanted && !skipped
+        })
+        .cloned()
+        .collect();
+
+    if selected.is_empty() {
+        return Err(XctestRunError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "there are no test configurations left to run",
+        )));
+    }
+    Ok(selected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +259,80 @@ mod tests {
         assert_eq!(
             configs[0].test_targets[0].ui_target_app_command_line_arguments,
             vec!["-AppleLanguages".to_string(), "(en)".to_string()]
+        );
+    }
+
+    fn config(name: &str) -> TestConfiguration {
+        TestConfiguration {
+            name: name.to_string(),
+            test_targets: Vec::new(),
+        }
+    }
+
+    fn names(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn selected_names(configs: &[TestConfiguration]) -> Vec<&str> {
+        configs.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn select_test_configurations_follows_xcodebuild_precedence() {
+        let configs = vec![config("First"), config("Second"), config("Third")];
+
+        let all = select_test_configurations(&configs, &[], &[]).unwrap();
+        assert_eq!(selected_names(&all), vec!["First", "Second", "Third"]);
+
+        // `only` preserves file order and deduplicates repeated names.
+        let only = select_test_configurations(&configs, &names(&["Third", "First", "First"]), &[])
+            .unwrap();
+        assert_eq!(selected_names(&only), vec!["First", "Third"]);
+
+        // `skip` ignores unknown names and filters out known names.
+        let skipped =
+            select_test_configurations(&configs, &[], &names(&["Second", "Unknown"])).unwrap();
+        assert_eq!(selected_names(&skipped), vec!["First", "Third"]);
+
+        // `only` then `skip` (skip wins when both specify the same name).
+        let both =
+            select_test_configurations(&configs, &names(&["First", "Second"]), &names(&["Second"]))
+                .unwrap();
+        assert_eq!(selected_names(&both), vec!["First"]);
+
+        // Format v1 (single unnamed configuration) ignores configuration filters.
+        let v1 = vec![config("")];
+        let v1_selected =
+            select_test_configurations(&v1, &names(&["Nope"]), &names(&["Nope"])).unwrap();
+        assert_eq!(selected_names(&v1_selected), vec![""]);
+    }
+
+    #[test]
+    fn select_test_configurations_rejects_unknown_only_and_empty_result_as_invalid_input() {
+        let configs = vec![config("Alpha"), config("Beta")];
+
+        let unknown_err =
+            select_test_configurations(&configs, &names(&["Missing"]), &[]).unwrap_err();
+        assert_eq!(
+            crate::classify_error(&unknown_err),
+            crate::ErrorClass::InvalidInput
+        );
+        assert!(unknown_err.to_string().contains("Missing"));
+        assert!(unknown_err.to_string().contains("Alpha, Beta"));
+
+        let skip_wins_err =
+            select_test_configurations(&configs, &names(&["Alpha"]), &names(&["Alpha"]))
+                .unwrap_err();
+        assert_eq!(
+            crate::classify_error(&skip_wins_err),
+            crate::ErrorClass::InvalidInput
+        );
+
+        let skip_all_err =
+            select_test_configurations(&configs, &[], &names(&["Alpha", "Beta"])).unwrap_err();
+        assert_eq!(
+            crate::classify_error(&skip_all_err),
+            crate::ErrorClass::InvalidInput
         );
     }
 }

@@ -169,6 +169,14 @@ pub struct AfcFileInfo {
     pub raw: HashMap<String, String>,
 }
 
+/// One directory yielded by [`AfcClient::walk`] or [`AfcClient::walk_depth`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfcWalkEntry {
+    pub dir_path: String,
+    pub dirs: Vec<String>,
+    pub files: Vec<String>,
+}
+
 impl AfcStatusCode {
     pub fn from_u64(code: u64) -> Self {
         match code {
@@ -761,6 +769,119 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AfcClient<S> {
         Ok(entries)
     }
 
+    /// Recursively walk a directory tree top-down, skipping `"."` and `".."`.
+    ///
+    /// Errors reading `root` propagate; vanished or unreadable child entries
+    /// (`ObjectNotFound` / `PermDenied`) are logged and skipped cleanly.
+    /// Symbolic links are classified under `files` and never descended into.
+    pub async fn walk(&mut self, root: &str) -> Result<Vec<AfcWalkEntry>, AfcError> {
+        self.walk_depth(root, None).await
+    }
+
+    /// Walk a directory tree top-down up to `max_depth` directory levels below `root`.
+    ///
+    /// `max_depth == Some(0)` returns an empty list without calling `list_dir`.
+    /// `max_depth == Some(1)` lists only the immediate entries inside `root`.
+    /// `max_depth == None` traverses without a depth cap.
+    pub async fn walk_depth(
+        &mut self,
+        root: &str,
+        max_depth: Option<usize>,
+    ) -> Result<Vec<AfcWalkEntry>, AfcError> {
+        if max_depth == Some(0) {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::new();
+        let mut stack = vec![(root.to_string(), 0usize)];
+        while let Some((dir_path, depth)) = stack.pop() {
+            let is_root = depth == 0;
+            let raw_entries = match self.list_dir(&dir_path).await {
+                Ok(entries) => entries,
+                Err(
+                    err @ AfcError::Status(
+                        AfcStatusCode::PermDenied | AfcStatusCode::ObjectNotFound,
+                    ),
+                ) if !is_root => {
+                    tracing::warn!(
+                        path = %crate::redaction::diagnostic_id(&dir_path),
+                        error = %crate::redaction::diagnostic_error(&err),
+                        "skipping unreadable or vanished directory during AFC walk"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
+            for name in raw_entries {
+                if name.is_empty() || name == "." || name == ".." {
+                    continue;
+                }
+                let child_path = join_afc_path(&dir_path, &name);
+                let info = match self.stat_info(&child_path).await {
+                    Ok(info) => info,
+                    Err(
+                        err @ AfcError::Status(
+                            AfcStatusCode::PermDenied | AfcStatusCode::ObjectNotFound,
+                        ),
+                    ) => {
+                        tracing::warn!(
+                            path = %crate::redaction::diagnostic_id(&child_path),
+                            error = %crate::redaction::diagnostic_error(&err),
+                            "skipping unreadable or vanished entry during AFC walk"
+                        );
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                if matches!(info.file_type.as_deref(), Some("S_IFDIR")) {
+                    dirs.push(name);
+                } else {
+                    files.push(name);
+                }
+            }
+            dirs.sort();
+            files.sort();
+            let can_descend = match max_depth {
+                Some(limit) => depth.saturating_add(1) < limit,
+                None => true,
+            };
+            if can_descend {
+                for dir in dirs.iter().rev() {
+                    stack.push((join_afc_path(&dir_path, dir), depth.saturating_add(1)));
+                }
+            }
+            results.push(AfcWalkEntry {
+                dir_path,
+                dirs,
+                files,
+            });
+        }
+        Ok(results)
+    }
+
+    /// Recursively list full paths under `root` up to `max_depth` levels.
+    ///
+    /// Includes `root` itself first. `max_depth == Some(0)` returns only `root`,
+    /// `max_depth == Some(1)` returns `root` plus its immediate children, and
+    /// `max_depth == None` lists recursively without a limit.
+    pub async fn dirlist(
+        &mut self,
+        root: &str,
+        max_depth: Option<usize>,
+    ) -> Result<Vec<String>, AfcError> {
+        let mut paths = vec![root.to_string()];
+        if max_depth == Some(0) {
+            return Ok(paths);
+        }
+        for entry in self.walk_depth(root, max_depth).await? {
+            for name in entry.dirs.iter().chain(entry.files.iter()) {
+                paths.push(join_afc_path(&entry.dir_path, name));
+            }
+        }
+        Ok(paths)
+    }
+
     /// Get key-value file info for a path.
     pub async fn stat(&mut self, path: &str) -> Result<HashMap<String, String>, AfcError> {
         let mut hp = path.as_bytes().to_vec();
@@ -1350,6 +1471,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AfcClient<S> {
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 /// Split a null-byte-separated byte slice into owned strings, skipping empty.
+fn join_afc_path(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{name}", dir.trim_end_matches('/'))
+    }
+}
+
 fn split_null_strings(data: &[u8]) -> Vec<String> {
     data.split(|&b| b == 0)
         .filter(|s| !s.is_empty())
@@ -2813,5 +2942,146 @@ mod tests {
             payload,
             "AFC file writes should preserve the streamed payload"
         );
+    }
+
+    #[tokio::test]
+    async fn walk_and_dirlist_respect_depth_and_tolerate_missing_or_denied_children() {
+        async fn serve_walk(mut peer: tokio::io::DuplexStream) {
+            loop {
+                let mut hdr_buf = [0u8; AfcHeader::SIZE];
+                if peer.read_exact(&mut hdr_buf).await.is_err() {
+                    break;
+                }
+                let hdr = AfcHeader::ref_from_bytes(&hdr_buf).unwrap();
+                let op = hdr.operation.get();
+                let id = hdr.packet_num.get();
+                let hp_len = hdr.this_len.get() as usize - AfcHeader::SIZE;
+                let mut hp = vec![0u8; hp_len];
+                peer.read_exact(&mut hp).await.unwrap();
+                let path = String::from_utf8_lossy(&hp)
+                    .trim_end_matches('\0')
+                    .to_string();
+                match (op, path.as_str()) {
+                    (x, "/") if x == AfcOpcode::ReadDir as u64 => {
+                        lifecycle_reply(
+                            &mut peer,
+                            id,
+                            AfcOpcode::Data,
+                            &[],
+                            b".\0..\0a\0vanished.txt\0denied\0top.txt\0link\0",
+                        )
+                        .await;
+                    }
+                    (x, "/a") if x == AfcOpcode::GetFileInfo as u64 => {
+                        lifecycle_reply(&mut peer, id, AfcOpcode::Data, &[], b"st_ifmt\0S_IFDIR\0")
+                            .await;
+                    }
+                    (x, "/a") if x == AfcOpcode::ReadDir as u64 => {
+                        lifecycle_reply(&mut peer, id, AfcOpcode::Data, &[], b".\0..\0b\0a1.txt\0")
+                            .await;
+                    }
+                    (x, "/a/b") if x == AfcOpcode::GetFileInfo as u64 => {
+                        lifecycle_reply(&mut peer, id, AfcOpcode::Data, &[], b"st_ifmt\0S_IFDIR\0")
+                            .await;
+                    }
+                    (x, "/a/b") if x == AfcOpcode::ReadDir as u64 => {
+                        lifecycle_reply(&mut peer, id, AfcOpcode::Data, &[], b".\0..\0deep.txt\0")
+                            .await;
+                    }
+                    (x, "/a/b/deep.txt") | (x, "/a/a1.txt") | (x, "/top.txt")
+                        if x == AfcOpcode::GetFileInfo as u64 =>
+                    {
+                        lifecycle_reply(&mut peer, id, AfcOpcode::Data, &[], b"st_ifmt\0S_IFREG\0")
+                            .await;
+                    }
+                    (x, "/link") if x == AfcOpcode::GetFileInfo as u64 => {
+                        lifecycle_reply(
+                            &mut peer,
+                            id,
+                            AfcOpcode::Data,
+                            &[],
+                            b"st_ifmt\0S_IFLNK\0st_linktarget\0/a\0",
+                        )
+                        .await;
+                    }
+                    (x, "/vanished.txt") if x == AfcOpcode::GetFileInfo as u64 => {
+                        lifecycle_reply(&mut peer, id, AfcOpcode::Status, &8u64.to_le_bytes(), &[])
+                            .await;
+                    }
+                    (x, "/denied") if x == AfcOpcode::GetFileInfo as u64 => {
+                        lifecycle_reply(&mut peer, id, AfcOpcode::Data, &[], b"st_ifmt\0S_IFDIR\0")
+                            .await;
+                    }
+                    (x, "/denied") if x == AfcOpcode::ReadDir as u64 => {
+                        lifecycle_reply(
+                            &mut peer,
+                            id,
+                            AfcOpcode::Status,
+                            &10u64.to_le_bytes(),
+                            &[],
+                        )
+                        .await;
+                    }
+                    other => panic!("unexpected mock AFC request: {other:?}"),
+                }
+            }
+        }
+
+        // Depth 0 yields only root.
+        let (stream, peer) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve_walk(peer));
+        let mut client = AfcClient::new(stream);
+        assert_eq!(client.dirlist("/", Some(0)).await.unwrap(), vec!["/"]);
+        assert!(client.walk_depth("/", Some(0)).await.unwrap().is_empty());
+
+        // Depth 1 yields root and immediate entries without descending into /a or /denied.
+        assert_eq!(
+            client.dirlist("/", Some(1)).await.unwrap(),
+            vec!["/", "/a", "/denied", "/link", "/top.txt"]
+        );
+
+        // Depth 2 descends into /a (skips /denied gracefully) but does not read /a/b.
+        assert_eq!(
+            client.dirlist("/", Some(2)).await.unwrap(),
+            vec![
+                "/",
+                "/a",
+                "/denied",
+                "/link",
+                "/top.txt",
+                "/a/b",
+                "/a/a1.txt"
+            ]
+        );
+
+        // Unlimited depth reaches /a/b/deep.txt and does not follow symlink /link to /a.
+        assert_eq!(
+            client.dirlist("/", None).await.unwrap(),
+            vec![
+                "/",
+                "/a",
+                "/denied",
+                "/link",
+                "/top.txt",
+                "/a/b",
+                "/a/a1.txt",
+                "/a/b/deep.txt"
+            ]
+        );
+        drop(client);
+        server.await.unwrap();
+
+        // Root failure remains fatal.
+        let (stream, mut peer) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let (id, _, _) = lifecycle_read_request(&mut peer, AfcOpcode::ReadDir).await;
+            lifecycle_reply(&mut peer, id, AfcOpcode::Status, &10u64.to_le_bytes(), &[]).await;
+        });
+        let mut client = AfcClient::new(stream);
+        assert!(matches!(
+            client.walk("/").await,
+            Err(AfcError::Status(AfcStatusCode::PermDenied))
+        ));
+        server.await.unwrap();
     }
 }

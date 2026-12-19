@@ -38,12 +38,31 @@ pub struct IpswPreflight<R: Read + Seek> {
 
 impl<R: Read + Seek> IpswPreflight<R> {
     pub fn open(reader: R, selector: IpswIdentitySelector<'_>) -> Result<Self, RestoreError> {
+        Self::open_with_variant(reader, selector, None)
+    }
+
+    /// Open an IPSW archive and select one build identity, optionally requiring
+    /// an exact `Info.Variant` match (for example `"Research Darwin Cloud Customer Erase Install (IPSW)"`).
+    /// When the match is missing or ambiguous, available `Info.Variant` names are
+    /// listed in the returned error.
+    pub fn open_with_variant(
+        reader: R,
+        selector: IpswIdentitySelector<'_>,
+        variant: Option<&str>,
+    ) -> Result<Self, RestoreError> {
         if !matches!(selector.restore_behavior, "Update" | "Erase")
             || selector.device_class.is_empty()
         {
             return Err(RestoreError::Protocol(
                 "invalid IPSW identity selector".into(),
             ));
+        }
+        if let Some(exact) = variant {
+            if exact.trim().is_empty() {
+                return Err(RestoreError::Protocol(
+                    "IPSW --variant value must not be empty".into(),
+                ));
+            }
         }
         let mut archive = zip::ZipArchive::new(reader).map_err(|e| native_zip("open IPSW", e))?;
         if archive.len() > MAX_IPSW_ENTRIES {
@@ -85,7 +104,7 @@ impl<R: Read + Seek> IpswPreflight<R> {
                 "too many IPSW build identities".into(),
             ));
         }
-        let matches = identities
+        let hardware_matches = identities
             .iter()
             .filter_map(plist::Value::as_dictionary)
             .filter(|identity| {
@@ -96,10 +115,67 @@ impl<R: Read + Seek> IpswPreflight<R> {
                         .and_then(|info| info.get("DeviceClass"))
                         .and_then(plist::Value::as_string)
                         == Some(selector.device_class)
-                    && info
-                        .and_then(|info| info.get("RestoreBehavior"))
+            })
+            .collect::<Vec<_>>();
+        let mut available_variants: Vec<String> = hardware_matches
+            .iter()
+            .filter_map(|identity| {
+                identity
+                    .get("Info")
+                    .and_then(plist::Value::as_dictionary)
+                    .and_then(|info| info.get("Variant"))
+                    .and_then(plist::Value::as_string)
+                    .map(ToString::to_string)
+            })
+            .collect();
+        available_variants.sort();
+        available_variants.dedup();
+        let variants_display = if available_variants.is_empty() {
+            "none".to_string()
+        } else {
+            available_variants.join(", ")
+        };
+
+        if let Some(exact_variant) = variant {
+            let exact_matches = hardware_matches
+                .iter()
+                .copied()
+                .filter(|identity| {
+                    identity
+                        .get("Info")
+                        .and_then(plist::Value::as_dictionary)
+                        .and_then(|info| info.get("Variant"))
                         .and_then(plist::Value::as_string)
-                        == Some(selector.restore_behavior)
+                        == Some(exact_variant)
+                })
+                .collect::<Vec<_>>();
+            if exact_matches.len() != 1 {
+                return Err(RestoreError::Protocol(format!(
+                    "IPSW identity selection found {} candidates for variant '{exact_variant}' on board={:#x}, chip={:#x}, class={}; available variants: [{variants_display}]",
+                    exact_matches.len(),
+                    selector.board_id,
+                    selector.chip_id,
+                    selector.device_class,
+                )));
+            }
+            return Ok(Self {
+                archive,
+                identity: (*exact_matches[0]).clone(),
+                product_version,
+                product_build_version,
+            });
+        }
+
+        let matches = hardware_matches
+            .iter()
+            .copied()
+            .filter(|identity| {
+                identity
+                    .get("Info")
+                    .and_then(plist::Value::as_dictionary)
+                    .and_then(|info| info.get("RestoreBehavior"))
+                    .and_then(plist::Value::as_string)
+                    == Some(selector.restore_behavior)
             })
             .collect::<Vec<_>>();
         let preferred_variant = match selector.restore_behavior {
@@ -125,7 +201,7 @@ impl<R: Read + Seek> IpswPreflight<R> {
         };
         if candidates.len() != 1 {
             return Err(RestoreError::Protocol(format!(
-                "IPSW identity selection found {} candidates for board={:#x}, chip={:#x}, class={}, behavior={}",
+                "IPSW identity selection found {} candidates for board={:#x}, chip={:#x}, class={}, behavior={}; available variants: [{variants_display}]",
                 candidates.len(), selector.board_id, selector.chip_id, selector.device_class,
                 selector.restore_behavior
             )));
@@ -1667,5 +1743,108 @@ mod tests {
             extract_updater_ticket(&envelope, "Baseband").unwrap(),
             vec![0x11, 0x22]
         );
+    }
+
+    #[test]
+    fn open_with_variant_handles_exact_selection_unmatched_and_ambiguous() {
+        let make_identity = |behavior: &str, variant: &str, marker: &str| {
+            plist::Value::Dictionary(plist::Dictionary::from_iter([
+                ("ApBoardID".to_owned(), plist::Value::Integer(12.into())),
+                ("ApChipID".to_owned(), plist::Value::Integer(0x8110.into())),
+                (
+                    "UniqueBuildID".to_owned(),
+                    plist::Value::Data(marker.as_bytes().to_vec()),
+                ),
+                (
+                    "Info".to_owned(),
+                    plist::Value::Dictionary(plist::Dictionary::from_iter([
+                        (
+                            "DeviceClass".to_owned(),
+                            plist::Value::String("d63ap".into()),
+                        ),
+                        (
+                            "RestoreBehavior".to_owned(),
+                            plist::Value::String(behavior.into()),
+                        ),
+                        ("Variant".to_owned(), plist::Value::String(variant.into())),
+                    ])),
+                ),
+                (
+                    "Manifest".to_owned(),
+                    plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                        "OS".to_owned(),
+                        entry("Firmware/os.bin"),
+                    )])),
+                ),
+            ]))
+        };
+        let manifest = plist::Value::Dictionary(plist::Dictionary::from_iter([(
+            "BuildIdentities".to_owned(),
+            plist::Value::Array(vec![
+                make_identity("Erase", "Customer Erase Install (IPSW)", "cust-erase"),
+                make_identity(
+                    "Erase",
+                    "Research Darwin Cloud Customer Erase Install (IPSW)",
+                    "research-erase",
+                ),
+            ]),
+        )]));
+        let mut manifest_bytes = Vec::new();
+        plist::to_writer_xml(&mut manifest_bytes, &manifest).unwrap();
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file("BuildManifest.plist", options).unwrap();
+        writer.write_all(&manifest_bytes).unwrap();
+        let zip_bytes = writer.finish().unwrap().into_inner();
+        let sel = IpswIdentitySelector {
+            board_id: 12,
+            chip_id: 0x8110,
+            device_class: "d63ap",
+            restore_behavior: "Erase",
+        };
+
+        // Without --variant, two non-default Erase identities are ambiguous and list available variants.
+        let ambig = IpswPreflight::open_with_variant(Cursor::new(zip_bytes.clone()), sel, None)
+            .err()
+            .expect("ambiguous selection must fail");
+        let ambig_msg = ambig.to_string();
+        assert!(ambig_msg.contains("Customer Erase Install (IPSW)"));
+        assert!(ambig_msg.contains("Research Darwin Cloud Customer Erase Install (IPSW)"));
+
+        // Exact --variant picks the intended identity.
+        let selected = IpswPreflight::open_with_variant(
+            Cursor::new(zip_bytes.clone()),
+            sel,
+            Some("Research Darwin Cloud Customer Erase Install (IPSW)"),
+        )
+        .unwrap();
+        assert_eq!(
+            selected
+                .identity()
+                .get("UniqueBuildID")
+                .and_then(plist::Value::as_data),
+            Some(b"research-erase".as_slice())
+        );
+
+        // Unmatched variant lists available variants.
+        let miss = IpswPreflight::open_with_variant(
+            Cursor::new(zip_bytes.clone()),
+            sel,
+            Some("Nonexistent Variant"),
+        )
+        .err()
+        .expect("missing variant must fail");
+        let miss_msg = miss.to_string();
+        assert!(miss_msg.contains("available variants:"));
+        assert!(miss_msg.contains("Customer Erase Install (IPSW)"));
+        assert!(miss_msg.contains("Research Darwin Cloud Customer Erase Install (IPSW)"));
+
+        // Substring match must not succeed for exact variant selection.
+        assert!(IpswPreflight::open_with_variant(
+            Cursor::new(zip_bytes),
+            sel,
+            Some("Erase Install (IPSW)"),
+        )
+        .is_err());
     }
 }

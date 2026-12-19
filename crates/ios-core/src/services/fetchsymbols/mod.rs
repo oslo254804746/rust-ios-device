@@ -13,6 +13,14 @@ use uuid::Uuid;
 mod error_mapping;
 #[cfg(test)]
 mod source_contract_tests;
+pub mod symbolicator;
+
+pub use symbolicator::{
+    DscImage, DscMapping, DyldSharedCache, MachOImage, RemoteSymbolicatorClient, SymbolEntry,
+    SymbolError, SymbolMatch, SymbolicateQuery, SymbolicateRequest, SymbolicateResponse,
+    SymbolicateResult, Symbolicator, LC_FUNCTION_STARTS, LC_SEGMENT_64, LC_SYMTAB, LC_UUID,
+    MH_MAGIC_64,
+};
 
 pub const SERVICE_NAME: &str = "com.apple.dt.fetchsymbols";
 pub const REMOTE_SERVICE_NAME: &str = "com.apple.dt.remoteFetchSymbols";

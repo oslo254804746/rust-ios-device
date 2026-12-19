@@ -231,6 +231,431 @@ pub async fn pair_new_device(
     })
 }
 
+/// Default port advertised by `_remotepairing-manual-pairing._tcp.local.` services.
+pub const MANUAL_PAIRING_DEFAULT_PORT: u16 = 49152;
+const RP_PAIRING_MAGIC: &[u8; 9] = b"RPPairing";
+
+/// Pair with a device advertising `_remotepairing-manual-pairing._tcp.local.` over
+/// `RPPairing`-framed JSON control messages using an explicit PIN.
+pub async fn pair_manual_pairing_host(
+    host: &str,
+    port: u16,
+    pin: &str,
+) -> Result<PairedCredentials, PairingTransportError> {
+    pair_manual_pairing_host_with_pin_provider(host, port, || Ok(pin.to_string())).await
+}
+
+/// Pair with a device advertising `_remotepairing-manual-pairing._tcp.local.` over
+/// `RPPairing`-framed JSON control messages, invoking `pin_provider` after M1
+/// returns so Apple TV / Vision Pro have already displayed the PIN on screen.
+pub async fn pair_manual_pairing_host_with_pin_provider<F>(
+    host: &str,
+    port: u16,
+    pin_provider: F,
+) -> Result<PairedCredentials, PairingTransportError>
+where
+    F: FnOnce() -> Result<String, PairingTransportError>,
+{
+    let stream = tokio::time::timeout(
+        crate::tunnel::TUNNEL_CONNECT_TIMEOUT,
+        TcpStream::connect((host, port)),
+    )
+    .await
+    .map_err(error_context::dial_timeout)??;
+    pair_manual_pairing_stream(stream, pin_provider).await
+}
+
+async fn send_rp_json<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    payload: &serde_json::Value,
+) -> Result<(), PairingTransportError> {
+    use tokio::io::AsyncWriteExt;
+
+    let body = serde_json::to_vec(payload).map_err(|error| {
+        error_context::native(
+            std::io::ErrorKind::InvalidInput,
+            "encode RPPairing JSON payload",
+            error,
+        )
+    })?;
+    let len = u16::try_from(body.len()).map_err(|_| {
+        PairingTransportError::Failed(format!("RPPairing payload too large: {} bytes", body.len()))
+    })?;
+    stream.write_all(RP_PAIRING_MAGIC).await?;
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn recv_rp_json<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<serde_json::Value, PairingTransportError> {
+    use tokio::io::AsyncReadExt;
+
+    let mut magic = [0u8; 9];
+    stream.read_exact(&mut magic).await?;
+    if &magic != RP_PAIRING_MAGIC {
+        return Err(PairingTransportError::Failed(
+            "invalid RPPairing frame magic".into(),
+        ));
+    }
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf).await?;
+    let body_len = u16::from_be_bytes(len_buf) as usize;
+    let mut body = vec![0u8; body_len];
+    stream.read_exact(&mut body).await?;
+    serde_json::from_slice(&body).map_err(|error| {
+        error_context::native(
+            std::io::ErrorKind::InvalidData,
+            "decode RPPairing JSON payload",
+            error,
+        )
+    })
+}
+
+fn build_rp_handshake_request(sequence_number: u64) -> serde_json::Value {
+    serde_json::json!({
+        "message": {
+            "plain": {
+                "_0": {
+                    "request": {
+                        "_0": {
+                            "handshake": {
+                                "_0": {
+                                    "hostOptions": {
+                                        "attemptPairVerify": true,
+                                    },
+                                    "wireProtocolVersion": 19,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "originatedBy": CONTROL_CHANNEL_ORIGIN,
+        "sequenceNumber": sequence_number,
+    })
+}
+
+fn build_rp_pairing_event(
+    tlv_data: &[u8],
+    kind: &str,
+    start_new_session: bool,
+    sending_host: Option<&str>,
+    sequence_number: u64,
+) -> serde_json::Value {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "data".into(),
+        serde_json::Value::String(BASE64.encode(tlv_data)),
+    );
+    body.insert("kind".into(), serde_json::Value::String(kind.to_string()));
+    body.insert(
+        "startNewSession".into(),
+        serde_json::Value::Bool(start_new_session),
+    );
+    if let Some(host) = sending_host {
+        body.insert(
+            "sendingHost".into(),
+            serde_json::Value::String(host.to_string()),
+        );
+    }
+    serde_json::json!({
+        "message": {
+            "plain": {
+                "_0": {
+                    "event": {
+                        "_0": {
+                            "pairingData": {
+                                "_0": serde_json::Value::Object(body),
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "originatedBy": CONTROL_CHANNEL_ORIGIN,
+        "sequenceNumber": sequence_number,
+    })
+}
+
+fn extract_rp_remote_identifier(
+    envelope: &serde_json::Value,
+) -> Result<String, PairingTransportError> {
+    envelope
+        .get("message")
+        .and_then(|v| v.get("plain"))
+        .and_then(|v| v.get("_0"))
+        .and_then(|v| v.get("response"))
+        .and_then(|v| v.get("_1"))
+        .and_then(|v| v.get("handshake"))
+        .and_then(|v| v.get("_0"))
+        .and_then(|v| v.get("peerDeviceInfo"))
+        .and_then(|v| v.get("identifier"))
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            PairingTransportError::MissingField(
+                "message.plain._0.response._1.handshake._0.peerDeviceInfo.identifier".into(),
+            )
+        })
+}
+
+enum RpPairingEvent {
+    AwaitingUserConsent,
+    PairingData(Vec<u8>),
+}
+
+fn decode_rp_pairing_event(
+    envelope: &serde_json::Value,
+) -> Result<RpPairingEvent, PairingTransportError> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
+    let event = envelope
+        .get("message")
+        .and_then(|v| v.get("plain"))
+        .and_then(|v| v.get("_0"))
+        .and_then(|v| v.get("event"))
+        .and_then(|v| v.get("_0"))
+        .ok_or_else(|| PairingTransportError::MissingField("message.plain._0.event._0".into()))?;
+    if let Some(rejection) = event.get("pairingRejectedWithError") {
+        let message = rejection
+            .get("wrappedError")
+            .and_then(|v| v.get("userInfo"))
+            .and_then(|v| v.get("NSLocalizedDescription"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("pairing rejected by device");
+        return Err(PairingTransportError::Rejected(message.to_string()));
+    }
+    if event.get("awaitingUserConsent").is_some() {
+        return Ok(RpPairingEvent::AwaitingUserConsent);
+    }
+    let encoded = event
+        .get("pairingData")
+        .and_then(|v| v.get("_0"))
+        .and_then(|v| v.get("data"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            PairingTransportError::MissingField(
+                "message.plain._0.event._0.pairingData._0.data".into(),
+            )
+        })?;
+    let bytes = BASE64.decode(encoded).map_err(|error| {
+        error_context::native(
+            std::io::ErrorKind::InvalidData,
+            "decode RPPairing TLV payload",
+            error,
+        )
+    })?;
+    Ok(RpPairingEvent::PairingData(bytes))
+}
+
+async fn recv_rp_pairing_data<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<Vec<u8>, PairingTransportError> {
+    loop {
+        let envelope = recv_rp_json(stream).await?;
+        match decode_rp_pairing_event(&envelope)? {
+            RpPairingEvent::AwaitingUserConsent => continue,
+            RpPairingEvent::PairingData(bytes) => return Ok(bytes),
+        }
+    }
+}
+
+async fn create_remote_unlock_key_rp<S>(
+    stream: &mut S,
+    client_key: &[u8; 32],
+    server_key: &[u8; 32],
+    sequence_number: &mut u64,
+) -> Result<Option<String>, PairingTransportError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
+    let client_cipher = ChaCha20Poly1305::new(client_key.into());
+    let server_cipher = ChaCha20Poly1305::new(server_key.into());
+    let nonce = make_encrypted_nonce(0);
+    let request = serde_json::json!({
+        "request": {
+            "_0": {
+                "createRemoteUnlockKey": {}
+            }
+        }
+    });
+    let encrypted = client_cipher
+        .encrypt(&nonce.into(), request.to_string().as_bytes())
+        .map_err(|error| {
+            error_context::native(
+                std::io::ErrorKind::Other,
+                "encrypt manual pairing unlock request",
+                error,
+            )
+        })?;
+    let body = serde_json::json!({
+        "message": {
+            "streamEncrypted": {
+                "_0": BASE64.encode(encrypted),
+            }
+        },
+        "originatedBy": CONTROL_CHANNEL_ORIGIN,
+        "sequenceNumber": next_sequence_number(sequence_number),
+    });
+    send_rp_json(stream, &body).await?;
+
+    let response = recv_rp_json(stream).await?;
+    let encoded = response
+        .get("message")
+        .and_then(|v| v.get("streamEncrypted"))
+        .and_then(|v| v.get("_0"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| PairingTransportError::MissingField("message.streamEncrypted._0".into()))?;
+    let encrypted_response = BASE64.decode(encoded).map_err(|error| {
+        error_context::native(
+            std::io::ErrorKind::InvalidData,
+            "decode RPPairing encrypted unlock response",
+            error,
+        )
+    })?;
+    let plaintext = server_cipher
+        .decrypt(&nonce.into(), encrypted_response.as_ref())
+        .map_err(|error| {
+            error_context::native(
+                std::io::ErrorKind::InvalidData,
+                "authenticate manual pairing unlock response",
+                error,
+            )
+        })?;
+    let decoded: serde_json::Value = serde_json::from_slice(&plaintext).map_err(|error| {
+        error_context::native(
+            std::io::ErrorKind::InvalidData,
+            "decode manual pairing unlock JSON",
+            error,
+        )
+    })?;
+    let response_body = decoded
+        .get("response")
+        .and_then(|value| value.get("_1"))
+        .ok_or_else(|| {
+            PairingTransportError::MissingField("encrypted response.response._1".into())
+        })?;
+    // tvOS does not support remote unlock keys (matches pymobiledevice3).
+    if response_body.get("errorExtended").is_some() {
+        return Ok(None);
+    }
+    extract_remote_unlock_host_key(response_body)
+}
+
+async fn pair_manual_pairing_stream<S, F>(
+    mut stream: S,
+    pin_provider: F,
+) -> Result<PairedCredentials, PairingTransportError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: FnOnce() -> Result<String, PairingTransportError>,
+{
+    let mut sequence_number = 0u64;
+    let handshake_req = build_rp_handshake_request(next_sequence_number(&mut sequence_number));
+    send_rp_json(&mut stream, &handshake_req).await?;
+    let handshake_resp = recv_rp_json(&mut stream).await?;
+    let remote_identifier = extract_rp_remote_identifier(&handshake_resp)?;
+
+    let identity = HostIdentity::generate();
+
+    // M1: setupManualPairing start
+    let setup_event = build_rp_pairing_event(
+        &build_setup_tlv(),
+        "setupManualPairing",
+        true,
+        Some("ios-rs-host"),
+        next_sequence_number(&mut sequence_number),
+    );
+    send_rp_json(&mut stream, &setup_event).await?;
+
+    // M2: either immediate pairingData (Apple TV / Vision Pro) or awaitingUserConsent + pairingData
+    let device_data = recv_rp_pairing_data(&mut stream).await?;
+    let device_tlv = parse_tlv(&device_data);
+    check_tlv_error(&device_tlv, "pair-setup M2")?;
+    let device_pub = device_tlv
+        .get(&TYPE_PUBLIC_KEY)
+        .ok_or_else(|| PairingTransportError::Failed("no public key from device".into()))?
+        .to_vec();
+    let salt = device_tlv
+        .get(&TYPE_SALT)
+        .ok_or_else(|| PairingTransportError::Failed("no salt from device".into()))?
+        .to_vec();
+
+    let raw_pin = zeroize::Zeroizing::new(pin_provider()?);
+    let pin = raw_pin.trim();
+    let effective_pin = if pin.is_empty() { "000000" } else { pin };
+    let srp = SrpSession::with_pin(effective_pin, &salt, &device_pub)
+        .map_err(|error| error_context::pairing("compute manual pairing SRP", error))?;
+
+    // M3 -> M4
+    let proof_event = build_rp_pairing_event(
+        &build_srp_proof_tlv(&srp),
+        "setupManualPairing",
+        false,
+        Some("ios-rs-host"),
+        next_sequence_number(&mut sequence_number),
+    );
+    send_rp_json(&mut stream, &proof_event).await?;
+
+    let server_data = recv_rp_pairing_data(&mut stream).await?;
+    let server_tlv = parse_tlv(&server_data);
+    check_tlv_error(&server_tlv, "pair-setup M4")?;
+    let server_proof = server_tlv
+        .get(&TYPE_PROOF)
+        .ok_or_else(|| PairingTransportError::Failed("no server proof".into()))?
+        .to_vec();
+    if !srp.verify_server_proof(&server_proof) {
+        return Err(PairingTransportError::Failed(
+            "server proof verification failed".into(),
+        ));
+    }
+
+    // M5 -> M6
+    let (info_tlv, setup_key) = build_device_info_tlv(&srp.session_key, &identity)
+        .map_err(|error| error_context::pairing("build manual pairing device info", error))?;
+    let info_event = build_rp_pairing_event(
+        &info_tlv,
+        "setupManualPairing",
+        false,
+        Some("ios-rs-host"),
+        next_sequence_number(&mut sequence_number),
+    );
+    send_rp_json(&mut stream, &info_event).await?;
+
+    let enc_data = recv_rp_pairing_data(&mut stream).await?;
+    let enc_tlv = parse_tlv(&enc_data);
+    check_tlv_error(&enc_tlv, "pair-setup M6")?;
+    let enc_payload = enc_tlv
+        .get(&TYPE_ENCRYPTED_DATA)
+        .ok_or_else(|| PairingTransportError::Failed("no encrypted data in response".into()))?;
+    let peer_alt_irk = verify_device_info_response(&setup_key, enc_payload)
+        .map_err(|error| error_context::pairing("verify manual pairing device info", error))?;
+
+    let (client_key, server_key) = derive_cipher_keys(&srp.session_key)
+        .map_err(|error| error_context::pairing("derive manual pairing cipher keys", error))?;
+    let remote_unlock_host_key =
+        create_remote_unlock_key_rp(&mut stream, &client_key, &server_key, &mut sequence_number)
+            .await?;
+
+    Ok(PairedCredentials {
+        remote_identifier,
+        host_identifier: identity.identifier.clone(),
+        host_public_key: identity.public_key_bytes(),
+        host_private_key: identity.private_key_bytes(),
+        remote_unlock_host_key,
+        peer_alt_irk,
+        session_keys: Some((client_key, server_key)),
+    })
+}
+
 // ── XPC message helpers ───────────────────────────────────────────────────────
 
 fn xpc_dict(pairs: &[(&str, crate::xpc::message::XpcValue)]) -> crate::xpc::message::XpcValue {
@@ -1043,6 +1468,100 @@ mod tests {
 
         let host_key = extract_remote_unlock_host_key(&response_body).unwrap();
         assert!(host_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn rp_json_roundtrips_and_rejects_bad_magic() {
+        let (mut client, mut server) = duplex(1024);
+        let payload = build_rp_handshake_request(3);
+        send_rp_json(&mut client, &payload).await.unwrap();
+        let received = recv_rp_json(&mut server).await.unwrap();
+        assert_eq!(received["sequenceNumber"], 3);
+        assert_eq!(received["originatedBy"], "host");
+
+        client.write_all(b"BadMagic!\x00\x02{}").await.unwrap();
+        let err = recv_rp_json(&mut server).await.unwrap_err();
+        assert!(matches!(err, PairingTransportError::Failed(msg) if msg.contains("magic")));
+    }
+
+    #[test]
+    fn decode_rp_pairing_event_handles_consent_data_and_rejection() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
+        let consent = serde_json::json!({
+            "message": { "plain": { "_0": { "event": { "_0": { "awaitingUserConsent": {} } } } } }
+        });
+        assert!(matches!(
+            decode_rp_pairing_event(&consent).unwrap(),
+            RpPairingEvent::AwaitingUserConsent
+        ));
+
+        let data = serde_json::json!({
+            "message": { "plain": { "_0": { "event": { "_0": {
+                "pairingData": { "_0": { "data": BASE64.encode([0x06, 0x01, 0x02]) } }
+            } } } } }
+        });
+        match decode_rp_pairing_event(&data).unwrap() {
+            RpPairingEvent::PairingData(bytes) => assert_eq!(bytes, vec![0x06, 0x01, 0x02]),
+            RpPairingEvent::AwaitingUserConsent => panic!("expected pairing data"),
+        }
+
+        let rejected = serde_json::json!({
+            "message": { "plain": { "_0": { "event": { "_0": {
+                "pairingRejectedWithError": {
+                    "wrappedError": { "userInfo": { "NSLocalizedDescription": "Wrong PIN" } }
+                }
+            } } } } }
+        });
+        let err = match decode_rp_pairing_event(&rejected) {
+            Err(err) => err,
+            Ok(_) => panic!("expected rejection"),
+        };
+        assert!(matches!(err, PairingTransportError::Rejected(msg) if msg == "Wrong PIN"));
+    }
+
+    #[tokio::test]
+    async fn create_remote_unlock_key_rp_returns_none_on_error_extended() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
+        let (mut client, mut server) = duplex(4096);
+        let client_key = [0x11u8; 32];
+        let server_key = [0x22u8; 32];
+        let peer = tokio::spawn(async move {
+            let req = recv_rp_json(&mut server).await.unwrap();
+            assert_eq!(req["sequenceNumber"], 5);
+            let body = serde_json::json!({
+                "response": { "_1": { "errorExtended": { "_0": { "code": 1 } } } }
+            });
+            let nonce = make_encrypted_nonce(0);
+            let ct = ChaCha20Poly1305::new((&server_key).into())
+                .encrypt(&nonce.into(), body.to_string().as_bytes())
+                .unwrap();
+            let resp = serde_json::json!({
+                "message": { "streamEncrypted": { "_0": BASE64.encode(ct) } },
+                "originatedBy": "device",
+                "sequenceNumber": 5
+            });
+            send_rp_json(&mut server, &resp).await.unwrap();
+        });
+
+        let mut seq = 5u64;
+        let key = create_remote_unlock_key_rp(&mut client, &client_key, &server_key, &mut seq)
+            .await
+            .unwrap();
+        peer.await.unwrap();
+        assert!(key.is_none());
+        assert_eq!(seq, 6);
+    }
+
+    #[test]
+    fn extract_rp_remote_identifier_reads_nested_handshake_field() {
+        let resp = serde_json::json!({
+            "message": { "plain": { "_0": { "response": { "_1": { "handshake": { "_0": {
+                "peerDeviceInfo": { "identifier": "ATV-ID-123" }
+            } } } } } } }
+        });
+        assert_eq!(extract_rp_remote_identifier(&resp).unwrap(), "ATV-ID-123");
     }
 
     fn unwrap_dict(

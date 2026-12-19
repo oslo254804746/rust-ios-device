@@ -1,26 +1,27 @@
 //! Direct-RSD and RemotePairing discovery and authenticated strategies.
 
-#[cfg(feature = "mdns")]
+#[cfg(feature = "tunnel")]
 use super::activation_policy::ActivationPolicy;
 #[cfg(feature = "mdns")]
 use super::discovery_match::ordered_lockdown_addresses;
-#[cfg(feature = "mdns")]
+#[cfg(feature = "tunnel")]
 use super::tunnel_activation::TunnelConnection;
-#[cfg(feature = "mdns")]
+#[cfg(feature = "tunnel")]
 use super::{ConnectOptions, LockdownTransport};
+#[cfg(feature = "tunnel")]
+use crate::discovery::DeviceInfo;
 #[cfg(feature = "mdns")]
-use crate::discovery::{browse_remotepairing, BonjourService, DeviceInfo, MdnsDevice};
-#[cfg(feature = "mdns")]
+use crate::discovery::{browse_remotepairing, BonjourService, MdnsDevice};
+#[cfg(feature = "tunnel")]
 use crate::error::CoreError;
-#[cfg(feature = "mdns")]
+#[cfg(feature = "tunnel")]
 use crate::lockdown::pair_record::PairRecord;
 #[cfg(feature = "mdns")]
 use crate::xpc::rsd::initial_handshake_with_bank as rsd_handshake;
+#[cfg(feature = "tunnel")]
+use std::sync::Arc;
 #[cfg(feature = "mdns")]
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 #[cfg(feature = "mdns")]
 use tokio_stream::StreamExt;
 
@@ -41,8 +42,10 @@ mod credentials;
 mod pairing;
 #[cfg(feature = "tunnel")]
 mod protocol;
-#[cfg(feature = "mdns")]
-use pairing::{establish_direct_tunnel_stream, establish_remote_pairing_tunnel_stream};
+#[cfg(all(feature = "tunnel", feature = "mdns"))]
+use pairing::establish_direct_tunnel_stream;
+#[cfg(feature = "tunnel")]
+use pairing::establish_remote_pairing_tunnel_stream;
 
 #[cfg(test)]
 mod source_contract_tests;
@@ -250,9 +253,9 @@ pub(super) async fn connect_via_direct_rsd_target<P: ActivationPolicy>(
         .await
 }
 
-#[cfg(all(feature = "tunnel", feature = "mdns"))]
+#[cfg(feature = "tunnel")]
 pub(super) async fn connect_via_remote_pairing_target<P: ActivationPolicy>(
-    info: DeviceInfo,
+    mut info: DeviceInfo,
     pair_record: Option<Arc<PairRecord>>,
     opts: ConnectOptions,
     remote_identifier: &str,
@@ -262,8 +265,11 @@ pub(super) async fn connect_via_remote_pairing_target<P: ActivationPolicy>(
 ) -> Result<P::Output, CoreError> {
     let initial_rsd_bank = owner.bank;
     let reservation = owner.reserve()?;
-    let remote_stream =
+    let (resolved_identifier, remote_stream) =
         establish_remote_pairing_tunnel_stream(remote_identifier, host, port).await?;
+    if info.udid.is_empty() {
+        info.udid = resolved_identifier;
+    }
 
     owner
         .policy

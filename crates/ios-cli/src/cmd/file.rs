@@ -12,6 +12,8 @@ use serde_json::json;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
+mod webdav;
+
 #[derive(clap::Args)]
 pub struct FileCmd {
     #[arg(
@@ -91,7 +93,7 @@ enum FileSub {
         #[arg(short, long, help = "Show detailed info")]
         long: bool,
     },
-    /// Download a file from the device
+    /// Download a file or directory from the device
     Pull {
         #[arg(help = "Remote path on device")]
         remote: String,
@@ -99,6 +101,18 @@ enum FileSub {
         local: String,
         #[arg(long, help = "Overwrite the local destination if it already exists")]
         force: bool,
+        #[arg(
+            short,
+            long,
+            help = "Download directories recursively (remote directories are also auto-detected on AFC)"
+        )]
+        recursive: bool,
+        #[arg(
+            short = 'i',
+            long,
+            help = "Continue downloading remaining entries if an error occurs during recursive pull"
+        )]
+        ignore_errors: bool,
     },
     /// Upload a file to the device
     Push {
@@ -173,7 +187,11 @@ enum FileSub {
     Tree {
         #[arg(default_value = "/")]
         path: String,
+        #[arg(long, help = "Maximum directory depth to traverse (0 shows only root)")]
+        depth: Option<usize>,
     },
+    /// Serve the AFC filesystem over a local loopback WebDAV server
+    Webdav(webdav::WebdavArgs),
 }
 
 impl FileCmd {
@@ -221,6 +239,10 @@ impl FileCmd {
 
     fn run_afc(self, udid: String, json_output: bool) -> Pin<Box<dyn Future<Output = Result<()>>>> {
         Box::pin(async move {
+            let (prepared_webdav, sub) = match self.sub {
+                FileSub::Webdav(args) => (Some(webdav::prepare(args).await?), None),
+                other => (None, Some(other)),
+            };
             let service = if self.crash {
                 CRASHREPORT_MOVER_SERVICE
             } else if self.app.is_some() {
@@ -262,7 +284,12 @@ impl FileCmd {
             };
             afc.set_request_timeout(Some(std::time::Duration::from_secs(30)));
 
-            match self.sub {
+            let Some(sub) = sub else {
+                let prepared = prepared_webdav.expect("webdav args prepared before connect");
+                return Box::pin(webdav::run(afc, udid, prepared)).await;
+            };
+
+            match sub {
                 FileSub::Ls { path, long } => {
                     let entries = afc.list_dir(&path).await?;
                     if json_output {
@@ -307,17 +334,18 @@ impl FileCmd {
                     remote,
                     local,
                     force,
+                    recursive,
+                    ignore_errors,
                 } => {
-                    // Checked before the transfer so a doomed pull costs nothing.
-                    ensure_local_overwrite_allowed(Path::new(&local), force)?;
-                    crate::output::write_error_line(format_args!(
-                        "Downloading {} → {}",
-                        ios_core::redaction::diagnostic_id(&remote),
-                        ios_core::redaction::diagnostic_id(&local)
-                    ))?;
-                    let data = afc.read_file_follow_links(&remote).await?;
-                    write_local_bytes_atomic(Path::new(&local), &data, force).await?;
-                    crate::output::write_error_line(format_args!("Done ({} bytes)", data.len()))?;
+                    pull_afc_entry(
+                        &mut afc,
+                        &remote,
+                        Path::new(&local),
+                        force,
+                        recursive,
+                        ignore_errors,
+                    )
+                    .await?;
                 }
                 FileSub::Push { local, remote } => {
                     crate::output::write_error_line(format_args!(
@@ -499,14 +527,15 @@ impl FileCmd {
                     let counts = afc.get_size_of_path_contents(&path).await?;
                     crate::output::outln!("{}", serde_json::to_string_pretty(&counts)?);
                 }
-                FileSub::Tree { path } => {
-                    let tree = build_file_tree(&mut afc, &path).await?;
+                FileSub::Tree { path, depth } => {
+                    let tree = build_file_tree(&mut afc, &path, depth).await?;
                     if json_output {
                         crate::output::outln!("{}", serde_json::to_string_pretty(&tree)?);
                     } else {
                         crate::output::out!("{}", render_tree(&tree));
                     }
                 }
+                FileSub::Webdav(_) => unreachable!("handled above"),
             }
             Ok(())
         })
@@ -812,6 +841,7 @@ fn ensure_coredevice_fileservice_subcommand_supported(
         FileSub::DeviceInfo
         | FileSub::Stat { .. }
         | FileSub::Tree { .. }
+        | FileSub::Webdav(_)
         | FileSub::ConnectionInfo
         | FileSub::Hash { .. }
         | FileSub::Pread { .. }
@@ -867,7 +897,14 @@ fn run_coredevice_subcommand<'a>(
             remote,
             local,
             force,
+            recursive,
+            ignore_errors: _,
         } => Box::pin(async move {
+            if recursive {
+                return Err(anyhow::anyhow!(
+                    "CoreDevice fileservice does not support recursive directory pull yet"
+                ));
+            }
             ensure_local_overwrite_allowed(Path::new(&local), force)?;
             crate::output::write_error_line(format_args!(
                 "Downloading {} -> {}",
@@ -963,6 +1000,7 @@ fn run_coredevice_subcommand<'a>(
         FileSub::DeviceInfo
         | FileSub::Stat { .. }
         | FileSub::Tree { .. }
+        | FileSub::Webdav(_)
         | FileSub::ConnectionInfo
         | FileSub::Hash { .. }
         | FileSub::Pread { .. }
@@ -1087,15 +1125,197 @@ fn afc_device_info_lines(info: &HashMap<String, String>) -> Vec<String> {
         .collect()
 }
 
+fn validate_remote_entry_name(name: &str) -> Result<()> {
+    let bad = name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0');
+    anyhow::ensure!(!bad, "refusing unsafe remote entry name");
+    Ok(())
+}
+
+async fn pull_afc_entry<S>(
+    afc: &mut ios_core::afc::AfcClient<S>,
+    remote: &str,
+    local: &Path,
+    force: bool,
+    recursive: bool,
+    ignore_errors: bool,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let initial_info = afc.stat_info(remote).await?;
+    let (effective_remote, is_dir) = if matches!(initial_info.file_type.as_deref(), Some("S_IFLNK"))
+    {
+        if let Some(target) = initial_info.link_target.as_deref() {
+            let resolved = if target.starts_with('/') {
+                target.to_string()
+            } else {
+                match remote.rfind('/') {
+                    Some(0) => format!("/{target}"),
+                    Some(idx) => format!("{}/{target}", &remote[..idx]),
+                    None => target.to_string(),
+                }
+            };
+            let target_info = afc.stat_info(&resolved).await?;
+            (
+                resolved,
+                matches!(target_info.file_type.as_deref(), Some("S_IFDIR")),
+            )
+        } else {
+            (remote.to_string(), false)
+        }
+    } else {
+        (
+            remote.to_string(),
+            matches!(initial_info.file_type.as_deref(), Some("S_IFDIR")),
+        )
+    };
+
+    if !is_dir {
+        let _ = recursive;
+        ensure_local_overwrite_allowed(local, force)?;
+        crate::output::write_error_line(format_args!(
+            "Downloading {} → {}",
+            ios_core::redaction::diagnostic_id(remote),
+            ios_core::redaction::diagnostic_id(&local.to_string_lossy())
+        ))?;
+        let data = afc.read_file_follow_links(&effective_remote).await?;
+        write_local_bytes_atomic(local, &data, force).await?;
+        crate::output::write_error_line(format_args!("Done ({} bytes)", data.len()))?;
+        return Ok(());
+    }
+
+    match std::fs::symlink_metadata(local) {
+        Ok(meta) if !meta.is_dir() => {
+            anyhow::bail!(
+                "cannot pull remote directory onto non-directory path: {}",
+                local.display()
+            );
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    fs::create_dir_all(local).await?;
+    let mut stack = vec![(effective_remote, local.to_path_buf())];
+    let mut files_done = 0u64;
+    let mut bytes_done = 0u64;
+    let mut skipped = 0u64;
+
+    while let Some((remote_dir, local_dir)) = stack.pop() {
+        let mut entries = match afc.list_dir(&remote_dir).await {
+            Ok(entries) => entries,
+            Err(err) if ignore_errors => {
+                skipped += 1;
+                let _ = crate::output::write_error_line(format_args!(
+                    "Skipping unreadable directory {}: {}",
+                    ios_core::redaction::diagnostic_id(&remote_dir),
+                    ios_core::redaction::diagnostic_error(&err)
+                ));
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        entries.sort();
+
+        for name in entries {
+            if name.is_empty() || name == "." || name == ".." {
+                continue;
+            }
+            validate_remote_entry_name(&name)?;
+            let child_remote = join_device_path(&remote_dir, &name);
+            let child_local = local_dir.join(&name);
+            let info = match afc.stat_info(&child_remote).await {
+                Ok(info) => info,
+                Err(err) if ignore_errors => {
+                    skipped += 1;
+                    let _ = crate::output::write_error_line(format_args!(
+                        "Skipping {}: {}",
+                        ios_core::redaction::diagnostic_id(&child_remote),
+                        ios_core::redaction::diagnostic_error(&err)
+                    ));
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            match info.file_type.as_deref() {
+                Some("S_IFDIR") => {
+                    if let Err(err) = fs::create_dir_all(&child_local).await {
+                        if ignore_errors {
+                            skipped += 1;
+                            let _ = crate::output::write_error_line(format_args!(
+                                "Skipping directory {}: {}",
+                                ios_core::redaction::diagnostic_id(&child_remote),
+                                ios_core::redaction::diagnostic_error(&err)
+                            ));
+                            continue;
+                        }
+                        return Err(err.into());
+                    }
+                    stack.push((child_remote, child_local));
+                }
+                Some("S_IFLNK") => {
+                    // Never descend into directory symlinks during recursive pull.
+                    skipped += 1;
+                    let _ = crate::output::write_error_line(format_args!(
+                        "Skipping symlink {}",
+                        ios_core::redaction::diagnostic_id(&child_remote)
+                    ));
+                }
+                _ => {
+                    let data = match afc.read_file(&child_remote).await {
+                        Ok(data) => data,
+                        Err(err) if ignore_errors => {
+                            skipped += 1;
+                            let _ = crate::output::write_error_line(format_args!(
+                                "Skipping {}: {}",
+                                ios_core::redaction::diagnostic_id(&child_remote),
+                                ios_core::redaction::diagnostic_error(&err)
+                            ));
+                            continue;
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    if let Err(err) = write_local_bytes_atomic(&child_local, &data, force).await {
+                        if ignore_errors {
+                            skipped += 1;
+                            let _ = crate::output::write_error_line(format_args!(
+                                "Skipping {}: {}",
+                                ios_core::redaction::diagnostic_id(&child_remote),
+                                ios_core::redaction::diagnostic_error(err.as_ref())
+                            ));
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    files_done += 1;
+                    bytes_done += data.len() as u64;
+                }
+            }
+        }
+    }
+
+    crate::output::write_error_line(format_args!(
+        "Done ({files_done} files, {bytes_done} bytes, {skipped} skipped)"
+    ))?;
+    Ok(())
+}
+
 fn build_file_tree<'a, S>(
     afc: &'a mut ios_core::afc::AfcClient<S>,
     path: &'a str,
+    max_depth: Option<usize>,
 ) -> Pin<Box<dyn Future<Output = Result<FileTreeEntry, ios_core::afc::AfcError>> + 'a>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'a,
 {
     Box::pin(async move {
-        build_file_tree_inner(afc, path, true)
+        build_file_tree_inner(afc, path, true, max_depth)
             .await?
             .ok_or(ios_core::afc::AfcError::Status(
                 ios_core::afc::AfcStatusCode::ObjectNotFound,
@@ -1107,6 +1327,7 @@ fn build_file_tree_inner<'a, S>(
     afc: &'a mut ios_core::afc::AfcClient<S>,
     path: &'a str,
     is_root: bool,
+    remaining_depth: Option<usize>,
 ) -> Pin<Box<dyn Future<Output = Result<Option<FileTreeEntry>, ios_core::afc::AfcError>> + 'a>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'a,
@@ -1131,8 +1352,10 @@ where
         };
         let file_type = info.file_type.clone();
         let mut children = Vec::new();
+        let should_descend = remaining_depth != Some(0);
+        let next_depth = remaining_depth.map(|d| d.saturating_sub(1));
 
-        if matches!(file_type.as_deref(), Some("S_IFDIR")) {
+        if should_descend && matches!(file_type.as_deref(), Some("S_IFDIR")) {
             let entries = match afc.list_dir(path).await {
                 Ok(mut entries) => {
                     entries.sort();
@@ -1155,7 +1378,9 @@ where
             };
             for name in entries {
                 let child_path = join_device_path(path, &name);
-                if let Some(child) = build_file_tree_inner(afc, &child_path, false).await? {
+                if let Some(child) =
+                    build_file_tree_inner(afc, &child_path, false, next_depth).await?
+                {
                     children.push(child);
                 }
             }
@@ -1635,16 +1860,28 @@ mod tests {
 
     #[test]
     fn parses_pull_force_flag() {
-        let cmd = TestCli::parse_from(["file", "pull", "/var/log/foo.txt", "foo.txt", "--force"]);
+        let cmd = TestCli::parse_from([
+            "file",
+            "pull",
+            "/var/log/foo.txt",
+            "foo.txt",
+            "--force",
+            "-r",
+            "--ignore-errors",
+        ]);
         match cmd.file.sub {
             FileSub::Pull {
                 remote,
                 local,
                 force,
+                recursive,
+                ignore_errors,
             } => {
                 assert_eq!(remote, "/var/log/foo.txt");
                 assert_eq!(local, "foo.txt");
                 assert!(force);
+                assert!(recursive);
+                assert!(ignore_errors);
             }
             _ => panic!("expected pull subcommand"),
         }
@@ -1722,9 +1959,12 @@ mod tests {
 
     #[test]
     fn parses_tree_subcommand() {
-        let cmd = TestCli::parse_from(["file", "tree", "/var/mobile"]);
+        let cmd = TestCli::parse_from(["file", "tree", "/var/mobile", "--depth", "2"]);
         match cmd.file.sub {
-            FileSub::Tree { path } => assert_eq!(path, "/var/mobile"),
+            FileSub::Tree { path, depth } => {
+                assert_eq!(path, "/var/mobile");
+                assert_eq!(depth, Some(2));
+            }
             _ => panic!("expected tree subcommand"),
         }
     }
@@ -2049,7 +2289,7 @@ mod tests {
             }
         });
         let mut afc = ios_core::afc::AfcClient::new(client_stream);
-        let tree = build_file_tree(&mut afc, "/").await.unwrap();
+        let tree = build_file_tree(&mut afc, "/", None).await.unwrap();
         let names: Vec<&str> = tree.children.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["Good.txt", "Protected"]);
         assert!(tree.children[1].children.is_empty());
@@ -2064,11 +2304,48 @@ mod tests {
             send_afc_frame(&mut server, num, AFC_OP_STATUS, &10u64.to_le_bytes(), &[]).await;
         });
         let mut afc = ios_core::afc::AfcClient::new(client_stream);
-        let err = build_file_tree(&mut afc, "/").await.unwrap_err();
+        let err = build_file_tree(&mut afc, "/", None).await.unwrap_err();
         assert!(matches!(
             err,
             ios_core::afc::AfcError::Status(ios_core::afc::AfcStatusCode::PermDenied)
         ));
         server_task.await.unwrap();
+
+        // Case 3: Depth 0 returns root only without listing directory contents.
+        let (client_stream, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let (num, op, path) = read_afc_req(&mut server).await.unwrap();
+            assert_eq!((op, path.as_str()), (AFC_OP_GET_FILE_INFO, "/"));
+            send_afc_frame(
+                &mut server,
+                num,
+                AFC_OP_GET_FILE_INFO,
+                &[],
+                b"st_ifmt\0S_IFDIR\0",
+            )
+            .await;
+        });
+        let mut afc = ios_core::afc::AfcClient::new(client_stream);
+        let shallow = build_file_tree(&mut afc, "/", Some(0)).await.unwrap();
+        assert!(shallow.children.is_empty());
+        drop(afc);
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn validate_remote_entry_name_blocks_traversal_and_separators() {
+        assert!(validate_remote_entry_name("photo.jpg").is_ok());
+        for bad in ["", ".", "..", "a/b", r"a\b", "a\0b"] {
+            assert!(
+                validate_remote_entry_name(bad).is_err(),
+                "expected {bad:?} rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_webdav_subcommand_defaults() {
+        let cmd = TestCli::parse_from(["file", "webdav", "--local-unauthenticated"]);
+        assert!(matches!(cmd.file.sub, FileSub::Webdav(_)));
     }
 }

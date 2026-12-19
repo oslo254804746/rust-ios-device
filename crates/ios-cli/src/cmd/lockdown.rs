@@ -1,7 +1,6 @@
 use anyhow::Result;
 use ios_core::plist_json::{self, DataEncoding, PlistJsonPolicy};
-use ios_core::TunMode;
-use ios_core::{connect, default_pair_record_path, ConnectOptions};
+use ios_core::{default_pair_record_path, TunMode};
 
 const INTERNATIONAL_DOMAIN: &str = "com.apple.international";
 const ACCESSIBILITY_DOMAIN: &str = "com.apple.Accessibility";
@@ -141,6 +140,21 @@ enum LockdownSub {
     FontSize,
     /// Show current device time zone
     TimeZone,
+    /// Pair a device over classic USB lockdown (Trust dialog required)
+    Pair,
+    /// Pair a device wirelessly over lockdown using a displayed PIN (PairCU)
+    PairWireless {
+        #[arg(
+            long,
+            help = "PIN displayed on the device (prompts interactively if omitted)"
+        )]
+        pin: Option<String>,
+        #[arg(
+            long,
+            help = "Device IP address or hostname (uses --mobdev2-host or Bonjour if omitted)"
+        )]
+        host: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum, Eq, PartialEq)]
@@ -166,17 +180,28 @@ enum LockdownValueType {
 }
 
 impl LockdownCmd {
-    pub async fn run(self, udid: Option<String>, json: bool) -> Result<()> {
-        let udid = udid.ok_or_else(|| anyhow::anyhow!("--udid required for lockdown"))?;
+    pub(crate) fn needs_default_udid(&self) -> bool {
+        !matches!(self.sub, LockdownSub::PairWireless { .. })
+    }
 
-        let opts = ConnectOptions {
-            tun_mode: TunMode::Userspace,
-            pair_record_path: None,
-            skip_tunnel: true,
-        };
-        let device = connect(&udid, opts).await?;
+    pub async fn run(self, udid: Option<String>, json: bool) -> Result<()> {
+        match self.sub {
+            LockdownSub::Pair => {
+                let udid =
+                    udid.ok_or_else(|| anyhow::anyhow!("--udid required for lockdown pair"))?;
+                return run_classic_pair(&udid, json).await;
+            }
+            LockdownSub::PairWireless { pin, host } => {
+                return run_wireless_pair(pin, host, json).await;
+            }
+            _ => {}
+        }
+
+        let udid = udid.ok_or_else(|| anyhow::anyhow!("--udid required for lockdown"))?;
+        let device = crate::cmd::connect::connect_lockdown_only(&udid).await?;
 
         match self.sub {
+            LockdownSub::Pair | LockdownSub::PairWireless { .. } => unreachable!(),
             LockdownSub::Info => {
                 let value = device.lockdown_get_value_in_domain(None, None).await?;
                 if json {
@@ -711,6 +736,162 @@ fn plist_to_json(value: &plist::Value) -> serde_json::Value {
     plist_json::to_json(value, PlistJsonPolicy::new(DataEncoding::HexString))
 }
 
+async fn run_classic_pair(udid: &str, json: bool) -> Result<()> {
+    let overrides = crate::cmd::connect::cli_connection_overrides();
+    if overrides.mobdev2 || overrides.mobdev2_host.is_some() {
+        anyhow::bail!(
+            "classic lockdown Pair requires a USB connection; use `ios lockdown pair-wireless` for network lockdown pairing"
+        );
+    }
+
+    let mut mux = ios_core::MuxClient::connect().await?;
+    let buid = mux.read_buid().await?;
+    let devices = mux.list_devices().await?;
+    let dev = devices
+        .iter()
+        .find(|d| d.serial_number == udid && d.connection_type.eq_ignore_ascii_case("USB"))
+        .or_else(|| devices.iter().find(|d| d.serial_number == udid))
+        .ok_or_else(|| anyhow::Error::new(ios_core::CoreError::DeviceNotFound(udid.into())))?;
+
+    if !dev.connection_type.eq_ignore_ascii_case("USB") {
+        anyhow::bail!(
+            "classic lockdown Pair is only supported over USB (device is connected via {}); use `ios lockdown pair-wireless` for network lockdown pairing",
+            dev.connection_type
+        );
+    }
+
+    let device_id = dev.device_id;
+    let serial = dev.serial_number.clone();
+    let mux_stream = ios_core::MuxClient::connect().await?;
+    let mut stream = mux_stream
+        .connect_to_port(device_id, ios_core::LOCKDOWN_PORT)
+        .await?;
+    let host_name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "ios-rs-host".to_string());
+
+    crate::output::write_error_line(format_args!(
+        "Starting classic USB lockdown pairing for {} (accept 'Trust' on the device if prompted)...",
+        ios_core::redaction::diagnostic_id(&serial)
+    ))?;
+    let record = ios_core::pair_classic(&mut stream, &buid, &host_name).await?;
+    let path = default_pair_record_path(&serial);
+    ios_core::save_lockdown_pair_record(&record, &path)?;
+
+    if json {
+        crate::output::outln!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "success": true,
+                "udid": serial,
+                "host_id": record.host_id,
+                "system_buid": record.system_buid,
+                "pair_record_path": path.display().to_string(),
+                "has_escrow_bag": record.escrow_bag.is_some(),
+            }))?
+        );
+    } else {
+        crate::output::outln!("Pairing successful!");
+        crate::output::outln!("  UDID: {serial}");
+        crate::output::outln!("  HostID: {}", record.host_id);
+        crate::output::outln!("  Pair record: {}", path.display());
+    }
+    Ok(())
+}
+
+async fn run_wireless_pair(pin: Option<String>, host: Option<String>, json: bool) -> Result<()> {
+    let resolved_host = if let Some(host) = host {
+        host
+    } else if let Some(host) = crate::cmd::connect::cli_connection_overrides().mobdev2_host {
+        host
+    } else {
+        crate::output::write_error_line(format_args!(
+            "Scanning for mobdev2 devices via Bonjour..."
+        ))?;
+        let services = ios_core::browse_mobdev2(std::time::Duration::from_secs(10)).await?;
+        services
+            .into_iter()
+            .find_map(|svc| {
+                svc.addresses
+                    .iter()
+                    .find(|a| a.parse::<std::net::Ipv4Addr>().is_ok())
+                    .cloned()
+                    .or_else(|| svc.addresses.into_iter().next())
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("no mobdev2 devices found via Bonjour; pass --host <IP>")
+            })?
+    };
+
+    let host_name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "ios-rs-host".to_string());
+    let system_buid = match ios_core::MuxClient::connect().await {
+        Ok(mut mux) => mux
+            .read_buid()
+            .await
+            .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string().to_uppercase()),
+        Err(_) => uuid::Uuid::new_v4().to_string().to_uppercase(),
+    };
+
+    crate::output::write_error_line(format_args!(
+        "Connecting to lockdown at {}...",
+        ios_core::redaction::diagnostic_id(&resolved_host)
+    ))?;
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::net::TcpStream::connect((resolved_host.as_str(), ios_core::LOCKDOWN_PORT)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out connecting to lockdown port"))??;
+
+    let record = match pin {
+        Some(pin) => ios_core::pair_cu(&mut stream, &system_buid, &host_name, &pin).await?,
+        None => {
+            ios_core::pair_cu_with_pin_provider(&mut stream, &system_buid, &host_name, || {
+                use std::io::Write;
+                let mut stderr = std::io::stderr();
+                write!(stderr, "Enter PIN displayed on device: ")
+                    .map_err(ios_core::LockdownError::Io)?;
+                stderr.flush().map_err(ios_core::LockdownError::Io)?;
+                let mut line = String::new();
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .map_err(ios_core::LockdownError::Io)?;
+                Ok(line.trim().to_string())
+            })
+            .await?
+        }
+    };
+
+    let udid = record
+        .udid
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("PairCU response did not include a device UDID"))?;
+    let path = default_pair_record_path(&udid);
+    ios_core::save_lockdown_pair_record(&record, &path)?;
+
+    if json {
+        crate::output::outln!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "success": true,
+                "udid": udid,
+                "host_id": record.host_id,
+                "system_buid": record.system_buid,
+                "pair_record_path": path.display().to_string(),
+                "has_escrow_bag": record.escrow_bag.is_some(),
+            }))?
+        );
+    } else {
+        crate::output::outln!("Wireless PairCU successful!");
+        crate::output::outln!("  UDID: {udid}");
+        crate::output::outln!("  HostID: {}", record.host_id);
+        crate::output::outln!("  Pair record: {}", path.display());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -727,6 +908,33 @@ mod tests {
     fn parses_lockdown_info_subcommand() {
         let cmd = TestCli::parse_from(["lockdown", "info"]);
         assert!(matches!(cmd.command, LockdownSub::Info));
+    }
+
+    #[test]
+    fn parses_lockdown_pair_and_pair_wireless_subcommands() {
+        let pair = TestCli::parse_from(["lockdown", "pair"]);
+        assert!(matches!(pair.command, LockdownSub::Pair));
+        assert!(LockdownCmd { sub: pair.command }.needs_default_udid());
+
+        let wireless = TestCli::parse_from([
+            "lockdown",
+            "pair-wireless",
+            "--pin",
+            "123456",
+            "--host",
+            "192.168.1.50",
+        ]);
+        match wireless.command {
+            LockdownSub::PairWireless { ref pin, ref host } => {
+                assert_eq!(pin.as_deref(), Some("123456"));
+                assert_eq!(host.as_deref(), Some("192.168.1.50"));
+            }
+            other => panic!("expected pair-wireless, got {other:?}"),
+        }
+        assert!(!LockdownCmd {
+            sub: wireless.command
+        }
+        .needs_default_udid());
     }
 
     #[test]

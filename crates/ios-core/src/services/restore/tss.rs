@@ -17,8 +17,418 @@ mod batch_contract_tests;
 mod native_source_contract_tests;
 
 const TSS_URL: &str = "https://gs.apple.com/TSS/controller?action=2";
+/// Upstream libauthinstall version string copied into `@VersionInfo`.
+pub const TSS_CLIENT_VERSION_STRING: &str = "libauthinstall-1104.0.9";
 const MAX_TSS_RESPONSE: usize = 16 * 1024 * 1024;
 const MAX_TSS_REQUEST: usize = 4 * 1024 * 1024;
+
+/// Build identity properties Apple's host copies into an AP ticket request
+/// whenever the identity carries them (`_AMAuthInstallBundlePopulateManifestProperties`).
+pub const AP_MANIFEST_PROPERTIES: &[&str] = &[
+    "Ap,CurrentOSSecurityVersion",
+    "Ap,EnableGroundhog",
+    "Ap,EngineeringUseOnlyUnit",
+    "Ap,EphemeralDataMode",
+    "Ap,InternalUseOnlySW",
+    "Ap,InternalUseOnlyUnit",
+    "Ap,MinimumOSSecurityVersion",
+    "Ap,RestoreSecurityOverrides0",
+    "Ap,RestoreSecurityOverrides1",
+    "Ap,RestoreSecurityOverrides2",
+    "Ap,RestoreSecurityOverrides3",
+    "Ap,SoftwareUpdateDeviceID",
+    "Ap,UniqueTagList",
+    "x86,OSLongVersion",
+];
+
+const AP_IMG4_COPY_KEYS: &[&str] = &[
+    "Ap,OSEnvironment",
+    "Ap,OSLongVersion",
+    "Ap,SDKPlatform",
+    "PearlCertificationRootPub",
+    "NeRDEpoch",
+    "ApSikaFuse",
+    "Ap,SikaFuse",
+    "Ap,OSReleaseType",
+    "Ap,ProductType",
+    "Ap,Target",
+    "Ap,TargetType",
+    "AllowNeRDBoot",
+    "Ap,ProductMarketingVersion",
+    "Ap,Timestamp",
+    "UniqueBuildID",
+];
+
+const AP_SKIPPED_MANIFEST_KEYS: &[&str] = &[
+    "BasebandFirmware",
+    "SE,UpdatePayload",
+    "BaseSystem",
+    "Diags",
+    "Ap,ExclaveOS",
+];
+
+/// Device and signing options used to construct a full AP IMG4 TSS request.
+#[derive(Clone)]
+pub struct ApTssParams {
+    pub ecid: u64,
+    pub board_id: Option<u64>,
+    pub chip_id: Option<u64>,
+    pub security_domain: Option<u64>,
+    pub ap_nonce: Option<Vec<u8>>,
+    pub sep_nonce: Option<Vec<u8>>,
+    pub production_mode: bool,
+    pub security_mode: bool,
+    pub supports_img4: bool,
+    pub uid_mode: Option<bool>,
+    pub os_environment: Option<plist::Value>,
+    pub request_bb_ticket: bool,
+    pub only_fw_components: bool,
+    pub demotion_policy: Option<plist::Value>,
+    pub in_rom_dfu: Option<bool>,
+    pub host_platform_info: String,
+    pub extra_overrides: plist::Dictionary,
+}
+
+impl Default for ApTssParams {
+    fn default() -> Self {
+        Self {
+            ecid: 0,
+            board_id: None,
+            chip_id: None,
+            security_domain: None,
+            ap_nonce: None,
+            sep_nonce: None,
+            production_mode: true,
+            security_mode: true,
+            supports_img4: true,
+            uid_mode: None,
+            os_environment: None,
+            request_bb_ticket: false,
+            only_fw_components: false,
+            demotion_policy: None,
+            in_rom_dfu: None,
+            host_platform_info: "mac".to_string(),
+            extra_overrides: plist::Dictionary::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ApTssParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApTssParams")
+            .field("ecid", &"<redacted>")
+            .field("board_id", &self.board_id)
+            .field("chip_id", &self.chip_id)
+            .field("security_domain", &self.security_domain)
+            .field("has_ap_nonce", &self.ap_nonce.is_some())
+            .field("has_sep_nonce", &self.sep_nonce.is_some())
+            .field("production_mode", &self.production_mode)
+            .field("security_mode", &self.security_mode)
+            .field("supports_img4", &self.supports_img4)
+            .field("uid_mode", &self.uid_mode)
+            .field("has_os_environment", &self.os_environment.is_some())
+            .field("request_bb_ticket", &self.request_bb_ticket)
+            .field("only_fw_components", &self.only_fw_components)
+            .field("host_platform_info", &self.host_platform_info)
+            .field("extra_override_count", &self.extra_overrides.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Build a full AP TSS signing request dictionary from an IPSW `BuildIdentity`
+/// and device parameters, honoring `Info.RestoreRequestRules`,
+/// `Info.RequestManifestProperties`, and Apple host manifest properties.
+pub fn build_ap_tss_request(
+    identity: &plist::Dictionary,
+    params: &ApTssParams,
+) -> Result<plist::Dictionary, RestoreError> {
+    let manifest = identity
+        .get("Manifest")
+        .and_then(plist::Value::as_dictionary)
+        .ok_or_else(|| {
+            RestoreError::Protocol("BuildIdentity missing Manifest dictionary".into())
+        })?;
+    let info = identity.get("Info").and_then(plist::Value::as_dictionary);
+
+    let board_id = params
+        .board_id
+        .or_else(|| plist_u64(identity, "ApBoardID"))
+        .ok_or_else(|| RestoreError::Protocol("missing ApBoardID for AP TSS request".into()))?;
+    let chip_id = params
+        .chip_id
+        .or_else(|| plist_u64(identity, "ApChipID"))
+        .ok_or_else(|| RestoreError::Protocol("missing ApChipID for AP TSS request".into()))?;
+    let security_domain = params
+        .security_domain
+        .or_else(|| plist_u64(identity, "ApSecurityDomain"));
+
+    let mut request = plist::Dictionary::new();
+    request.insert(
+        "@HostPlatformInfo".into(),
+        plist::Value::String(params.host_platform_info.clone()),
+    );
+    request.insert(
+        "@VersionInfo".into(),
+        plist::Value::String(TSS_CLIENT_VERSION_STRING.into()),
+    );
+    request.insert(
+        "@UUID".into(),
+        plist::Value::String(uuid::Uuid::new_v4().to_string().to_uppercase()),
+    );
+    request.insert("ApBoardID".into(), plist::Value::Integer(board_id.into()));
+    request.insert("ApChipID".into(), plist::Value::Integer(chip_id.into()));
+    request.insert("ApECID".into(), plist::Value::Integer(params.ecid.into()));
+    if let Some(domain) = security_domain {
+        request.insert(
+            "ApSecurityDomain".into(),
+            plist::Value::Integer(domain.into()),
+        );
+    }
+    request.insert(
+        "ApProductionMode".into(),
+        plist::Value::Boolean(params.production_mode),
+    );
+    request.insert(
+        "ApSecurityMode".into(),
+        plist::Value::Boolean(params.security_mode),
+    );
+
+    if let Some(ap_nonce) = params.ap_nonce.as_ref().filter(|n| !n.is_empty()) {
+        request.insert("ApNonce".into(), plist::Value::Data(ap_nonce.clone()));
+    }
+    if let Some(sep_nonce) = params.sep_nonce.as_ref().filter(|n| !n.is_empty()) {
+        request.insert("SepNonce".into(), plist::Value::Data(sep_nonce.clone()));
+    }
+
+    if params.supports_img4 {
+        request.insert("@ApImg4Ticket".into(), plist::Value::Boolean(true));
+    } else {
+        request.insert("@APTicket".into(), plist::Value::Boolean(true));
+    }
+    if params.request_bb_ticket {
+        request.insert("@BBTicket".into(), plist::Value::Boolean(true));
+    }
+
+    for &key in AP_IMG4_COPY_KEYS
+        .iter()
+        .chain(AP_MANIFEST_PROPERTIES.iter())
+    {
+        if let Some(value) = identity.get(key) {
+            let dst_key = if key == "ApSikaFuse" {
+                "Ap,SikaFuse"
+            } else {
+                key
+            };
+            if !request.contains_key(dst_key) {
+                request.insert(dst_key.into(), normalize_hex_int(value));
+            }
+        }
+    }
+    if let Some(os_env) = &params.os_environment {
+        request.insert("Ap,OSEnvironment".into(), os_env.clone());
+    }
+    if request.contains_key("NeRDEpoch") && !request.contains_key("PermitNeRDPivot") {
+        request.insert("PermitNeRDPivot".into(), plist::Value::Data(Vec::new()));
+    }
+    if let Some(uid_mode) = params.uid_mode {
+        request.insert("UID_MODE".into(), plist::Value::Boolean(uid_mode));
+    }
+    if info
+        .and_then(|d| d.get("RequiresUIDMode"))
+        .and_then(plist::Value::as_boolean)
+        == Some(true)
+    {
+        request.insert("UID_MODE".into(), plist::Value::Boolean(false));
+        request.insert("Ap,SikaFuse".into(), plist::Value::Integer(0u64.into()));
+    }
+
+    for (key, raw_entry) in manifest {
+        if AP_SKIPPED_MANIFEST_KEYS.contains(&key.as_str()) || key.starts_with("Cryptex1,") {
+            continue;
+        }
+        let Some(entry_dict) = raw_entry.as_dictionary() else {
+            continue;
+        };
+        let Some(entry_info) = entry_dict.get("Info").and_then(plist::Value::as_dictionary) else {
+            continue;
+        };
+        if params.supports_img4 && !entry_info.contains_key("RestoreRequestRules") {
+            continue;
+        }
+        if params.only_fw_components
+            && (entry_dict.get("Trusted").and_then(plist::Value::as_boolean) != Some(true)
+                || !is_fw_payload(entry_info))
+        {
+            continue;
+        }
+        if entry_info.get("IsFTAB").and_then(plist::Value::as_boolean) == Some(true) {
+            continue;
+        }
+
+        let mut tss_entry = entry_dict.clone();
+        tss_entry.remove("Info");
+
+        if let Some(rules) = entry_info
+            .get("RestoreRequestRules")
+            .and_then(plist::Value::as_array)
+        {
+            if !rules.is_empty() {
+                apply_restore_request_rules(&mut tss_entry, params, rules);
+            }
+        }
+
+        if entry_dict.get("Trusted").and_then(plist::Value::as_boolean) == Some(true)
+            && !tss_entry.contains_key("Digest")
+        {
+            tss_entry.insert("Digest".into(), plist::Value::Data(Vec::new()));
+        }
+
+        request.insert(key.clone(), plist::Value::Dictionary(tss_entry));
+    }
+
+    if let Some(info_dict) = info {
+        if let Some(props) = info_dict
+            .get("RequestManifestProperties")
+            .and_then(plist::Value::as_array)
+        {
+            for prop in props {
+                let Some(name) = prop.as_string() else {
+                    continue;
+                };
+                if request.contains_key(name) {
+                    continue;
+                }
+                if let Some(value) = identity.get(name).or_else(|| info_dict.get(name)) {
+                    request.insert(name.into(), normalize_hex_int(value));
+                }
+            }
+        }
+    }
+
+    for (key, value) in &params.extra_overrides {
+        request.insert(key.clone(), value.clone());
+    }
+
+    Ok(request)
+}
+
+fn is_fw_payload(info: &plist::Dictionary) -> bool {
+    const FLAGS: &[&str] = &[
+        "IsFirmwarePayload",
+        "IsSecondaryFirmwarePayload",
+        "IsFUDFirmware",
+        "IsLoadedByiBoot",
+        "IsEarlyAccessFirmware",
+        "IsiBootEANFirmware",
+        "IsiBootNonEssentialFirmware",
+    ];
+    FLAGS
+        .iter()
+        .any(|flag| info.get(flag).and_then(plist::Value::as_boolean) == Some(true))
+}
+
+fn apply_restore_request_rules(
+    tss_entry: &mut plist::Dictionary,
+    params: &ApTssParams,
+    rules: &[plist::Value],
+) {
+    for rule in rules {
+        let Some(rule_dict) = rule.as_dictionary() else {
+            continue;
+        };
+        let Some(conditions) = rule_dict
+            .get("Conditions")
+            .and_then(plist::Value::as_dictionary)
+        else {
+            continue;
+        };
+        let Some(actions) = rule_dict
+            .get("Actions")
+            .and_then(plist::Value::as_dictionary)
+        else {
+            continue;
+        };
+
+        let mut fulfilled = true;
+        for (cond_key, expected) in conditions {
+            let actual = match cond_key.as_str() {
+                "ApRawProductionMode" | "ApCurrentProductionMode" => {
+                    Some(plist::Value::Boolean(params.production_mode))
+                }
+                "ApRawSecurityMode" => Some(plist::Value::Boolean(params.security_mode)),
+                "ApRequiresImage4" => Some(plist::Value::Boolean(params.supports_img4)),
+                "ApDemotionPolicyOverride" => params.demotion_policy.clone(),
+                "ApInRomDFU" => params.in_rom_dfu.map(plist::Value::Boolean),
+                _ => None,
+            };
+            let matches = match actual {
+                Some(ref value) => plist_rule_value_eq(value, expected),
+                None => false,
+            };
+            if !matches {
+                fulfilled = false;
+                break;
+            }
+        }
+        if !fulfilled {
+            continue;
+        }
+        for (action_key, action_value) in actions {
+            if let plist::Value::Integer(num) = action_value {
+                if num.as_unsigned() == Some(255) {
+                    continue;
+                }
+            }
+            tss_entry.insert(action_key.clone(), action_value.clone());
+        }
+    }
+}
+
+fn plist_rule_value_eq(actual: &plist::Value, expected: &plist::Value) -> bool {
+    match (actual, expected) {
+        (plist::Value::Boolean(a), plist::Value::Boolean(b)) => a == b,
+        (plist::Value::Boolean(a), plist::Value::Integer(b)) => {
+            b.as_unsigned().map(|v| v != 0) == Some(*a)
+        }
+        (plist::Value::Integer(a), plist::Value::Boolean(b)) => {
+            a.as_unsigned().map(|v| v != 0) == Some(*b)
+        }
+        _ => actual == expected,
+    }
+}
+
+fn plist_u64(dict: &plist::Dictionary, key: &str) -> Option<u64> {
+    match dict.get(key)? {
+        plist::Value::Integer(value) => value.as_unsigned(),
+        plist::Value::String(value) => {
+            let value = value.trim();
+            if let Some(hex) = value
+                .strip_prefix("0x")
+                .or_else(|| value.strip_prefix("0X"))
+            {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                value.parse().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn normalize_hex_int(value: &plist::Value) -> plist::Value {
+    if let Some(s) = value.as_string() {
+        let trimmed = s.trim();
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            if let Ok(parsed) = u64::from_str_radix(hex, 16) {
+                return plist::Value::Integer(parsed.into());
+            }
+        }
+    }
+    value.clone()
+}
 
 /// One updater's complete signing request and expected ticket.
 #[derive(Clone)]
@@ -333,6 +743,22 @@ fn store_ticket(
     } else {
         false
     }
+}
+
+/// POST one signing request to Apple's TSS with bounded time and response size.
+pub async fn send_tss_request(
+    request: &plist::Dictionary,
+) -> Result<plist::Dictionary, RestoreError> {
+    sign_tss_request(request).await
+}
+
+/// POST one signing request to a specified TSS endpoint with bounded time and response size.
+pub async fn send_tss_request_with_client(
+    client: &reqwest::Client,
+    url: &str,
+    request: &plist::Dictionary,
+) -> Result<plist::Dictionary, RestoreError> {
+    sign_tss_request_with_client(client, url, request).await
 }
 
 /// POST one signing request to Apple's TSS with bounded time and response size.
@@ -693,5 +1119,276 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("exceeds 4 MiB"));
+    }
+
+    fn rule(
+        conditions: Vec<(&str, plist::Value)>,
+        actions: Vec<(&str, plist::Value)>,
+    ) -> plist::Value {
+        plist::Value::Dictionary(plist::Dictionary::from_iter([
+            (
+                "Conditions".to_string(),
+                plist::Value::Dictionary(
+                    conditions
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v))
+                        .collect(),
+                ),
+            ),
+            (
+                "Actions".to_string(),
+                plist::Value::Dictionary(
+                    actions
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v))
+                        .collect(),
+                ),
+            ),
+        ]))
+    }
+
+    #[test]
+    fn build_ap_tss_request_honors_rules_filtering_and_manifest_properties() {
+        let manifest = plist::Dictionary::from_iter([
+            (
+                "iBoot".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([
+                    ("Trusted".to_string(), plist::Value::Boolean(true)),
+                    (
+                        "Info".to_string(),
+                        plist::Value::Dictionary(plist::Dictionary::from_iter([
+                            ("IsFirmwarePayload".to_string(), plist::Value::Boolean(true)),
+                            (
+                                "RestoreRequestRules".to_string(),
+                                plist::Value::Array(vec![
+                                    rule(
+                                        vec![
+                                            ("ApRawProductionMode", plist::Value::Boolean(true)),
+                                            ("ApRawSecurityMode", plist::Value::Boolean(true)),
+                                        ],
+                                        vec![
+                                            ("EPRO", plist::Value::Boolean(true)),
+                                            ("ESEC", plist::Value::Boolean(true)),
+                                            ("Skip255", plist::Value::Integer(255u64.into())),
+                                        ],
+                                    ),
+                                    rule(
+                                        vec![("ApRawProductionMode", plist::Value::Boolean(false))],
+                                        vec![("EPRO", plist::Value::Boolean(false))],
+                                    ),
+                                ]),
+                            ),
+                        ])),
+                    ),
+                ])),
+            ),
+            (
+                "BasebandFirmware".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                    "Info".to_string(),
+                    plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                        "RestoreRequestRules".to_string(),
+                        plist::Value::Array(vec![]),
+                    )])),
+                )])),
+            ),
+            (
+                "Cryptex1,AppOS".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                    "Info".to_string(),
+                    plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                        "RestoreRequestRules".to_string(),
+                        plist::Value::Array(vec![]),
+                    )])),
+                )])),
+            ),
+            (
+                "NoRulesImg4".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                    "Info".to_string(),
+                    plist::Value::Dictionary(plist::Dictionary::new()),
+                )])),
+            ),
+            (
+                "FtabBlob".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                    "Info".to_string(),
+                    plist::Value::Dictionary(plist::Dictionary::from_iter([
+                        ("IsFTAB".to_string(), plist::Value::Boolean(true)),
+                        (
+                            "RestoreRequestRules".to_string(),
+                            plist::Value::Array(vec![]),
+                        ),
+                    ])),
+                )])),
+            ),
+        ]);
+
+        let identity = plist::Dictionary::from_iter([
+            ("ApBoardID".to_string(), plist::Value::String("0x0c".into())),
+            (
+                "ApChipID".to_string(),
+                plist::Value::String("0x8110".into()),
+            ),
+            (
+                "ApSecurityDomain".to_string(),
+                plist::Value::Integer(1u64.into()),
+            ),
+            (
+                "Ap,OSEnvironment".to_string(),
+                plist::Value::Integer(6u64.into()),
+            ),
+            (
+                "Ap,CurrentOSSecurityVersion".to_string(),
+                plist::Value::String("17.5.1".into()),
+            ),
+            ("Ap,CustomFlag".to_string(), plist::Value::Boolean(true)),
+            ("NeRDEpoch".to_string(), plist::Value::Integer(2u64.into())),
+            (
+                "Info".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([
+                    (
+                        "RequestManifestProperties".to_string(),
+                        plist::Value::Array(vec![
+                            plist::Value::String("Ap,CustomFlag".into()),
+                            plist::Value::String("Ap,InfoOnlyProp".into()),
+                            plist::Value::String("Ap,MissingProp".into()),
+                        ]),
+                    ),
+                    (
+                        "Ap,InfoOnlyProp".to_string(),
+                        plist::Value::String("from-info".into()),
+                    ),
+                ])),
+            ),
+            ("Manifest".to_string(), plist::Value::Dictionary(manifest)),
+        ]);
+
+        let params = ApTssParams {
+            ecid: 0x1234_5678,
+            ap_nonce: Some(vec![0xaa, 0xbb]),
+            sep_nonce: Some(vec![0xcc, 0xdd]),
+            production_mode: true,
+            security_mode: true,
+            supports_img4: true,
+            uid_mode: Some(false),
+            request_bb_ticket: false,
+            ..ApTssParams::default()
+        };
+        let debug = format!("{params:?}");
+        assert!(!debug.contains("305419896"));
+        assert!(!debug.contains("12345678"));
+        assert!(!debug.contains("aabb"));
+
+        let req = build_ap_tss_request(&identity, &params).unwrap();
+        assert_eq!(req["@ApImg4Ticket"], plist::Value::Boolean(true));
+        assert!(!req.contains_key("@BBTicket"));
+        assert_eq!(req["@HostPlatformInfo"], plist::Value::String("mac".into()));
+        assert_eq!(
+            req["@VersionInfo"],
+            plist::Value::String(TSS_CLIENT_VERSION_STRING.into())
+        );
+        assert!(req.contains_key("@UUID"));
+        assert_eq!(req["ApBoardID"], plist::Value::Integer(0x0cu64.into()));
+        assert_eq!(req["ApChipID"], plist::Value::Integer(0x8110u64.into()));
+        assert_eq!(req["ApECID"], plist::Value::Integer(0x1234_5678u64.into()));
+        assert_eq!(req["ApSecurityDomain"], plist::Value::Integer(1u64.into()));
+        assert_eq!(req["ApNonce"], plist::Value::Data(vec![0xaa, 0xbb]));
+        assert_eq!(req["SepNonce"], plist::Value::Data(vec![0xcc, 0xdd]));
+        assert_eq!(req["ApProductionMode"], plist::Value::Boolean(true));
+        assert_eq!(req["ApSecurityMode"], plist::Value::Boolean(true));
+        assert_eq!(req["UID_MODE"], plist::Value::Boolean(false));
+        assert_eq!(req["Ap,OSEnvironment"], plist::Value::Integer(6u64.into()));
+        assert_eq!(
+            req["Ap,CurrentOSSecurityVersion"],
+            plist::Value::String("17.5.1".into())
+        );
+        assert_eq!(req["Ap,CustomFlag"], plist::Value::Boolean(true));
+        assert_eq!(
+            req["Ap,InfoOnlyProp"],
+            plist::Value::String("from-info".into())
+        );
+        assert!(!req.contains_key("Ap,MissingProp"));
+        assert_eq!(req["PermitNeRDPivot"], plist::Value::Data(Vec::new()));
+
+        assert!(!req.contains_key("BasebandFirmware"));
+        assert!(!req.contains_key("Cryptex1,AppOS"));
+        assert!(!req.contains_key("NoRulesImg4"));
+        assert!(!req.contains_key("FtabBlob"));
+
+        let iboot = req["iBoot"].as_dictionary().unwrap();
+        assert!(!iboot.contains_key("Info"));
+        assert_eq!(iboot["EPRO"], plist::Value::Boolean(true));
+        assert_eq!(iboot["ESEC"], plist::Value::Boolean(true));
+        assert!(!iboot.contains_key("Skip255"));
+        assert_eq!(iboot["Digest"], plist::Value::Data(Vec::new()));
+
+        // Dev rule + optional @BBTicket + RequiresUIDMode override.
+        let mut dev_identity = identity.clone();
+        dev_identity
+            .get_mut("Info")
+            .and_then(plist::Value::as_dictionary_mut)
+            .unwrap()
+            .insert("RequiresUIDMode".into(), plist::Value::Boolean(true));
+        let dev_params = ApTssParams {
+            ecid: 42,
+            production_mode: false,
+            security_mode: false,
+            uid_mode: Some(true),
+            request_bb_ticket: true,
+            ..ApTssParams::default()
+        };
+        let dev_req = build_ap_tss_request(&dev_identity, &dev_params).unwrap();
+        assert_eq!(dev_req["@BBTicket"], plist::Value::Boolean(true));
+        assert_eq!(dev_req["UID_MODE"], plist::Value::Boolean(false));
+        assert_eq!(dev_req["Ap,SikaFuse"], plist::Value::Integer(0u64.into()));
+        assert_eq!(
+            dev_req["iBoot"].as_dictionary().unwrap()["EPRO"],
+            plist::Value::Boolean(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn send_tss_request_with_client_roundtrips_ap_ticket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 4096];
+            let count = stream.read(&mut request).await.unwrap();
+            let text = std::str::from_utf8(&request[..count]).unwrap();
+            assert!(text.starts_with("POST /TSS/controller?action=2 HTTP/1.1"));
+            let mut body = b"STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING=".to_vec();
+            plist::to_writer_xml(
+                &mut body,
+                &plist::Dictionary::from_iter([(
+                    "ApImg4Ticket",
+                    plist::Value::Data(vec![0xde, 0xad, 0xbe, 0xef]),
+                )]),
+            )
+            .unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let response = send_tss_request_with_client(
+            &client,
+            &format!("http://{address}/TSS/controller?action=2"),
+            &plist::Dictionary::from_iter([("@ApImg4Ticket", plist::Value::Boolean(true))]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response["ApImg4Ticket"].as_data(),
+            Some(&[0xde, 0xad, 0xbe, 0xef][..])
+        );
+        server.await.unwrap();
     }
 }

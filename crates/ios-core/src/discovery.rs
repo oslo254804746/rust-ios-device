@@ -199,6 +199,9 @@ impl std::fmt::Debug for BonjourService {
 }
 
 #[cfg(feature = "mdns")]
+pub const REMOTEPAIRING_MANUAL_PAIRING_SERVICE: &str = "_remotepairing-manual-pairing._tcp.local.";
+
+#[cfg(feature = "mdns")]
 pub async fn browse_mobdev2(timeout: Duration) -> Result<Vec<BonjourService>, CoreError> {
     browse_bonjour_service("_apple-mobdev2._tcp.local.", timeout).await
 }
@@ -206,6 +209,100 @@ pub async fn browse_mobdev2(timeout: Duration) -> Result<Vec<BonjourService>, Co
 #[cfg(feature = "mdns")]
 pub async fn browse_remotepairing(timeout: Duration) -> Result<Vec<BonjourService>, CoreError> {
     browse_bonjour_service("_remotepairing._tcp.local.", timeout).await
+}
+
+/// Browse `_remotepairing-manual-pairing._tcp.local.` (Apple TV / Vision Pro manual
+/// pairing), deduplicate by identifier, and order routable IP addresses before link-local.
+#[cfg(feature = "mdns")]
+pub async fn browse_remotepairing_manual(
+    timeout: Duration,
+) -> Result<Vec<BonjourService>, CoreError> {
+    let services = browse_bonjour_service(REMOTEPAIRING_MANUAL_PAIRING_SERVICE, timeout).await?;
+    Ok(dedupe_and_sort_manual_pairing_services(services))
+}
+
+#[cfg(feature = "mdns")]
+fn manual_pairing_identifier(service: &BonjourService) -> &str {
+    service
+        .properties
+        .get("identifier")
+        .or_else(|| service.properties.get("UniqueDeviceID"))
+        .map(String::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or(service.instance.as_str())
+}
+
+#[cfg(feature = "mdns")]
+fn is_link_local_ipv6_str(addr: &str) -> bool {
+    let lower = addr.to_ascii_lowercase();
+    if lower.starts_with("fe80:") {
+        return true;
+    }
+    let ip_part = addr.split('%').next().unwrap_or(addr);
+    if let Ok(v6) = ip_part.parse::<std::net::Ipv6Addr>() {
+        let seg0 = v6.segments()[0];
+        return (seg0 & 0xffc0) == 0xfe80;
+    }
+    false
+}
+
+#[cfg(feature = "mdns")]
+fn manual_pairing_address_priority(addr: &str) -> u8 {
+    if let Ok(v4) = addr.parse::<std::net::Ipv4Addr>() {
+        return if v4.is_link_local() { 2 } else { 0 };
+    }
+    if addr.contains('%') || is_link_local_ipv6_str(addr) {
+        return 3;
+    }
+    if addr.parse::<std::net::Ipv6Addr>().is_ok() {
+        return 1;
+    }
+    4
+}
+
+/// Deduplicate manual-pairing Bonjour services by identifier and sort each
+/// service's addresses so routable IPs precede link-local `fe80::` entries.
+#[cfg(feature = "mdns")]
+pub fn dedupe_and_sort_manual_pairing_services(
+    services: Vec<BonjourService>,
+) -> Vec<BonjourService> {
+    let mut by_id = HashMap::<String, BonjourService>::new();
+    for mut service in services {
+        let key = manual_pairing_identifier(&service).to_string();
+        if let Some(existing) = by_id.get_mut(&key) {
+            for addr in service.addresses.drain(..) {
+                if existing.addresses.len() < 16 && !existing.addresses.contains(&addr) {
+                    existing.addresses.push(addr);
+                }
+            }
+            if service.port != 0 {
+                existing.port = service.port;
+            }
+            for (k, v) in service.properties {
+                existing.properties.entry(k).or_insert(v);
+            }
+        } else {
+            by_id.insert(key, service);
+        }
+    }
+
+    let mut deduped: Vec<BonjourService> = by_id
+        .into_values()
+        .map(|mut service| {
+            let mut seen = std::collections::HashSet::new();
+            service.addresses.retain(|addr| seen.insert(addr.clone()));
+            service
+                .addresses
+                .sort_by_key(|addr| (manual_pairing_address_priority(addr), addr.clone()));
+            service
+        })
+        .collect();
+    deduped.sort_by(|a, b| {
+        manual_pairing_identifier(a)
+            .cmp(manual_pairing_identifier(b))
+            .then_with(|| a.instance.cmp(&b.instance))
+    });
+    deduped
 }
 
 pub fn mobdev2_wifi_mac(instance: &str) -> Option<&str> {
@@ -527,5 +624,64 @@ mod tests {
     #[test]
     fn rejects_non_mobdev2_instance_without_wifi_mac() {
         assert!(mobdev2_wifi_mac("_apple-mobdev2._tcp.local.").is_none());
+    }
+
+    #[cfg(feature = "mdns")]
+    #[test]
+    fn manual_pairing_dedupes_by_identifier_and_sorts_routable_before_link_local() {
+        let services = vec![
+            BonjourService {
+                instance: "DeviceA._remotepairing-manual-pairing._tcp.local.".into(),
+                port: 49152,
+                addresses: vec!["fe80::1%en0".into(), "169.254.1.2".into(), "fd00::5".into()],
+                properties: HashMap::from([
+                    ("identifier".into(), "ID-1".into()),
+                    ("name".into(), "Living Room Apple TV".into()),
+                ]),
+            },
+            BonjourService {
+                instance: "DeviceA-dup._remotepairing-manual-pairing._tcp.local.".into(),
+                port: 49153,
+                addresses: vec![
+                    "fe80::1%en0".into(),
+                    "192.168.1.42".into(),
+                    "fe80::2".into(),
+                ],
+                properties: HashMap::from([("identifier".into(), "ID-1".into())]),
+            },
+            BonjourService {
+                instance: "DeviceB._remotepairing-manual-pairing._tcp.local.".into(),
+                port: 49152,
+                addresses: vec!["fe80::9".into(), "2001:db8::9".into()],
+                properties: HashMap::from([("identifier".into(), "ID-2".into())]),
+            },
+        ];
+
+        let out = dedupe_and_sort_manual_pairing_services(services);
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[0].properties.get("identifier").map(String::as_str),
+            Some("ID-1")
+        );
+        assert_eq!(out[0].port, 49153);
+        assert_eq!(
+            out[0].addresses,
+            vec![
+                "192.168.1.42",
+                "fd00::5",
+                "169.254.1.2",
+                "fe80::1%en0",
+                "fe80::2",
+            ]
+        );
+        assert_eq!(
+            out[0].properties.get("name").map(String::as_str),
+            Some("Living Room Apple TV")
+        );
+        assert_eq!(
+            out[1].properties.get("identifier").map(String::as_str),
+            Some("ID-2")
+        );
+        assert_eq!(out[1].addresses, vec!["2001:db8::9", "fe80::9"]);
     }
 }

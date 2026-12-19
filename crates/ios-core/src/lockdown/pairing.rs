@@ -130,19 +130,27 @@ struct SrpVerifier {
 }
 
 impl SrpSession {
-    /// Initialize SRP session from the device's salt and public key.
+    /// Initialize SRP session from the device's salt and public key using the
+    /// default `"000000"` PIN used by trust-dialog manual pairing.
     pub fn new(salt: &[u8], device_public: &[u8]) -> Result<Self, PairingError> {
-        // Custom password derivation: SHA512(salt || SHA512("Pair-Setup:000000"))
-        let inner = {
+        Self::with_pin("000000", salt, device_public)
+    }
+
+    /// Initialize SRP session from the device's salt, public key, and an explicit
+    /// PIN (such as the PIN displayed on Apple TV or Vision Pro).
+    pub fn with_pin(pin: &str, salt: &[u8], device_public: &[u8]) -> Result<Self, PairingError> {
+        // Custom password derivation: SHA512(salt || SHA512("Pair-Setup:<PIN>"))
+        let inner = Zeroizing::new({
             let mut h = Sha512::new();
-            h.update(b"Pair-Setup:000000");
+            h.update(b"Pair-Setup:");
+            h.update(pin.as_bytes());
             h.finalize()
-        };
+        });
         // x is the SRP password equivalent — as sensitive as the session key.
         let x_hash = Zeroizing::new({
             let mut h = Sha512::new();
             h.update(salt);
-            h.update(inner);
+            h.update(inner.as_slice());
             h.finalize().to_vec()
         });
 
@@ -771,6 +779,108 @@ mod tests {
         assert_eq!(derived, derive_cipher_keys(&[0x42u8; 64]).unwrap());
         assert!(session.verify_server_proof(&[0x03; 64]));
         assert!(!session.verify_server_proof(b"wrong length"));
+    }
+
+    #[test]
+    fn test_srp_with_pin_matches_server_proof_for_custom_pin_only() {
+        use num_bigint::BigUint;
+        use num_traits::One;
+
+        let n_hex = concat!(
+            "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1",
+            "29024E088A67CC74020BBEA63B139B22514A08798E3404DD",
+            "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245",
+            "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED",
+            "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D",
+            "C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F",
+            "83655D23DCA3AD961C62F356208552BB9ED529077096966D",
+            "670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B",
+            "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9",
+            "DE2BCBF6955817183995497CEA956AE515D2261898FA0510",
+            "15728E5A8AAAC42DAD33170D04507A33A85521ABDF1CBA64",
+            "ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7",
+            "ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6B",
+            "F12FFA06D98A0864D87602733EC86A64521F2B18177B200C",
+            "BBE117577A615D6C770988C0BAD946E208E24FA074E5AB31",
+            "43DB5BFCE0FD108E4B82D120A93AD2CAFFFFFFFFFFFFFFFF"
+        );
+        let g = BigUint::from(5u32);
+        let n = BigUint::parse_bytes(n_hex.as_bytes(), 16).unwrap();
+        let n_bytes = n.to_bytes_be();
+        let n_len = n_bytes.len();
+        let mut g_bytes = vec![0u8; n_len];
+        g_bytes[n_len - 1] = 5;
+        let k = BigUint::from_bytes_be(
+            &Sha512::new()
+                .chain_update(&n_bytes)
+                .chain_update(&g_bytes)
+                .finalize(),
+        );
+
+        let salt = b"0123456789abcdef";
+        let pin = "482913";
+        let inner = Sha512::new()
+            .chain_update(format!("Pair-Setup:{pin}").as_bytes())
+            .finalize();
+        let x = BigUint::from_bytes_be(
+            &Sha512::new()
+                .chain_update(salt)
+                .chain_update(inner)
+                .finalize(),
+        );
+        let v = g.modpow(&x, &n);
+        let kv = (&k * &v) % &n;
+        let b = BigUint::from(7u32);
+        let gb = g.modpow(&b, &n);
+        let big_b = if &kv + &gb < n {
+            &kv + &gb
+        } else {
+            &kv + &gb - &n
+        };
+        let b_bytes = big_b.to_bytes_be();
+
+        // Ensure B >= kv for this synthetic server vector; adjust b if wrapped.
+        let (b, b_bytes) = if big_b >= kv {
+            (b, b_bytes)
+        } else {
+            let b = BigUint::one();
+            let gb = g.modpow(&b, &n);
+            let big_b = &kv + &gb;
+            (b, big_b.to_bytes_be())
+        };
+
+        let client = SrpSession::with_pin(pin, salt, &b_bytes).unwrap();
+        let big_a = BigUint::from_bytes_be(&client.client_public);
+        let mut a_padded = vec![0u8; n_len.saturating_sub(client.client_public.len())];
+        a_padded.extend_from_slice(&client.client_public);
+        let mut b_padded = vec![0u8; n_len.saturating_sub(b_bytes.len())];
+        b_padded.extend_from_slice(&b_bytes);
+        let u = BigUint::from_bytes_be(
+            &Sha512::new()
+                .chain_update(&a_padded)
+                .chain_update(&b_padded)
+                .finalize(),
+        );
+        let s = (&big_a * v.modpow(&u, &n) % &n).modpow(&b, &n);
+        let raw_s = s.to_bytes_be();
+        let mut s_padded = vec![0u8; n_len.saturating_sub(raw_s.len())];
+        s_padded.extend_from_slice(&raw_s);
+        let server_key = Sha512::new().chain_update(&s_padded).finalize();
+        assert_eq!(client.session_key.as_slice(), server_key.as_slice());
+
+        let m2 = Sha512::new()
+            .chain_update(&client.client_public)
+            .chain_update(&client.client_proof)
+            .chain_update(server_key)
+            .finalize();
+        assert!(client.verify_server_proof(&m2));
+
+        // Wrong PIN (including default "000000") must derive a different session key
+        // or reject B < k*v.
+        if let Ok(wrong) = SrpSession::new(salt, &b_bytes) {
+            assert_ne!(wrong.session_key.as_slice(), server_key.as_slice());
+            assert!(!wrong.verify_server_proof(&m2));
+        }
     }
 
     #[test]

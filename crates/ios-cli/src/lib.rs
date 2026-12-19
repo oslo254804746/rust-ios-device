@@ -52,6 +52,41 @@ struct Cli {
     error_format: output::ErrorFormat,
     #[arg(short = 'v', action = clap::ArgAction::Count, help = "Increase verbosity")]
     verbose: u8,
+    #[arg(
+        long,
+        global = true,
+        conflicts_with_all = ["mobdev2_host", "remotepairing", "remotepairing_host", "rsd"],
+        help = "Connect to a paired device discovered via _apple-mobdev2._tcp mDNS"
+    )]
+    mobdev2: bool,
+    #[arg(
+        long,
+        global = true,
+        conflicts_with_all = ["mobdev2", "remotepairing", "remotepairing_host", "rsd"],
+        help = "Connect directly to a paired device TCP lockdown host[:port]"
+    )]
+    mobdev2_host: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        conflicts_with_all = ["mobdev2", "mobdev2_host", "remotepairing_host", "rsd"],
+        help = "Connect via RemotePairing discovered over mDNS"
+    )]
+    remotepairing: bool,
+    #[arg(
+        long,
+        global = true,
+        conflicts_with_all = ["mobdev2", "mobdev2_host", "remotepairing", "rsd"],
+        help = "Connect directly to a RemotePairing host[:port] without mDNS"
+    )]
+    remotepairing_host: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        conflicts_with_all = ["mobdev2", "mobdev2_host", "remotepairing", "remotepairing_host"],
+        help = "Connect directly to an existing RSD endpoint (HOST:PORT, [IPV6]:PORT, or \"HOST PORT\")"
+    )]
+    rsd: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -272,6 +307,8 @@ fn command_needs_default_udid(command: &Commands) -> bool {
         // Discovery participates in these commands' setup budget and signal.
         Commands::Notify(_) | Commands::Companion(_) => false,
         Commands::Runtest(_) | Commands::Runxctest(_) | Commands::Runwda(_) => false,
+        Commands::Forward(_) => false,
+        Commands::Lockdown(command) => command.needs_default_udid(),
         Commands::Pair(command) => command.needs_default_udid(),
         Commands::Prepare(command) => command.needs_default_udid(),
         Commands::Wda(command) => command.needs_default_udid(),
@@ -292,6 +329,10 @@ fn default_udid_from_devices(devices: &[ios_core::DeviceInfo]) -> Option<String>
 async fn resolve_cli_udid(udid: Option<String>, command: &Commands) -> Result<Option<String>> {
     if udid.is_some() || !command_needs_default_udid(command) {
         return Ok(udid);
+    }
+
+    if let Some(resolved) = cmd::connect::resolve_override_udid(None).await? {
+        return Ok(Some(resolved));
     }
 
     let devices =
@@ -379,6 +420,19 @@ pub async fn run_cli() -> ExitCode {
     logging::init(level);
 
     let result = async {
+        let rsd = cli
+            .rsd
+            .as_deref()
+            .map(cmd::connect::parse_rsd_endpoint)
+            .transpose()
+            .map_err(|error| output::input_message("invalid --rsd endpoint", error.to_string()))?;
+        cmd::connect::set_cli_connection_overrides(cmd::connect::CliConnectionOverrides {
+            mobdev2: cli.mobdev2,
+            mobdev2_host: cli.mobdev2_host,
+            remotepairing: cli.remotepairing,
+            remotepairing_host: cli.remotepairing_host,
+            rsd,
+        });
         if let Commands::Notify(notification) = &cli.command {
             notification.preflight()?;
         }
@@ -1074,6 +1128,49 @@ mod tests {
         let list =
             Cli::try_parse_from(["ios", "tunnel", "list"]).expect("tunnel list should parse");
         assert!(!command_needs_default_udid(&list.command));
+    }
+
+    #[test]
+    fn parses_global_connection_override_flags_and_enforces_mutual_exclusivity() {
+        let rsd = Cli::try_parse_from(["ios", "--rsd", "[::1]:58783", "info"])
+            .expect("--rsd before subcommand should parse");
+        assert_eq!(rsd.rsd.as_deref(), Some("[::1]:58783"));
+
+        let mobdev2 = Cli::try_parse_from(["ios", "info", "--mobdev2-host", "192.0.2.10"])
+            .expect("global --mobdev2-host after subcommand should parse");
+        assert_eq!(mobdev2.mobdev2_host.as_deref(), Some("192.0.2.10"));
+
+        let rp = Cli::try_parse_from(["ios", "--remotepairing", "apps", "list"])
+            .expect("--remotepairing should parse");
+        assert!(rp.remotepairing);
+
+        let rp_host =
+            Cli::try_parse_from(["ios", "--remotepairing-host", "192.0.2.20:49152", "info"])
+                .expect("--remotepairing-host should parse");
+        assert_eq!(
+            rp_host.remotepairing_host.as_deref(),
+            Some("192.0.2.20:49152")
+        );
+
+        assert!(Cli::try_parse_from(["ios", "--mobdev2", "--remotepairing", "info"]).is_err());
+        assert!(
+            Cli::try_parse_from(["ios", "--rsd", "127.0.0.1:58783", "--mobdev2", "info"]).is_err()
+        );
+    }
+
+    #[test]
+    fn forward_and_pair_wireless_skip_global_default_udid_resolution() {
+        let forward = Cli::try_parse_from(["ios", "forward", "8100", "8100"])
+            .expect("forward command should parse");
+        assert!(!command_needs_default_udid(&forward.command));
+
+        let pair_wireless = Cli::try_parse_from(["ios", "lockdown", "pair-wireless"])
+            .expect("lockdown pair-wireless should parse");
+        assert!(!command_needs_default_udid(&pair_wireless.command));
+
+        let lockdown_get =
+            Cli::try_parse_from(["ios", "lockdown", "get"]).expect("lockdown get should parse");
+        assert!(command_needs_default_udid(&lockdown_get.command));
     }
 }
 

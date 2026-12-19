@@ -248,19 +248,27 @@ pub(super) async fn establish_direct_tunnel_stream(
     })
 }
 
+fn extract_remote_pairing_identifier(handshake: &serde_json::Value) -> Option<String> {
+    handshake
+        .get("message")
+        .and_then(|value| value.get("plain"))
+        .and_then(|value| value.get("_0"))
+        .and_then(|value| value.get("response"))
+        .and_then(|value| value.get("_1"))
+        .and_then(|value| value.get("handshake"))
+        .and_then(|value| value.get("_0"))
+        .and_then(|value| value.get("peerDeviceInfo"))
+        .and_then(|value| value.get("identifier"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 pub(super) async fn establish_remote_pairing_tunnel_stream(
     remote_identifier: &str,
     host: &str,
     port: u16,
-) -> Result<GuardedTunnelStream<RemotePairingControlChannel>, CoreError> {
-    let loaded = {
-        let id = remote_identifier.to_owned();
-        tokio::task::spawn_blocking(move || load_remote_pairing_credentials(&id))
-            .await
-            .map_err(|error| {
-                super::super::error_context::retain("load remote pairing credentials", error)
-            })?
-    }?;
+) -> Result<(String, GuardedTunnelStream<RemotePairingControlChannel>), CoreError> {
     let mut control = RemotePairingControlChannel::connect(host, port).await?;
     let mut sequence_number = 0u64;
 
@@ -268,7 +276,25 @@ pub(super) async fn establish_remote_pairing_tunnel_stream(
         .send(&build_remote_pairing_handshake_request(sequence_number))
         .await?;
     sequence_number += 1;
-    let _handshake = control.recv().await?;
+    let handshake = control.recv().await?;
+    let effective_identifier = if remote_identifier.is_empty() {
+        extract_remote_pairing_identifier(&handshake).ok_or_else(|| {
+            CoreError::Protocol(
+                "remote pairing handshake response missing peerDeviceInfo.identifier".into(),
+            )
+        })?
+    } else {
+        remote_identifier.to_owned()
+    };
+
+    let loaded = {
+        let id = effective_identifier.clone();
+        tokio::task::spawn_blocking(move || load_remote_pairing_credentials(&id))
+            .await
+            .map_err(|error| {
+                super::super::error_context::retain("load remote pairing credentials", error)
+            })?
+    }?;
 
     let mut our_secret = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut our_secret);
@@ -354,10 +380,13 @@ pub(super) async fn establish_remote_pairing_tunnel_stream(
                 super::super::error_context::psk("connect remote TLS-PSK listener", error)
             })?;
 
-    Ok(GuardedTunnelStream {
-        stream,
-        _guard: control,
-    })
+    Ok((
+        effective_identifier,
+        GuardedTunnelStream {
+            stream,
+            _guard: control,
+        },
+    ))
 }
 
 pub(super) async fn send_pair_verify_failed(

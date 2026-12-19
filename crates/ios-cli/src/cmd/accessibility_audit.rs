@@ -148,7 +148,7 @@ async fn run_audit(udid: &str, types: &[String], json: bool) -> Result<()> {
 }
 
 async fn run_list_items(udid: &str, limit: usize, timeout: u64, json: bool) -> Result<()> {
-    let (_device, stream, version, use_rsd) = connect_accessibility_audit(udid).await?;
+    let (device, stream, version, use_rsd) = connect_accessibility_audit(udid).await?;
     let mut client = if use_rsd {
         AccessibilityAuditClient::new_rsd(stream, version)
     } else {
@@ -194,7 +194,91 @@ async fn run_list_items(udid: &str, limit: usize, timeout: u64, json: bool) -> R
         Ok(())
     })
     .await;
+    let result = match result {
+        Err(error) if is_empty_focus_timeout(&error) => {
+            let locked = probe_device_locked(&device, use_rsd).await;
+            let hint = focus_timeout_hint(locked);
+            let _ = crate::output::write_error_line(format_args!("Hint: {hint}"));
+            Err(error.context(hint))
+        }
+        other => other,
+    };
     finish_inspection(&mut client, result).await
+}
+
+fn is_empty_focus_timeout(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+}
+
+fn focus_timeout_hint(locked: Option<bool>) -> &'static str {
+    match locked {
+        Some(true) => {
+            "device screen appears to be locked; unlock the device, open a foreground app, and retry accessibility-audit list-items"
+        }
+        Some(false) => {
+            "timed out waiting for accessibility focus change; ensure a foreground app is open and VoiceOver/accessibility focus is available"
+        }
+        None => {
+            "timed out waiting for accessibility focus change; the device screen may be locked or VoiceOver/focus unavailable — unlock the device, open a foreground app, and retry"
+        }
+    }
+}
+
+fn parse_lockstate_is_locked(value: &ios_core::XpcValue) -> Option<bool> {
+    let dict = value.as_dict()?;
+    if let Some(ios_core::XpcValue::Bool(locked)) =
+        dict.get("isLocked").or_else(|| dict.get("locked"))
+    {
+        return Some(*locked);
+    }
+    if let Some(ios_core::XpcValue::Bool(required)) = dict.get("passcodeRequired") {
+        return Some(*required);
+    }
+    if let Some(ios_core::XpcValue::String(state)) =
+        dict.get("LockState").or_else(|| dict.get("lockState"))
+    {
+        if state.eq_ignore_ascii_case("locked") {
+            return Some(true);
+        }
+        if state.eq_ignore_ascii_case("unlocked") {
+            return Some(false);
+        }
+    }
+    None
+}
+
+async fn probe_device_locked(device: &ConnectedDevice, use_rsd: bool) -> Option<bool> {
+    let probe = async {
+        if use_rsd {
+            if let Ok(xpc) = device
+                .connect_xpc_service(ios_core::deviceinfo::SERVICE_NAME)
+                .await
+            {
+                let mut info =
+                    ios_core::deviceinfo::DeviceInfoClient::new(xpc, device.info.udid.clone());
+                if let Ok(state) = info.get_lockstate().await {
+                    if let Some(locked) = parse_lockstate_is_locked(&state) {
+                        return Some(locked);
+                    }
+                }
+            }
+        }
+        match device.lockdown_get_value(Some("PasswordProtected")).await {
+            Ok(value) => value.as_boolean(),
+            Err(ios_core::CoreError::Lockdown(err))
+                if err.to_string().contains("PasswordProtected") =>
+            {
+                Some(true)
+            }
+            Err(_) => None,
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), probe)
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn prepare_focus_inspector(
@@ -778,5 +862,55 @@ mod tests {
             caption: Some(format!("caption-{platform_identifier}")),
             spoken_description: None,
         }
+    }
+
+    #[test]
+    fn focus_timeout_hints_and_lockstate_parsing_report_locked_precondition() {
+        use indexmap::IndexMap;
+        use ios_core::XpcValue;
+
+        let locked_hint = super::focus_timeout_hint(Some(true));
+        assert!(locked_hint.contains("locked"));
+        assert!(locked_hint.contains("unlock"));
+
+        let unlocked_hint = super::focus_timeout_hint(Some(false));
+        assert!(unlocked_hint.contains("VoiceOver"));
+
+        let unknown_hint = super::focus_timeout_hint(None);
+        assert!(unknown_hint.contains("locked"));
+        assert!(unknown_hint.contains("VoiceOver"));
+
+        let passcode = XpcValue::Dictionary(IndexMap::from([(
+            "passcodeRequired".to_string(),
+            XpcValue::Bool(true),
+        )]));
+        assert_eq!(super::parse_lockstate_is_locked(&passcode), Some(true));
+
+        let is_locked = XpcValue::Dictionary(IndexMap::from([(
+            "isLocked".to_string(),
+            XpcValue::Bool(false),
+        )]));
+        assert_eq!(super::parse_lockstate_is_locked(&is_locked), Some(false));
+
+        let string_locked = XpcValue::Dictionary(IndexMap::from([(
+            "LockState".to_string(),
+            XpcValue::String("Locked".to_string()),
+        )]));
+        assert_eq!(super::parse_lockstate_is_locked(&string_locked), Some(true));
+
+        let empty = XpcValue::Dictionary(IndexMap::new());
+        assert_eq!(super::parse_lockstate_is_locked(&empty), None);
+
+        let timeout_err: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out").into();
+        assert!(super::is_empty_focus_timeout(&timeout_err));
+        let with_hint = timeout_err.context(locked_hint);
+        assert_eq!(
+            ios_core::classify_error(with_hint.as_ref()),
+            ios_core::ErrorClass::Timeout
+        );
+        let other_err: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").into();
+        assert!(!super::is_empty_focus_timeout(&other_err));
     }
 }

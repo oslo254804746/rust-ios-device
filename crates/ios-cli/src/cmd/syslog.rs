@@ -6,6 +6,8 @@ use tokio_stream::StreamExt;
 
 #[derive(clap::Args)]
 pub struct SyslogCmd {
+    #[command(subcommand)]
+    sub: Option<SyslogSub>,
     #[arg(long, help = "Only show lines containing this string")]
     filter: Option<String>,
     #[arg(
@@ -28,6 +30,44 @@ pub struct SyslogCmd {
     count: Option<u64>,
     #[arg(long, help = "Overall timeout in seconds")]
     timeout: Option<u64>,
+}
+
+#[derive(clap::Subcommand)]
+enum SyslogSub {
+    /// Stream sandbox violation logs and resolve syscall/Mach/MIG IDs to names
+    Sandbox(SandboxArgs),
+}
+
+#[derive(clap::Args)]
+struct SandboxArgs {
+    #[arg(
+        short = 'p',
+        long,
+        alias = "process-name",
+        help = "Only show violations from this process name"
+    )]
+    process: Option<String>,
+    #[arg(long, help = "Only show violations from this PID")]
+    pid: Option<u32>,
+    #[arg(long, help = "Stop after receiving this many matching violations")]
+    count: Option<u64>,
+    #[arg(long, help = "Overall timeout in seconds")]
+    timeout: Option<u64>,
+}
+
+const SANDBOX_SUBSYSTEM: &str = "com.apple.sandbox.reporting";
+const SANDBOX_CATEGORY: &str = "violation";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct SandboxViolation {
+    policy: String,
+    process: String,
+    pid: u32,
+    decision: String,
+    operation: String,
+    argument: Option<String>,
+    duplicates: u64,
+    argument_name: Option<&'static str>,
 }
 
 impl SyslogCmd {
@@ -73,6 +113,10 @@ impl SyslogCmd {
 
     pub async fn run(self, udid: Option<String>, json_output: bool) -> Result<()> {
         let udid = udid.ok_or_else(|| anyhow::anyhow!("--udid required for syslog"))?;
+
+        if let Some(SyslogSub::Sandbox(args)) = self.sub {
+            return run_syslog_sandbox(&udid, args, json_output).await;
+        }
 
         let opts = ios_core::device::ConnectOptions {
             tun_mode: ios_core::TunMode::Userspace,
@@ -136,6 +180,332 @@ impl SyslogCmd {
         }
         Ok(())
     }
+}
+
+async fn run_syslog_sandbox(udid: &str, args: SandboxArgs, json_output: bool) -> Result<()> {
+    let opts = ios_core::device::ConnectOptions {
+        tun_mode: ios_core::TunMode::Userspace,
+        pair_record_path: None,
+        skip_tunnel: true,
+    };
+    let device = ios_core::connect(udid, opts).await?;
+    let stream = device
+        .connect_service(ios_core::ostrace::SERVICE_NAME)
+        .await?;
+    let client = ios_core::ostrace::OsTraceClient::new(stream);
+    let mut trace = client
+        .start_activity(ios_core::ostrace::TraceOptions::default())
+        .await?;
+
+    crate::output::write_error_line(format_args!(
+        "Streaming sandbox violations (Ctrl+C to stop)..."
+    ))?;
+
+    let deadline = args
+        .timeout
+        .map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs));
+    let mut received = 0u64;
+
+    loop {
+        let entry = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    signal = tokio::signal::ctrl_c() => {
+                        signal?;
+                        break;
+                    }
+                    result = tokio::time::timeout(remaining, trace.next_entry()) => match result {
+                        Ok(Ok(Some(entry))) => entry,
+                        Ok(Ok(None)) => break,
+                        Ok(Err(err)) => return Err(err.into()),
+                        Err(_) => break,
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    signal = tokio::signal::ctrl_c() => {
+                        signal?;
+                        break;
+                    }
+                    result = trace.next_entry() => match result {
+                        Ok(Some(entry)) => entry,
+                        Ok(None) => break,
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+        };
+
+        let Some(label) = entry.label.as_ref() else {
+            continue;
+        };
+        if label.subsystem != SANDBOX_SUBSYSTEM || label.category != SANDBOX_CATEGORY {
+            continue;
+        }
+        let Some(violation) = parse_sandbox_violation(&entry.message) else {
+            continue;
+        };
+        if !matches_sandbox_filters(&violation, args.pid, args.process.as_deref()) {
+            continue;
+        }
+        let timestamp = format_trace_timestamp(&entry.timestamp, json_output);
+        let rendered = render_sandbox_violation(&timestamp, &violation, json_output)?;
+        crate::output::write_formatted(format_args!("{rendered}"))?;
+        received += 1;
+        if args.count.is_some_and(|count| received >= count) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn matches_sandbox_filters(
+    violation: &SandboxViolation,
+    pid: Option<u32>,
+    process: Option<&str>,
+) -> bool {
+    if let Some(pid) = pid {
+        if violation.pid != pid {
+            return false;
+        }
+    }
+    if let Some(process) = process {
+        if violation.process != process {
+            return false;
+        }
+    }
+    true
+}
+
+fn format_trace_timestamp(ts: &ios_core::ostrace::TraceTimestamp, iso: bool) -> String {
+    match chrono::DateTime::from_timestamp(ts.seconds as i64, ts.microseconds.saturating_mul(1000))
+    {
+        Some(dt) if iso => dt.naive_utc().format("%Y-%m-%dT%H:%M:%S").to_string(),
+        Some(dt) => dt.naive_utc().format("%Y-%m-%d %H:%M:%S").to_string(),
+        None => format!("{}.{:06}", ts.seconds, ts.microseconds),
+    }
+}
+
+fn parse_sandbox_violation(message: &str) -> Option<SandboxViolation> {
+    let trimmed = message.trim();
+    let (duplicates, rest) = parse_duplicate_prefix(trimmed);
+    let (policy, rest) = rest.split_once(": ")?;
+    let policy = policy.trim();
+    if policy.is_empty() {
+        return None;
+    }
+
+    let (proc_part, after_proc) = rest.split_once(") ")?;
+    let (process, pid_str) = proc_part.rsplit_once('(')?;
+    let pid: u32 = pid_str.parse().ok()?;
+    let process = process.trim();
+    if process.is_empty() {
+        return None;
+    }
+
+    let mut parts = after_proc.split_whitespace();
+    let decision = parts.next()?;
+    if !decision.starts_with("deny") && !decision.starts_with("allow") {
+        return None;
+    }
+    let operation = parts.next()?;
+    let remainder = parts.collect::<Vec<_>>().join(" ");
+    let argument = (!remainder.is_empty()).then_some(remainder);
+    let argument_name = argument
+        .as_deref()
+        .and_then(|arg| resolve_sandbox_operation_arg(operation, arg));
+
+    Some(SandboxViolation {
+        policy: policy.to_string(),
+        process: process.to_string(),
+        pid,
+        decision: decision.to_string(),
+        operation: operation.to_string(),
+        argument,
+        duplicates,
+        argument_name,
+    })
+}
+
+fn parse_duplicate_prefix(input: &str) -> (u64, &str) {
+    if let Some((count_str, rest)) = input.split_once(" duplicate reports for ") {
+        if let Ok(count) = count_str.trim().parse::<u64>() {
+            return (count, rest);
+        }
+    }
+    if let Some((count_str, rest)) = input.split_once(" duplicate report for ") {
+        if let Ok(count) = count_str.trim().parse::<u64>() {
+            return (count, rest);
+        }
+    }
+    (0, input)
+}
+
+fn resolve_sandbox_operation_arg(operation: &str, argument: &str) -> Option<&'static str> {
+    let first_token = argument.split_whitespace().next()?;
+    match operation {
+        "syscall-unix" => lookup_unix_syscall(first_token.parse::<u64>().ok()?),
+        "syscall-mach" => lookup_mach_trap(first_token.parse::<i64>().ok()?.unsigned_abs()),
+        "syscall-mig" => lookup_mig_routine(first_token.parse::<u64>().ok()?),
+        _ => None,
+    }
+}
+
+/// Static lookup of common Darwin/XNU BSD syscall numbers (`bsd/kern/syscalls.master`).
+/// Unknown IDs return `None` so callers keep the raw numeric ID verbatim.
+fn lookup_unix_syscall(id: u64) -> Option<&'static str> {
+    match id {
+        1 => Some("SYS_exit"),
+        2 => Some("SYS_fork"),
+        3 => Some("SYS_read"),
+        4 => Some("SYS_write"),
+        5 => Some("SYS_open"),
+        6 => Some("SYS_close"),
+        7 => Some("SYS_wait4"),
+        9 => Some("SYS_link"),
+        10 => Some("SYS_unlink"),
+        12 => Some("SYS_chdir"),
+        13 => Some("SYS_fchdir"),
+        14 => Some("SYS_mknod"),
+        15 => Some("SYS_chmod"),
+        16 => Some("SYS_chown"),
+        20 => Some("SYS_getpid"),
+        23 => Some("SYS_setuid"),
+        24 => Some("SYS_getuid"),
+        25 => Some("SYS_geteuid"),
+        26 => Some("SYS_ptrace"),
+        33 => Some("SYS_access"),
+        37 => Some("SYS_kill"),
+        41 => Some("SYS_dup"),
+        42 => Some("SYS_pipe"),
+        43 => Some("SYS_getegid"),
+        47 => Some("SYS_getgid"),
+        54 => Some("SYS_ioctl"),
+        59 => Some("SYS_execve"),
+        61 => Some("SYS_chroot"),
+        73 => Some("SYS_munmap"),
+        74 => Some("SYS_mprotect"),
+        90 => Some("SYS_dup2"),
+        92 => Some("SYS_fcntl"),
+        97 => Some("SYS_socket"),
+        98 => Some("SYS_connect"),
+        104 => Some("SYS_bind"),
+        105 => Some("SYS_setsockopt"),
+        106 => Some("SYS_listen"),
+        118 => Some("SYS_getsockopt"),
+        128 => Some("SYS_rename"),
+        133 => Some("SYS_sendto"),
+        136 => Some("SYS_mkdir"),
+        137 => Some("SYS_rmdir"),
+        188 => Some("SYS_stat"),
+        189 => Some("SYS_fstat"),
+        190 => Some("SYS_lstat"),
+        197 => Some("SYS_mmap"),
+        199 => Some("SYS_lseek"),
+        202 => Some("SYS_sysctl"),
+        220 => Some("SYS_getattrlist"),
+        244 => Some("SYS_posix_spawn"),
+        274 => Some("SYS_sysctlbyname"),
+        294 => Some("SYS_shared_region_check_np"),
+        327 => Some("SYS_issetugid"),
+        338 => Some("SYS_stat64"),
+        339 => Some("SYS_fstat64"),
+        340 => Some("SYS_lstat64"),
+        344 => Some("SYS_getdirentries64"),
+        360 => Some("SYS_bsdthread_create"),
+        361 => Some("SYS_bsdthread_terminate"),
+        362 => Some("SYS_kqueue"),
+        363 => Some("SYS_kevent"),
+        366 => Some("SYS_bsdthread_register"),
+        367 => Some("SYS_workq_open"),
+        368 => Some("SYS_workq_kernreturn"),
+        369 => Some("SYS_kevent64"),
+        372 => Some("SYS_thread_selfid"),
+        463 => Some("SYS_openat"),
+        494 => Some("SYS_persona"),
+        522 => Some("SYS_necp_session_open"),
+        530 => Some("SYS_kqueue_workloop_ctl"),
+        _ => None,
+    }
+}
+
+/// Static lookup of common Darwin/XNU Mach trap indices (`osfmk/kern/syscall_sw.c`).
+/// Callers normalize signed trap numbers (e.g. `-45` -> `45`).
+fn lookup_mach_trap(id: u64) -> Option<&'static str> {
+    match id {
+        26 => Some("mach_reply_port"),
+        27 => Some("thread_self_trap"),
+        28 => Some("task_self_trap"),
+        29 => Some("host_self_trap"),
+        30 => Some("kern_invalid"),
+        31 => Some("mach_msg_trap"),
+        32 => Some("mach_msg_overwrite_trap"),
+        33 => Some("semaphore_signal_trap"),
+        34 => Some("semaphore_signal_all_trap"),
+        45 => Some("task_for_pid"),
+        47 => Some("mach_msg2_trap"),
+        _ => None,
+    }
+}
+
+/// Static lookup of verified Darwin/XNU MIG routine IDs reported by Seatbelt.
+fn lookup_mig_routine(id: u64) -> Option<&'static str> {
+    match id {
+        133 => Some("io_service_get_matching_services_bin"),
+        _ => None,
+    }
+}
+
+fn render_sandbox_violation(
+    timestamp: &str,
+    violation: &SandboxViolation,
+    json_output: bool,
+) -> Result<String> {
+    if json_output {
+        let record = serde_json::json!({
+            "timestamp": timestamp,
+            "policy": violation.policy,
+            "process": violation.process,
+            "pid": violation.pid,
+            "decision": violation.decision,
+            "operation": violation.operation,
+            "argument": violation.argument,
+            "duplicates": violation.duplicates,
+            "argument_name": violation.argument_name,
+        });
+        let mut line = serde_json::to_string(&record)?;
+        line.push('\n');
+        return Ok(line);
+    }
+
+    let mut line = format!("{timestamp} ");
+    if violation.duplicates > 0 {
+        let plural = if violation.duplicates > 1 { "s" } else { "" };
+        line.push_str(&format!(
+            "{} duplicate report{plural} for ",
+            violation.duplicates
+        ));
+    }
+    line.push_str(&format!(
+        "{}: {}({}) {} {}",
+        violation.policy, violation.process, violation.pid, violation.decision, violation.operation
+    ));
+    if let Some(arg) = &violation.argument {
+        line.push(' ');
+        line.push_str(arg);
+    }
+    if let Some(name) = violation.argument_name {
+        line.push_str(&format!(" ({name})"));
+    }
+    line.push('\n');
+    Ok(line)
 }
 
 fn render_log_entry(
@@ -588,6 +958,7 @@ mod tests {
     #[test]
     fn pid_filter_matches_only_requested_pid() {
         let cmd = SyslogCmd {
+            sub: None,
             filter: None,
             regex: Vec::new(),
             insensitive_regex: Vec::new(),
@@ -611,6 +982,7 @@ mod tests {
     #[test]
     fn process_filter_matches_os_log_library_annotation() {
         let cmd = SyslogCmd {
+            sub: None,
             filter: None,
             regex: Vec::new(),
             insensitive_regex: Vec::new(),
@@ -634,6 +1006,7 @@ mod tests {
     #[test]
     fn process_filter_accepts_full_annotated_name() {
         let cmd = SyslogCmd {
+            sub: None,
             filter: None,
             regex: Vec::new(),
             insensitive_regex: Vec::new(),
@@ -653,6 +1026,7 @@ mod tests {
     #[test]
     fn regex_filter_matches_when_any_pattern_matches() {
         let cmd = SyslogCmd {
+            sub: None,
             filter: None,
             regex: vec!["daemon".into(), "worker".into()],
             insensitive_regex: Vec::new(),
@@ -672,6 +1046,7 @@ mod tests {
     #[test]
     fn insensitive_regex_filter_matches_case_insensitively() {
         let cmd = SyslogCmd {
+            sub: None,
             filter: None,
             regex: Vec::new(),
             insensitive_regex: vec!["READY".into()],
@@ -691,6 +1066,7 @@ mod tests {
     #[test]
     fn invalid_regex_does_not_match_lines() {
         let cmd = SyslogCmd {
+            sub: None,
             filter: None,
             regex: vec!["(".into()],
             insensitive_regex: Vec::new(),
@@ -745,5 +1121,101 @@ mod tests {
         let rendered = format_parsed_entry(&entry);
         assert!(rendered.contains("parse_failed"));
         assert!(rendered.contains("totally unstructured syslog payload"));
+    }
+
+    #[test]
+    fn parses_syslog_sandbox_subcommand_flags() {
+        let cmd = TestCli::parse_from([
+            "syslog",
+            "sandbox",
+            "--process-name",
+            "centaurid",
+            "--pid",
+            "972",
+            "--count",
+            "2",
+            "--timeout",
+            "10",
+        ]);
+        match cmd.command.sub {
+            Some(SyslogSub::Sandbox(args)) => {
+                assert_eq!(args.process.as_deref(), Some("centaurid"));
+                assert_eq!(args.pid, Some(972));
+                assert_eq!(args.count, Some(2));
+                assert_eq!(args.timeout, Some(10));
+            }
+            None => panic!("expected sandbox subcommand"),
+        }
+    }
+
+    #[test]
+    fn parses_and_resolves_sandbox_syscall_unix_mach_and_mig_ids() {
+        let mig = parse_sandbox_violation("Autobox: dasd(87) deny(1) syscall-mig 133").unwrap();
+        assert_eq!(mig.policy, "Autobox");
+        assert_eq!(mig.process, "dasd");
+        assert_eq!(mig.pid, 87);
+        assert_eq!(mig.decision, "deny(1)");
+        assert_eq!(mig.operation, "syscall-mig");
+        assert_eq!(mig.argument.as_deref(), Some("133"));
+        assert_eq!(mig.duplicates, 0);
+        assert_eq!(
+            mig.argument_name,
+            Some("io_service_get_matching_services_bin")
+        );
+        assert_eq!(
+            render_sandbox_violation("2024-01-01 00:00:00", &mig, false).unwrap(),
+            "2024-01-01 00:00:00 Autobox: dasd(87) deny(1) syscall-mig 133 (io_service_get_matching_services_bin)\n"
+        );
+        let json_line = render_sandbox_violation("2024-01-01T00:00:00", &mig, true).unwrap();
+        let json_val: serde_json::Value = serde_json::from_str(json_line.trim_end()).unwrap();
+        assert_eq!(
+            json_val,
+            serde_json::json!({
+                "timestamp": "2024-01-01T00:00:00",
+                "policy": "Autobox",
+                "process": "dasd",
+                "pid": 87,
+                "decision": "deny(1)",
+                "operation": "syscall-mig",
+                "argument": "133",
+                "duplicates": 0,
+                "argument_name": "io_service_get_matching_services_bin",
+            })
+        );
+
+        let unix = parse_sandbox_violation(
+            "2 duplicate reports for Protobox: centaurid(972) deny(1) syscall-unix 494",
+        )
+        .unwrap();
+        assert_eq!(unix.duplicates, 2);
+        assert_eq!(unix.argument_name, Some("SYS_persona"));
+        assert_eq!(
+            render_sandbox_violation("2024-01-01 00:00:00", &unix, false).unwrap(),
+            "2024-01-01 00:00:00 2 duplicate reports for Protobox: centaurid(972) deny(1) syscall-unix 494 (SYS_persona)\n"
+        );
+
+        let mach_neg =
+            parse_sandbox_violation("Sandbox: helper(12) deny(1) syscall-mach -45").unwrap();
+        assert_eq!(mach_neg.argument_name, Some("task_for_pid"));
+        let mach_pos =
+            parse_sandbox_violation("Sandbox: helper(12) deny(1) syscall-mach 47").unwrap();
+        assert_eq!(mach_pos.argument_name, Some("mach_msg2_trap"));
+
+        let unknown =
+            parse_sandbox_violation("Sandbox: helper(12) deny(1) syscall-mig 99999").unwrap();
+        assert_eq!(unknown.argument.as_deref(), Some("99999"));
+        assert_eq!(unknown.argument_name, None);
+
+        assert!(
+            parse_sandbox_violation("/usr/libexec/centaurid[972] ==> (apply-protobox)").is_none()
+        );
+
+        assert!(matches_sandbox_filters(&unix, Some(972), Some("centaurid")));
+        assert!(!matches_sandbox_filters(
+            &unix,
+            Some(973),
+            Some("centaurid")
+        ));
+        assert!(!matches_sandbox_filters(&unix, Some(972), Some("other")));
     }
 }

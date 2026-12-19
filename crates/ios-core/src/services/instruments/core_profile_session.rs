@@ -22,6 +22,8 @@ pub struct CoreProfileConfig {
     pub callstack_depth: Option<i64>,
     pub actions: Option<Vec<Vec<i64>>>,
     pub uuid: String,
+    pub sample_interval_ns: Option<u64>,
+    pub thread_state_filter: Option<Vec<i64>>,
 }
 
 impl CoreProfileConfig {
@@ -40,6 +42,8 @@ impl CoreProfileConfig {
             callstack_depth: Some(128),
             actions: Some(vec![vec![3], vec![0], vec![2], vec![1, 1, 0]]),
             uuid: default_config_uuid(),
+            sample_interval_ns: None,
+            thread_state_filter: None,
         }
     }
 
@@ -59,6 +63,29 @@ impl CoreProfileConfig {
             callstack_depth: None,
             actions: None,
             uuid: default_config_uuid().to_uppercase(),
+            sample_interval_ns: None,
+            thread_state_filter: None,
+        }
+    }
+
+    /// Time Profiler timer-trigger preset sampling user callstacks every `interval_ns`
+    /// nanoseconds (`"tk": 1`, `"si": interval_ns`, `"ta": [[1, 1, 0]]`, `"csd": 128`,
+    /// `"ur": 100`), optionally including waiting threads (`"tsf": [0x10001]`).
+    ///
+    /// Also includes the companion `DBG_TRACE` + `DBG_DYLD` kdebug trigger used by
+    /// upstream `callstacks-live` to track thread/process names and dynamic image loads.
+    pub fn time_profiler(interval_ns: u64, waiting_threads: bool) -> Self {
+        Self {
+            update_rate: 100,
+            recording_priority: 100,
+            buffer_mode: Some(0),
+            kind: 1,
+            filters: vec![0x07FF_0000, (0x1F << 24) | 0x00FF_0000],
+            callstack_depth: Some(128),
+            actions: Some(vec![vec![1, 1, 0]]),
+            uuid: default_config_uuid(),
+            sample_interval_ns: Some(interval_ns),
+            thread_state_filter: waiting_threads.then(|| vec![0x10001]),
         }
     }
 }
@@ -396,16 +423,31 @@ fn build_config_dict(config: &CoreProfileConfig) -> Vec<(String, plist::Value)> 
             plist::Value::Integer(callstack_depth.into()),
         );
     }
-    trigger.insert(
-        "kdf2".to_string(),
-        plist::Value::Array(
-            config
-                .filters
-                .iter()
-                .map(|value| plist::Value::Integer((*value as i64).into()))
-                .collect(),
-        ),
-    );
+    if let Some(interval_ns) = config.sample_interval_ns {
+        trigger.insert("si".to_string(), plist::Value::Integer(interval_ns.into()));
+    }
+    if let Some(tsf) = &config.thread_state_filter {
+        trigger.insert(
+            "tsf".to_string(),
+            plist::Value::Array(
+                tsf.iter()
+                    .map(|value| plist::Value::Integer((*value).into()))
+                    .collect(),
+            ),
+        );
+    }
+    if config.kind != 1 {
+        trigger.insert(
+            "kdf2".to_string(),
+            plist::Value::Array(
+                config
+                    .filters
+                    .iter()
+                    .map(|value| plist::Value::Integer((*value as i64).into()))
+                    .collect(),
+            ),
+        );
+    }
     if let Some(actions) = &config.actions {
         trigger.insert(
             "ta".to_string(),
@@ -430,10 +472,35 @@ fn build_config_dict(config: &CoreProfileConfig) -> Vec<(String, plist::Value)> 
         plist::Value::String(config.uuid.clone()),
     );
 
-    let mut dict = vec![(
-        "tc".to_string(),
-        plist::Value::Array(vec![plist::Value::Dictionary(trigger)]),
-    )];
+    let mut triggers = vec![plist::Value::Dictionary(trigger)];
+    if config.kind == 1 && !config.filters.is_empty() {
+        let mut kdebug_trigger = plist::dictionary::Dictionary::new();
+        kdebug_trigger.insert(
+            "kdf2".to_string(),
+            plist::Value::Array(
+                config
+                    .filters
+                    .iter()
+                    .map(|value| plist::Value::Integer((*value as i64).into()))
+                    .collect(),
+            ),
+        );
+        kdebug_trigger.insert(
+            "ta".to_string(),
+            plist::Value::Array(vec![
+                plist::Value::Array(vec![plist::Value::Integer(0.into())]),
+                plist::Value::Array(vec![plist::Value::Integer(2.into())]),
+            ]),
+        );
+        kdebug_trigger.insert("tk".to_string(), plist::Value::Integer(3.into()));
+        kdebug_trigger.insert(
+            "uuid".to_string(),
+            plist::Value::String(default_config_uuid()),
+        );
+        triggers.push(plist::Value::Dictionary(kdebug_trigger));
+    }
+
+    let mut dict = vec![("tc".to_string(), plist::Value::Array(triggers))];
     dict.push((
         "rp".to_string(),
         plist::Value::Integer(config.recording_priority.into()),
@@ -470,16 +537,35 @@ fn archive_core_profile_config(config: &CoreProfileConfig) -> Vec<u8> {
             ConfigArchiveValue::Integer(callstack_depth),
         ));
     }
-    trigger.push((
-        "kdf2".to_string(),
-        ConfigArchiveValue::Set(
-            config
-                .filters
-                .iter()
-                .map(|value| ConfigArchiveValue::Integer(*value as i64))
-                .collect(),
-        ),
-    ));
+    if let Some(interval_ns) = config.sample_interval_ns {
+        trigger.push((
+            "si".to_string(),
+            ConfigArchiveValue::Integer(i64::try_from(interval_ns).unwrap_or(i64::MAX)),
+        ));
+    }
+    if let Some(tsf) = &config.thread_state_filter {
+        trigger.push((
+            "tsf".to_string(),
+            ConfigArchiveValue::Array(
+                tsf.iter()
+                    .copied()
+                    .map(ConfigArchiveValue::Integer)
+                    .collect(),
+            ),
+        ));
+    }
+    if config.kind != 1 {
+        trigger.push((
+            "kdf2".to_string(),
+            ConfigArchiveValue::Set(
+                config
+                    .filters
+                    .iter()
+                    .map(|value| ConfigArchiveValue::Integer(*value as i64))
+                    .collect(),
+            ),
+        ));
+    }
     if let Some(actions) = &config.actions {
         trigger.push((
             "ta".to_string(),
@@ -504,11 +590,37 @@ fn archive_core_profile_config(config: &CoreProfileConfig) -> Vec<u8> {
         ConfigArchiveValue::String(config.uuid.clone()),
     ));
 
+    let mut triggers = vec![ConfigArchiveValue::Dict(trigger)];
+    if config.kind == 1 && !config.filters.is_empty() {
+        let kdebug_trigger = vec![
+            (
+                "kdf2".to_string(),
+                ConfigArchiveValue::Set(
+                    config
+                        .filters
+                        .iter()
+                        .map(|value| ConfigArchiveValue::Integer(*value as i64))
+                        .collect(),
+                ),
+            ),
+            (
+                "ta".to_string(),
+                ConfigArchiveValue::Array(vec![
+                    ConfigArchiveValue::Array(vec![ConfigArchiveValue::Integer(0)]),
+                    ConfigArchiveValue::Array(vec![ConfigArchiveValue::Integer(2)]),
+                ]),
+            ),
+            ("tk".to_string(), ConfigArchiveValue::Integer(3)),
+            (
+                "uuid".to_string(),
+                ConfigArchiveValue::String(default_config_uuid()),
+            ),
+        ];
+        triggers.push(ConfigArchiveValue::Dict(kdebug_trigger));
+    }
+
     let mut root = vec![
-        (
-            "tc".to_string(),
-            ConfigArchiveValue::Array(vec![ConfigArchiveValue::Dict(trigger)]),
-        ),
+        ("tc".to_string(), ConfigArchiveValue::Array(triggers)),
         (
             "rp".to_string(),
             ConfigArchiveValue::Integer(config.recording_priority),
@@ -863,6 +975,70 @@ mod tests {
             resolve_stackshot_task_shared_cache(&stackshot_no_root, &task_without_cache),
             None
         );
+    }
+
+    #[test]
+    fn time_profiler_config_sets_timer_trigger_and_optional_waiting_threads() {
+        let running_only = CoreProfileConfig::time_profiler(10_000_000, false);
+        assert_eq!(running_only.update_rate, 100);
+        assert_eq!(running_only.kind, 1);
+        assert_eq!(running_only.sample_interval_ns, Some(10_000_000));
+        assert_eq!(running_only.callstack_depth, Some(128));
+        assert_eq!(running_only.actions, Some(vec![vec![1, 1, 0]]));
+        assert_eq!(running_only.thread_state_filter, None);
+
+        let dict = build_config_dict(&running_only);
+        assert!(dict
+            .iter()
+            .any(|(k, v)| k == "ur" && v.as_signed_integer() == Some(100)));
+        let tc = dict
+            .iter()
+            .find_map(|(k, v)| if k == "tc" { v.as_array() } else { None })
+            .expect("tc array");
+        assert_eq!(tc.len(), 2);
+        let timer = tc[0].as_dictionary().expect("timer trigger");
+        assert_eq!(timer.get("tk").and_then(Value::as_signed_integer), Some(1));
+        assert_eq!(
+            timer.get("si").and_then(Value::as_unsigned_integer),
+            Some(10_000_000)
+        );
+        assert_eq!(
+            timer.get("csd").and_then(Value::as_signed_integer),
+            Some(128)
+        );
+        assert!(!timer.contains_key("tsf"));
+        assert!(!timer.contains_key("kdf2"));
+        assert_eq!(
+            timer.get("ta"),
+            Some(&Value::Array(vec![Value::Array(vec![
+                Value::Integer(1.into()),
+                Value::Integer(1.into()),
+                Value::Integer(0.into()),
+            ])]))
+        );
+
+        let with_waiting = CoreProfileConfig::time_profiler(1_000_000, true);
+        let archived = archive_core_profile_config(&with_waiting);
+        let decoded = crate::proto::nskeyedarchiver::unarchive(&archived).expect("valid archive");
+        let root = decoded.as_dict().expect("root dict");
+        assert_eq!(root.get("ur").and_then(|v| v.as_int()), Some(100));
+        let tc = root.get("tc").and_then(|v| v.as_array()).expect("tc array");
+        assert_eq!(tc.len(), 2);
+        let timer_obj = tc[0].as_dict().expect("timer trigger dict");
+        assert_eq!(timer_obj.get("tk").and_then(|v| v.as_int()), Some(1));
+        assert_eq!(
+            timer_obj.get("si").and_then(|v| v.as_int()),
+            Some(1_000_000)
+        );
+        assert_eq!(timer_obj.get("csd").and_then(|v| v.as_int()), Some(128));
+        let tsf: Vec<i64> = timer_obj
+            .get("tsf")
+            .and_then(|v| v.as_array())
+            .expect("tsf array")
+            .iter()
+            .filter_map(|v| v.as_int())
+            .collect();
+        assert_eq!(tsf, vec![0x10001]);
     }
 
     #[test]

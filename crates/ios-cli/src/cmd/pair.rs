@@ -24,14 +24,24 @@ enum PairSubcommand {
         #[arg(long, help = "Target device UDID; falls back to global -u/--udid")]
         udid: Option<String>,
     },
-    /// Pair with a device discovered via WiFi (Remote Pairing)
+    /// Pair with a device discovered via WiFi (Remote Pairing manual pairing)
     Wifi {
         #[arg(long, help = "Custom credentials directory")]
         creds_dir: Option<String>,
-        #[arg(long, help = "Device IPv6 address (skip Bonjour discovery)")]
+        #[arg(long, help = "Device IP address or host:port (skip Bonjour discovery)")]
         address: Option<String>,
+        #[arg(
+            long,
+            help = "Device manual pairing port (defaults to discovered port or 49152)"
+        )]
+        port: Option<u16>,
         #[arg(long, help = "Filter by device name")]
         name: Option<String>,
+        #[arg(
+            long,
+            help = "Manual pairing PIN displayed on Apple TV or Vision Pro (prompts interactively if omitted)"
+        )]
+        pin: Option<String>,
     },
     /// Pair a supervised device using a P12 supervisor certificate (no trust dialog)
     Supervised {
@@ -70,9 +80,11 @@ impl PairCmd {
             Some(PairSubcommand::Wifi {
                 creds_dir,
                 address,
+                port,
                 name,
+                pin,
             }) => {
-                return wifi_pair(creds_dir, address, name).await;
+                return wifi_pair_with_options(creds_dir, address, port, name, pin).await;
             }
             Some(PairSubcommand::Supervised {
                 p12,
@@ -190,64 +202,99 @@ impl PairCmd {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
 async fn wifi_pair(
     creds_dir: Option<String>,
     address: Option<String>,
     name: Option<String>,
 ) -> Result<()> {
+    wifi_pair_with_options(creds_dir, address, None, name, None).await
+}
+
+async fn wifi_pair_with_options(
+    creds_dir: Option<String>,
+    address: Option<String>,
+    port: Option<u16>,
+    name: Option<String>,
+    pin: Option<String>,
+) -> Result<()> {
     let creds_dir = creds_dir
         .map(std::path::PathBuf::from)
         .unwrap_or_else(ios_core::PersistedCredentials::default_dir);
 
-    // Resolve device IPv6 address
-    let device_addr: std::net::Ipv6Addr = if let Some(addr) = address {
-        addr.parse()?
+    // Resolve device address and manual-pairing port. Write stderr first so
+    // non-writable stderr failures surface before discovery begins.
+    let (device_host, device_port): (String, u16) = if let Some(addr) = address {
+        let default_port = port.unwrap_or(ios_core::MANUAL_PAIRING_DEFAULT_PORT);
+        let (parsed_host, parsed_port) = parse_manual_pair_target(&addr, default_port)?;
+        (parsed_host, port.unwrap_or(parsed_port))
     } else {
         crate::output::write_error_line(format_args!(
-            "Scanning for WiFi pairing services via Bonjour..."
+            "Scanning for WiFi manual pairing services ({}) via Bonjour...",
+            ios_core::REMOTEPAIRING_MANUAL_PAIRING_SERVICE
+        ))?;
+        crate::output::write_error_line(format_args!(
+            "Hint: On Apple TV or Vision Pro, open Settings > General > Remote Devices (or Remotes and Devices > Remote App and Devices)."
         ))?;
         let mut services =
-            ios_core::browse_remotepairing(std::time::Duration::from_secs(15)).await?;
+            ios_core::browse_remotepairing_manual(std::time::Duration::from_secs(15)).await?;
 
-        // Filter by name if provided
+        // Filter by instance or advertised TXT name if provided
         if let Some(ref filter) = name {
-            services.retain(|s| s.instance.contains(filter.as_str()));
+            let needle = filter.to_ascii_lowercase();
+            services.retain(|s| {
+                s.instance.to_ascii_lowercase().contains(&needle)
+                    || s.properties
+                        .get("name")
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
+            });
         }
 
-        let svc = services
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("No WiFi pairing services found via Bonjour"))?;
+        let svc = services.into_iter().next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "No manual pairing services found via Bonjour.\n\
+                 Hint: On Apple TV or Vision Pro, open Settings > General > Remote Devices \
+                 and ensure this host is on the same network, or pass --address <HOST>."
+            )
+        })?;
 
+        let display_name = svc
+            .properties
+            .get("name")
+            .map(String::as_str)
+            .unwrap_or(svc.instance.as_str());
         crate::output::write_error_line(format_args!(
             "Found: {}",
-            ios_core::redaction::diagnostic_id(&svc.instance)
+            ios_core::redaction::diagnostic_id(display_name)
         ))?;
 
-        // Extract an IPv6 address from the discovered service
-        svc.addresses
-            .iter()
-            .filter_map(|a| a.parse::<std::net::Ipv6Addr>().ok())
-            .next()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Service '{}' has no IPv6 address (addresses: {:?})",
-                    svc.instance,
-                    svc.addresses
-                )
-            })?
+        let resolved_host = svc.addresses.into_iter().next().ok_or_else(|| {
+            anyhow::anyhow!("discovered manual pairing service has no IP address")
+        })?;
+        let resolved_port = port.unwrap_or(if svc.port != 0 {
+            svc.port
+        } else {
+            ios_core::MANUAL_PAIRING_DEFAULT_PORT
+        });
+        (resolved_host, resolved_port)
     };
 
     crate::output::write_error_line(format_args!(
-        "Connecting to {}...",
-        ios_core::redaction::diagnostic_id(&device_addr.to_string())
-    ))?;
-    crate::output::write_error_line(format_args!(
-        "*** Please press 'Trust' on the device when prompted ***"
+        "Connecting to {} (port {})...",
+        ios_core::redaction::diagnostic_id(&device_host),
+        device_port
     ))?;
 
-    // Run SRP pairing
-    let creds = ios_core::pair_new_device(device_addr).await?;
+    let creds = match pin {
+        Some(pin) => ios_core::pair_manual_pairing_host(&device_host, device_port, &pin).await?,
+        None => {
+            ios_core::pair_manual_pairing_host_with_pin_provider(&device_host, device_port, || {
+                prompt_pin_from_stdin()
+                    .map_err(|err| ios_core::PairingTransportError::Failed(err.to_string()))
+            })
+            .await?
+        }
+    };
 
     // Save credentials
     let hex_pub = hex::encode(&creds.host_public_key);
@@ -257,7 +304,7 @@ async fn wifi_pair(
         host_public_key_hex: hex_pub,
         host_private_key_hex: Some(hex::encode(&creds.host_private_key)),
         remote_unlock_host_key: creds.remote_unlock_host_key.clone(),
-        device_address: device_addr.to_string(),
+        device_address: device_host.clone(),
         rsd_port: ios_core::RSD_PORT,
     };
     persisted.save(&creds_dir)?;
@@ -274,7 +321,7 @@ async fn wifi_pair(
     crate::output::outln!("  Host ID: {}", creds.host_identifier);
     crate::output::outln!(
         "  Saved legacy creds: {}",
-        ios_core::PersistedCredentials::path_for(&creds_dir, &device_addr.to_string()).display()
+        ios_core::PersistedCredentials::path_for(&creds_dir, &device_host).display()
     );
     crate::output::outln!(
         "  Saved remote pair: {}",
@@ -283,6 +330,55 @@ async fn wifi_pair(
     );
 
     Ok(())
+}
+
+fn parse_manual_pair_target(spec: &str, default_port: u16) -> Result<(String, u16)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("address cannot be empty");
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, port_str)) = rest.split_once("]:") {
+            let port: u16 = port_str.trim().parse()?;
+            if port == 0 {
+                anyhow::bail!("port must be at least 1");
+            }
+            return Ok((host.to_string(), port));
+        }
+        if let Some(host) = rest.strip_suffix(']') {
+            return Ok((host.to_string(), default_port));
+        }
+        anyhow::bail!("unterminated IPv6 bracket in address");
+    }
+    if trimmed.bytes().filter(|b| *b == b':').count() == 1 {
+        let (host, port_str) = trimmed
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("invalid host:port"))?;
+        if host.trim().is_empty() {
+            anyhow::bail!("host cannot be empty");
+        }
+        let port: u16 = port_str.trim().parse()?;
+        if port == 0 {
+            anyhow::bail!("port must be at least 1");
+        }
+        return Ok((host.trim().to_string(), port));
+    }
+    Ok((trimmed.to_string(), default_port))
+}
+
+fn prompt_pin_from_stdin() -> Result<String> {
+    use std::io::Write;
+    let mut stderr = std::io::stderr();
+    write!(stderr, "Enter PIN displayed on device (blank for 000000): ")?;
+    stderr.flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let trimmed = line.trim();
+    Ok(if trimmed.is_empty() {
+        "000000".to_string()
+    } else {
+        trimmed.to_string()
+    })
 }
 
 #[derive(Serialize)]
@@ -445,5 +541,57 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&output.stdout)
             .contains("A02 pair stderr native ENOSPC retained before discovery"));
+    }
+
+    #[test]
+    fn parses_wifi_pair_pin_and_port_flags() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            cmd: super::PairCmd,
+        }
+
+        let parsed = TestCli::parse_from([
+            "pair",
+            "wifi",
+            "--address",
+            "[fd00::1]:49155",
+            "--pin",
+            "654321",
+        ]);
+        match parsed.cmd.sub {
+            Some(super::PairSubcommand::Wifi {
+                address, pin, port, ..
+            }) => {
+                assert_eq!(address.as_deref(), Some("[fd00::1]:49155"));
+                assert_eq!(pin.as_deref(), Some("654321"));
+                assert_eq!(port, None);
+            }
+            other => panic!("expected wifi subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_manual_pair_target_handles_ipv4_ipv6_and_ports() {
+        assert_eq!(
+            super::parse_manual_pair_target("192.168.1.20", 49152).unwrap(),
+            ("192.168.1.20".into(), 49152)
+        );
+        assert_eq!(
+            super::parse_manual_pair_target("192.168.1.20:49160", 49152).unwrap(),
+            ("192.168.1.20".into(), 49160)
+        );
+        assert_eq!(
+            super::parse_manual_pair_target("[fd00::1]:49161", 49152).unwrap(),
+            ("fd00::1".into(), 49161)
+        );
+        assert_eq!(
+            super::parse_manual_pair_target("fd00::1", 49152).unwrap(),
+            ("fd00::1".into(), 49152)
+        );
+        assert!(super::parse_manual_pair_target("", 49152).is_err());
+        assert!(super::parse_manual_pair_target("192.168.1.20:0", 49152).is_err());
     }
 }

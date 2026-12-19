@@ -98,12 +98,18 @@ enum BackupSubcommand {
         backup_directory: String,
         #[arg(long)]
         source: Option<String>,
+        /// Password for encrypted backups (prefer IOS_BACKUP_PASSWORD env var over argv)
+        #[arg(long, env = "IOS_BACKUP_PASSWORD", hide_env_values = true)]
+        password: Option<String>,
     },
     /// List the contents of an existing MobileBackup2 backup
     List {
         backup_directory: String,
         #[arg(long)]
         source: Option<String>,
+        /// Password for encrypted backups (prefer IOS_BACKUP_PASSWORD env var over argv)
+        #[arg(long, env = "IOS_BACKUP_PASSWORD", hide_env_values = true)]
+        password: Option<String>,
     },
     /// List entries from a completed backup locally (does not contact a device)
     ListLocal {
@@ -330,16 +336,34 @@ impl BackupCmd {
             BackupSubcommand::Info {
                 backup_directory,
                 source,
+                password,
             } => {
                 let udid = required_udid(udid)?;
-                run_info(&udid, &backup_directory, source.as_deref(), json).await
+                let password = password.map(Zeroizing::new);
+                run_info(
+                    &udid,
+                    &backup_directory,
+                    source.as_deref(),
+                    password.as_deref().map(String::as_str),
+                    json,
+                )
+                .await
             }
             BackupSubcommand::List {
                 backup_directory,
                 source,
+                password,
             } => {
                 let udid = required_udid(udid)?;
-                run_list(&udid, &backup_directory, source.as_deref(), json).await
+                let password = password.map(Zeroizing::new);
+                run_list(
+                    &udid,
+                    &backup_directory,
+                    source.as_deref(),
+                    password.as_deref().map(String::as_str),
+                    json,
+                )
+                .await
             }
             BackupSubcommand::ListLocal {
                 backup_directory,
@@ -947,6 +971,7 @@ async fn run_info(
     udid: &str,
     backup_directory: &str,
     source: Option<&str>,
+    password: Option<&str>,
     json: bool,
 ) -> Result<()> {
     let device = connect(
@@ -963,7 +988,7 @@ async fn run_info(
         .await?;
     let mut client = ios_core::backup2::Mobilebackup2Client::new(stream);
     let result = client
-        .info(Path::new(backup_directory), udid, source)
+        .info_with_password(Path::new(backup_directory), udid, source, password)
         .await?;
     print_process_message_content(result, json)?;
     Ok(())
@@ -973,6 +998,7 @@ async fn run_list(
     udid: &str,
     backup_directory: &str,
     source: Option<&str>,
+    password: Option<&str>,
     json: bool,
 ) -> Result<()> {
     let device = connect(
@@ -989,7 +1015,7 @@ async fn run_list(
         .await?;
     let mut client = ios_core::backup2::Mobilebackup2Client::new(stream);
     let result = client
-        .list(Path::new(backup_directory), udid, source)
+        .list_with_password(Path::new(backup_directory), udid, source, password)
         .await?;
     print_process_message_content(result, json)?;
     Ok(())
@@ -1070,8 +1096,12 @@ async fn run_restore(
 
     let (mut afc, mut notification_proxy, lock_handle) = acquire_backup_lock(&device).await?;
     let restore_result: Result<_> = async {
-        if let Some(applications) = applications {
-            write_restore_applications(&mut afc, &applications).await?;
+        match applications {
+            Some(applications) => write_restore_applications(&mut afc, &applications).await?,
+            None => {
+                ios_core::backup2::Mobilebackup2Client::remove_stale_restore_applications(&mut afc)
+                    .await?;
+            }
         }
 
         let stream = device
@@ -1966,8 +1996,16 @@ mod tests {
             "ios-rs-tmp/backup",
             "--source",
             "00008150-000A584C0E62401C",
-        ]);
-        assert!(parsed.is_ok(), "backup info command should parse");
+            "--password",
+            "synthetic-pass",
+        ])
+        .expect("backup info command should parse");
+        match parsed.backup.sub {
+            BackupSubcommand::Info { password, .. } => {
+                assert_eq!(password.as_deref(), Some("synthetic-pass"));
+            }
+            _ => panic!("expected info subcommand"),
+        }
     }
 
     #[test]
@@ -1978,8 +2016,34 @@ mod tests {
             "ios-rs-tmp/backup",
             "--source",
             "00008150-000A584C0E62401C",
-        ]);
-        assert!(parsed.is_ok(), "backup list command should parse");
+            "--password",
+            "synthetic-pass",
+        ])
+        .expect("backup list command should parse");
+        match parsed.backup.sub {
+            BackupSubcommand::List { password, .. } => {
+                assert_eq!(password.as_deref(), Some("synthetic-pass"));
+            }
+            _ => panic!("expected list subcommand"),
+        }
+    }
+
+    #[test]
+    fn backup_info_and_list_hide_password_env_values() {
+        use clap::CommandFactory;
+        let cmd = BackupTestCli::command();
+        for sub_name in ["info", "list"] {
+            let sub = cmd.find_subcommand(sub_name).expect("subcommand exists");
+            let arg = sub
+                .get_arguments()
+                .find(|a| a.get_id() == "password")
+                .expect("password arg exists");
+            assert_eq!(
+                arg.get_env().and_then(|s| s.to_str()),
+                Some("IOS_BACKUP_PASSWORD")
+            );
+            assert!(arg.is_hide_env_values_set());
+        }
     }
 
     #[test]

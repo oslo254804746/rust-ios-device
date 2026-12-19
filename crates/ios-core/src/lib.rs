@@ -101,11 +101,13 @@ pub use device::discover_paired_mobdev2_devices;
 #[cfg(feature = "mobileactivation")]
 pub use device::DeactivationFallbackError;
 pub use device::{
-    connect_direct_usb_tunnel, connect_direct_usb_tunnel_with_owner, connect_remote_pairing_tunnel,
+    connect_direct_usb_tunnel, connect_direct_usb_tunnel_with_owner, connect_mobdev2_host,
+    connect_remote_pairing_host, connect_remote_pairing_tunnel,
     connect_remote_pairing_tunnel_with_owner, connect_tcp_lockdown_tunnel,
     connect_tcp_lockdown_tunnel_with_owner, connect_with_owner, ConnectOptions, ConnectedDevice,
     InitialRsdProbe, InitialRsdProbeSkipReason, InitialRsdProbeState, InternationalConfiguration,
-    PairedMobdev2Device, ServiceStream, TunnelOwner, TunnelReservation, TunnelReservationOwner,
+    PairedMobdev2Device, RemoteConnectConfig, ServiceStream, TunnelOwner, TunnelReservation,
+    TunnelReservationOwner,
 };
 #[cfg(feature = "tunnel")]
 pub use device::{
@@ -121,10 +123,21 @@ pub use device::{
     prepare_tcp_lockdown_tunnel_owned_with_owner_at, PreparedConnectedDevice,
 };
 #[cfg(feature = "mdns")]
-pub use discovery::{browse_mobdev2, browse_remotepairing, BonjourService, MdnsDevice};
+pub use discovery::{
+    browse_mobdev2, browse_remotepairing, browse_remotepairing_manual,
+    dedupe_and_sort_manual_pairing_services, BonjourService, MdnsDevice,
+    REMOTEPAIRING_MANUAL_PAIRING_SERVICE,
+};
 pub use discovery::{DeviceEvent, DeviceInfo};
 pub use error::{classify_error, CoreError, ErrorClass, OperationCancelled};
 pub use flate2;
+#[cfg(any(feature = "tunnel", feature = "supervised-pair"))]
+pub use lockdown::pair_classic;
+pub use lockdown::{
+    build_classic_pair_request, build_cu_encrypted_request, build_cu_pairing_create_request,
+    build_pair_cu_payload, derive_cu_direction_key, save_lockdown_pair_record,
+    PairedLockdownRecord,
+};
 pub use lockdown::{
     default_pair_record_path, handshake_only_service_tls, load_pair_record_escrow_bag,
     recv_lockdown, send_lockdown, start_lockdown_session, start_service,
@@ -135,6 +148,8 @@ pub use lockdown::{
     StartServiceResponse, StartSessionRequest, StartSessionResponse, StopSessionRequest,
     ValueOperationResponse, CORE_DEVICE_PROXY, LOCKDOWN_PORT,
 };
+#[cfg(feature = "tunnel")]
+pub use lockdown::{pair_cu, pair_cu_with_pin_provider};
 #[cfg(feature = "supervised-pair")]
 pub use lockdown::{pair_supervised, save_pair_record, FullPairRecord};
 pub use mux::{
@@ -142,7 +157,10 @@ pub use mux::{
     MuxClient, MuxError, DEFAULT_PORT_PROBE_CONCURRENCY,
 };
 #[cfg(all(feature = "tunnel", feature = "mdns"))]
-pub use pairing_transport::{pair_new_device, PairedCredentials, PairingTransportError};
+pub use pairing_transport::{
+    pair_manual_pairing_host, pair_manual_pairing_host_with_pin_provider, pair_new_device,
+    PairedCredentials, PairingTransportError, MANUAL_PAIRING_DEFAULT_PORT,
+};
 pub use proto::nskeyedarchiver_encode::{
     archive_array, archive_bool, archive_data, archive_dict, archive_float, archive_int,
     archive_nsurl, archive_null, archive_string, archive_uuid, archive_xct_capabilities,

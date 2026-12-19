@@ -192,6 +192,31 @@ enum InstrumentsSub {
         #[arg(short = 'j', long, help = "Output JSON lines")]
         json: bool,
     },
+    /// Sample live call stacks via coreprofilesessiontap (Time Profiler)
+    CallstacksLive {
+        #[arg(long, help = "Filter by PID")]
+        pid: Option<i32>,
+        #[arg(long, help = "Filter by process name (substring match)")]
+        process: Option<String>,
+        #[arg(long, default_value_t = 10, help = "Sampling interval in milliseconds")]
+        interval_ms: u64,
+        #[arg(long, help = "Also sample waiting/blocked threads")]
+        waiting_threads: bool,
+        #[arg(long, help = "Print each unique call stack only once")]
+        unique: bool,
+        #[arg(
+            long,
+            help = "Aggregate samples and emit folded stacks (flamegraph format) on exit"
+        )]
+        folded: bool,
+        #[arg(
+            long,
+            help = "Local directory containing Mach-O binaries or dyld_shared_cache"
+        )]
+        symbols_dir: Option<std::path::PathBuf>,
+        #[arg(long, help = "HTTP URL of a symbolicator server (POST /symbolicate)")]
+        symbol_server: Option<String>,
+    },
     /// Monitor per-process stats (CPU, memory, etc.) via sysmontap
     SysmonProcess {
         #[arg(
@@ -264,6 +289,31 @@ impl InstrumentsCmd {
                 subclass_filter,
                 json,
             } => run_kdebug(udid, count, class_filter, subclass_filter, json).await,
+            InstrumentsSub::CallstacksLive {
+                pid,
+                process,
+                interval_ms,
+                waiting_threads,
+                unique,
+                folded,
+                symbols_dir,
+                symbol_server,
+            } => {
+                run_callstacks_live(
+                    udid,
+                    CallstacksLiveOptions {
+                        pid,
+                        process,
+                        interval_ms,
+                        waiting_threads,
+                        unique,
+                        folded,
+                        symbols_dir,
+                        symbol_server,
+                    },
+                )
+                .await
+            }
             InstrumentsSub::SysmonProcess {
                 count,
                 name,
@@ -1471,6 +1521,274 @@ where
         return Err(anyhow::Error::new(err).context("failed to wait for Ctrl+C"));
     }
     Ok(())
+}
+
+struct CallstacksLiveOptions {
+    pid: Option<i32>,
+    process: Option<String>,
+    interval_ms: u64,
+    waiting_threads: bool,
+    unique: bool,
+    folded: bool,
+    symbols_dir: Option<std::path::PathBuf>,
+    symbol_server: Option<String>,
+}
+
+fn callstack_interval_ns(interval_ms: u64) -> Result<u64> {
+    if interval_ms == 0 {
+        return Err(crate::output::input_decision(
+            "--interval-ms must be greater than zero",
+        ));
+    }
+    interval_ms
+        .checked_mul(1_000_000)
+        .ok_or_else(|| crate::output::input_decision("--interval-ms overflows nanoseconds"))
+}
+
+async fn run_callstacks_live(udid: String, opts: CallstacksLiveOptions) -> Result<()> {
+    use ios_core::instruments::{CoreProfileConfig, CoreProfileSessionClient};
+
+    if opts.unique && opts.folded {
+        return Err(crate::output::input_decision(
+            "--unique cannot be combined with --folded",
+        ));
+    }
+    let interval_ns = callstack_interval_ns(opts.interval_ms)?;
+
+    let local_symbols = match opts.symbols_dir.as_deref() {
+        Some(dir) => Some(
+            ios_core::fetchsymbols::Symbolicator::load_dir(dir)
+                .with_context(|| format!("failed to load symbols from {}", dir.display()))?,
+        ),
+        None => None,
+    };
+    let remote_symbols = match opts.symbol_server.as_deref() {
+        Some(url) => Some(ios_core::fetchsymbols::RemoteSymbolicatorClient::new(url)?),
+        None => None,
+    };
+
+    let (_device, stream) = connect_instruments(&udid).await?;
+    let mut session = CoreProfileSessionClient::connect(stream)
+        .await
+        .map_err(|e| anyhow::Error::new(e).context("DTX error"))?;
+
+    let config = CoreProfileConfig::time_profiler(interval_ns, opts.waiting_threads);
+    session
+        .start(&config)
+        .await
+        .map_err(|e| anyhow::Error::new(e).context("core profile start error"))?;
+
+    consume_callstack_events(
+        &mut session,
+        &opts,
+        local_symbols.as_ref(),
+        remote_symbols.as_ref(),
+        tokio::signal::ctrl_c(),
+    )
+    .await
+}
+
+async fn consume_callstack_events<S>(
+    session: &mut ios_core::instruments::CoreProfileSessionClient<S>,
+    opts: &CallstacksLiveOptions,
+    local_symbols: Option<&ios_core::fetchsymbols::Symbolicator>,
+    remote_symbols: Option<&ios_core::fetchsymbols::RemoteSymbolicatorClient>,
+    stop: impl std::future::Future<Output = std::io::Result<()>>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    use std::collections::{BTreeMap, HashSet};
+
+    use ios_core::instruments::{
+        format_folded_callstack, format_live_callstack, CallstackStreamParser, CoreProfileEvent,
+    };
+
+    let mut parser = CallstackStreamParser::new();
+    let mut seen = HashSet::<String>::new();
+    let mut folded_counts = BTreeMap::<String, u64>::new();
+    let process_needle = opts.process.as_deref().map(str::to_ascii_lowercase);
+    let mut stop_error = None;
+
+    tokio::pin!(stop);
+    let loop_result: Result<()> = async {
+        loop {
+            let event = tokio::select! {
+                biased;
+                signal = &mut stop => {
+                    if let Err(err) = signal {
+                        stop_error = Some(err);
+                    }
+                    break;
+                }
+                event = session.next_event() => event.map_err(|e| anyhow::Error::new(e).context("core profile event error"))?,
+            };
+
+            let CoreProfileEvent::RawChunk(chunk) = event else {
+                continue;
+            };
+            let samples = parser.feed_chunk(&chunk);
+            for sample in samples {
+                if !callstack_matches_filter(&sample, opts.pid, process_needle.as_deref()) {
+                    continue;
+                }
+                let mut frames = parser.resolve_sample(&sample);
+                symbolicate_live_frames(&mut frames, local_symbols, remote_symbols).await;
+                let proc_label = sample
+                    .process
+                    .clone()
+                    .or_else(|| sample.pid.map(|p| format!("pid {p}")))
+                    .unwrap_or_else(|| "unknown".to_string());
+                let folded_key = if opts.folded || opts.unique {
+                    Some(format_folded_callstack(&proc_label, &frames))
+                } else {
+                    None
+                };
+                if opts.folded {
+                    if let Some(key) = folded_key {
+                        *folded_counts.entry(key).or_insert(0) += 1;
+                    }
+                    continue;
+                }
+                if opts.unique {
+                    if let Some(key) = folded_key {
+                        if !seen.insert(key) {
+                            continue;
+                        }
+                    }
+                }
+                crate::output::outln!("{}\n", format_live_callstack(&sample, &frames));
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    session.stop().await.ok();
+
+    for sample in parser.flush() {
+        if !callstack_matches_filter(&sample, opts.pid, process_needle.as_deref()) {
+            continue;
+        }
+        let mut frames = parser.resolve_sample(&sample);
+        symbolicate_live_frames(&mut frames, local_symbols, remote_symbols).await;
+        if opts.folded {
+            let proc_label = sample
+                .process
+                .clone()
+                .or_else(|| sample.pid.map(|p| format!("pid {p}")))
+                .unwrap_or_else(|| "unknown".to_string());
+            let key = format_folded_callstack(&proc_label, &frames);
+            *folded_counts.entry(key).or_insert(0) += 1;
+        } else if !opts.unique {
+            crate::output::outln!("{}\n", format_live_callstack(&sample, &frames));
+        } else {
+            let proc_label = sample
+                .process
+                .clone()
+                .or_else(|| sample.pid.map(|p| format!("pid {p}")))
+                .unwrap_or_else(|| "unknown".to_string());
+            let key = format_folded_callstack(&proc_label, &frames);
+            if seen.insert(key) {
+                crate::output::outln!("{}\n", format_live_callstack(&sample, &frames));
+            }
+        }
+    }
+
+    if opts.folded {
+        let mut entries: Vec<(String, u64)> = folded_counts.into_iter().collect();
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (stack, count) in entries {
+            crate::output::outln!("{stack} {count}");
+        }
+    }
+
+    loop_result?;
+    if let Some(err) = stop_error {
+        return Err(anyhow::Error::new(err).context("failed to wait for Ctrl+C"));
+    }
+    Ok(())
+}
+
+fn callstack_matches_filter(
+    sample: &ios_core::instruments::CallstackSample,
+    pid_filter: Option<i32>,
+    process_needle: Option<&str>,
+) -> bool {
+    if let Some(pid) = pid_filter {
+        if sample.pid != Some(pid) {
+            return false;
+        }
+    }
+    if let Some(needle) = process_needle {
+        let name = sample.process.as_deref().unwrap_or("");
+        if !name.to_ascii_lowercase().contains(needle) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn symbolicate_live_frames(
+    frames: &mut [ios_core::instruments::ResolvedCallstackFrame],
+    local_symbols: Option<&ios_core::fetchsymbols::Symbolicator>,
+    remote_symbols: Option<&ios_core::fetchsymbols::RemoteSymbolicatorClient>,
+) {
+    if let Some(sym) = local_symbols {
+        for frame in frames.iter_mut() {
+            if frame.symbol.is_some() || frame.is_kernel {
+                continue;
+            }
+            let key = frame.image_uuid.as_deref().or(frame.image_name.as_deref());
+            let lookup = frame.image_offset.unwrap_or(frame.address);
+            if let Some(hit) = sym.resolve(key, lookup) {
+                frame.image_name = Some(hit.image_name);
+                frame.image_offset = Some(hit.image_offset);
+                frame.symbol = hit.symbol;
+                frame.symbol_offset = hit.symbol_offset;
+            }
+        }
+    }
+
+    if let Some(remote) = remote_symbols {
+        let mut pending_indices = Vec::new();
+        let mut queries = Vec::new();
+        for (idx, frame) in frames.iter().enumerate() {
+            if frame.symbol.is_some() || frame.is_kernel {
+                continue;
+            }
+            if let Some(offset) = frame.image_offset {
+                pending_indices.push(idx);
+                queries.push(ios_core::fetchsymbols::SymbolicateQuery {
+                    image_uuid: frame.image_uuid.clone(),
+                    image_path: frame.image_name.clone(),
+                    offset,
+                });
+            }
+        }
+        if !queries.is_empty() {
+            let req = ios_core::fetchsymbols::SymbolicateRequest {
+                product_type: None,
+                build_version: None,
+                queries,
+            };
+            if let Ok(resp) = remote.symbolicate_batch(&req).await {
+                for (frame_idx, maybe_hit) in pending_indices.into_iter().zip(resp.results) {
+                    if let Some(hit) = maybe_hit {
+                        if let Some(frame) = frames.get_mut(frame_idx) {
+                            if let Some(name) = hit.image_name {
+                                frame.image_name = Some(name);
+                            }
+                            if hit.symbol.is_some() {
+                                frame.symbol = hit.symbol;
+                                frame.symbol_offset = hit.offset;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn sysmon_attributes(
@@ -2943,6 +3261,75 @@ mod tests {
         let (mut session, mut peer) = fps_fixture(stream, peer).await;
         let caller =
             consume_kdebug_events(&mut session, 0, &[], &[], true, std::future::ready(Ok(())));
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(caller, fps_expect_stop(&mut peer))
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn parses_callstacks_live_subcommand_and_validates_interval() {
+        let cmd = TestCli::parse_from([
+            "instruments",
+            "callstacks-live",
+            "--pid",
+            "42",
+            "--process",
+            "Demo",
+            "--interval-ms",
+            "20",
+            "--waiting-threads",
+            "--unique",
+            "--symbols-dir",
+            "syms",
+            "--symbol-server",
+            "http://127.0.0.1:3993",
+        ]);
+        match cmd.command {
+            InstrumentsSub::CallstacksLive {
+                pid,
+                process,
+                interval_ms,
+                waiting_threads,
+                unique,
+                folded,
+                symbols_dir,
+                symbol_server,
+            } => {
+                assert_eq!(pid, Some(42));
+                assert_eq!(process.as_deref(), Some("Demo"));
+                assert_eq!(interval_ms, 20);
+                assert!(waiting_threads);
+                assert!(unique);
+                assert!(!folded);
+                assert_eq!(symbols_dir, Some(std::path::PathBuf::from("syms")));
+                assert_eq!(symbol_server.as_deref(), Some("http://127.0.0.1:3993"));
+            }
+            _ => panic!("expected callstacks-live subcommand"),
+        }
+        assert!(callstack_interval_ns(0).is_err());
+        assert_eq!(callstack_interval_ns(10).unwrap(), 10_000_000);
+        assert!(callstack_interval_ns(u64::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn callstacks_live_ctrl_c_sends_stop() {
+        let (stream, peer) = tokio::io::duplex(4096);
+        let (mut session, mut peer) = fps_fixture(stream, peer).await;
+        let opts = CallstacksLiveOptions {
+            pid: None,
+            process: None,
+            interval_ms: 10,
+            waiting_threads: false,
+            unique: false,
+            folded: true,
+            symbols_dir: None,
+            symbol_server: None,
+        };
+        let caller =
+            consume_callstack_events(&mut session, &opts, None, None, std::future::ready(Ok(())));
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             tokio::join!(caller, fps_expect_stop(&mut peer))
         })

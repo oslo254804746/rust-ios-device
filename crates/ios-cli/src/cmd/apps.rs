@@ -113,10 +113,29 @@ enum AppsSub {
         )]
         name: Option<String>,
     },
-    /// Kill a running process by PID (iOS 17+ appservice)
+    /// Kill a running process by PID (iOS 17+ appservice), or watch and kill bundle IDs on launch
     Kill {
-        #[arg(help = "Process ID")]
-        pid: u64,
+        #[arg(
+            required_unless_present = "watch",
+            conflicts_with = "watch",
+            help = "Process ID"
+        )]
+        pid: Option<u64>,
+        #[arg(
+            long,
+            requires = "bundle_id",
+            conflicts_with = "pid",
+            help = "Watch applicationStateNotification: events and kill matching bundle IDs on launch until Ctrl-C"
+        )]
+        watch: bool,
+        #[arg(
+            long = "bundle-id",
+            value_name = "BUNDLE_ID",
+            requires = "watch",
+            conflicts_with = "pid",
+            help = "Bundle ID to watch and kill on launch (repeatable)"
+        )]
+        bundle_id: Vec<String>,
     },
     /// Send a signal to a process by PID (iOS 17+ appservice)
     Signal {
@@ -234,6 +253,7 @@ impl AppsCmd {
                 ..
             } | AppsSub::Upgrade { .. }
         );
+        let kill_watch = matches!(&self.sub, AppsSub::Kill { watch: true, .. });
         let budget = apps_operation_budget(&self.sub);
         let scope = crate::cmd::tunnel::NativeScope::new()?;
         let operation = Box::pin(async {
@@ -284,8 +304,8 @@ impl AppsCmd {
             // Preserve the existing heap-backed boundary for the large match.
             Box::pin(Self::run_connected(self.sub, device, ios_major, udid, json)).await
         });
-        // Staged installs own their cancellation and deadline through cleanup.
-        let result = if staged_install {
+        // Staged installs and `kill --watch` own their cancellation signal directly.
+        let result = if staged_install || kill_watch {
             operation.await
         } else {
             cancellable_apps_operation(budget, tokio::signal::ctrl_c(), operation).await
@@ -627,7 +647,20 @@ impl AppsCmd {
                     }
                 }
             }
-            AppsSub::Kill { pid } => {
+            AppsSub::Kill {
+                pid,
+                watch,
+                bundle_id,
+            } => {
+                if watch {
+                    Box::pin(run_kill_watch(&device, ios_major, bundle_id, json)).await?;
+                    return Ok(());
+                }
+                let pid = pid.ok_or_else(|| {
+                    crate::output::input_decision(
+                        "apps kill requires a <PID> or --watch --bundle-id <BUNDLE_ID>",
+                    )
+                })?;
                 match connect_appservice(&device, &udid).await {
                     Ok(mut client) => client.kill_process(pid).await?,
                     Err(e) if should_fallback_to_instruments(&e) => {
@@ -868,6 +901,205 @@ impl AppsCmd {
     }
 }
 
+async fn run_kill_watch(
+    device: &ios_core::ConnectedDevice,
+    ios_major: Option<u64>,
+    bundle_ids: Vec<String>,
+    json: bool,
+) -> Result<()> {
+    use ios_core::dtx::{archived_object, SharedDtxConnection};
+    use ios_core::instruments::notifications::SharedNotificationClient;
+    use std::collections::{HashMap, HashSet};
+
+    if bundle_ids.is_empty() {
+        return Err(crate::output::input_decision(
+            "--watch requires at least one --bundle-id",
+        ));
+    }
+
+    let watched_bundles: HashSet<String> = bundle_ids.iter().cloned().collect();
+    let exec_names: HashMap<String, String> = resolve_bundle_exec_names(device, &bundle_ids).await;
+
+    let stream = connect_apps_instruments(device, ios_major).await?;
+    let shared = SharedDtxConnection::new(stream);
+    let mut notifications = SharedNotificationClient::connect(&shared)
+        .await
+        .context("DTX mobile notifications error")?;
+    let proc_ctrl = shared
+        .request_channel(ios_core::instruments::PROCESS_CTRL_SVC)
+        .await
+        .context("DTX process control error")?;
+
+    crate::output::write_error_line(format_args!(
+        "Watching applicationStateNotification: for {} bundle ID(s) (Ctrl+C to stop)...",
+        watched_bundles.len()
+    ))?;
+
+    let mut result = Ok(());
+    loop {
+        let next = tokio::select! {
+            biased;
+            signal = tokio::signal::ctrl_c() => {
+                if let Err(err) = signal {
+                    result = Err(anyhow::Error::new(err).context("apps kill --watch signal error"));
+                }
+                break;
+            }
+            event = notifications.next_notification() => event,
+        };
+
+        let event = match next {
+            Ok(event) => event,
+            Err(err) => {
+                result = Err(anyhow::Error::new(err).context("DTX notification stream error"));
+                break;
+            }
+        };
+
+        let Some((pid, target)) =
+            match_app_state_kill_target(&event, &watched_bundles, &exec_names)
+        else {
+            continue;
+        };
+
+        let pid_arg = archived_object(ios_core::archive_int(pid as i64));
+        if let Err(err) = proc_ctrl.method_call_async("killPid:", &[pid_arg]).await {
+            result = Err(anyhow::Error::new(err).context("DTX killPid: error"));
+            break;
+        }
+
+        if json {
+            let line = serde_json::json!({
+                "process": target,
+                "pid": pid,
+                "killed": true,
+            });
+            crate::output::write_formatted(format_args!("{line}\n"))?;
+        } else {
+            crate::output::write_formatted(format_args!("Killed {target} (pid {pid})\n"))?;
+        }
+    }
+
+    let _ = notifications.disable().await;
+    let _ = shared.close(Duration::from_secs(2)).await;
+    result
+}
+
+async fn resolve_bundle_exec_names(
+    device: &ios_core::ConnectedDevice,
+    bundle_ids: &[String],
+) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let stream = match device
+        .connect_service_with_timeout(
+            ios_core::apps::INSTALLATION_PROXY_SERVICE,
+            Duration::from_secs(15),
+        )
+        .await
+    {
+        Ok(stream) => stream,
+        Err(err) => {
+            tracing::warn!(
+                error = %ios_core::redaction::diagnostic_error(&err),
+                "could not resolve CFBundleExecutable names; matching bundle IDs directly"
+            );
+            return map;
+        }
+    };
+    let mut proxy = ios_core::apps::InstallationProxy::new(stream);
+    for bundle_id in bundle_ids {
+        match proxy
+            .lookup_app_with_attributes(bundle_id, &["CFBundleExecutable"])
+            .await
+        {
+            Ok(Some(app)) => {
+                if let Some(exec_name) = app
+                    .extra
+                    .get("CFBundleExecutable")
+                    .and_then(plist::Value::as_string)
+                    .filter(|name| !name.is_empty())
+                {
+                    map.insert(exec_name.to_string(), bundle_id.clone());
+                }
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    bundle = %ios_core::redaction::diagnostic_id(bundle_id),
+                    "bundle ID not currently installed; watching for future bundle ID notifications"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %ios_core::redaction::diagnostic_error(&err),
+                    "CFBundleExecutable lookup failed; continuing watch"
+                );
+                break;
+            }
+        }
+    }
+    map
+}
+
+fn match_app_state_kill_target(
+    event: &ios_core::instruments::NotificationEvent,
+    bundle_ids: &std::collections::HashSet<String>,
+    exec_names: &std::collections::HashMap<String, String>,
+) -> Option<(u64, String)> {
+    use ios_core::dtx::NSObject;
+
+    if event.selector != "applicationStateNotification:" {
+        return None;
+    }
+    let NSObject::Dict(dict) = &event.payload else {
+        return None;
+    };
+    let pid = match dict.get("pid") {
+        Some(NSObject::Int(n)) if *n > 0 => *n as u64,
+        Some(NSObject::Uint(n)) if *n > 0 => *n,
+        _ => return None,
+    };
+
+    if let Some(NSObject::String(desc)) = dict.get("state_description") {
+        if !desc.to_ascii_lowercase().contains("running") {
+            return None;
+        }
+    } else if let Some(state_num) = dict.get("State").or_else(|| dict.get("state")) {
+        match state_num {
+            NSObject::Int(n) if *n < 4 => return None,
+            NSObject::Uint(n) if *n < 4 => return None,
+            _ => {}
+        }
+    }
+
+    for key in [
+        "ApplicationBundleIdentifier",
+        "bundleIdentifier",
+        "bundleID",
+        "bundle_id",
+        "SBApplicationStateDisplayIDKey",
+        "displayID",
+    ] {
+        if let Some(NSObject::String(id)) = dict.get(key) {
+            if bundle_ids.contains(id) {
+                return Some((pid, id.clone()));
+            }
+        }
+    }
+
+    for key in ["execName", "appName"] {
+        if let Some(NSObject::String(name)) = dict.get(key) {
+            if let Some(bundle_id) = exec_names.get(name) {
+                return Some((pid, bundle_id.clone()));
+            }
+            if bundle_ids.contains(name) {
+                return Some((pid, name.clone()));
+            }
+        }
+    }
+
+    None
+}
+
 async fn connect_apps_instruments(
     device: &ios_core::ConnectedDevice,
     major: Option<u64>,
@@ -896,7 +1128,7 @@ async fn connect_apps_instruments(
 
 fn apps_operation_budget(sub: &AppsSub) -> Option<Duration> {
     match sub {
-        AppsSub::Monitor { .. } => None,
+        AppsSub::Monitor { .. } | AppsSub::Kill { watch: true, .. } => None,
         AppsSub::Install { .. }
         | AppsSub::Upgrade { .. }
         | AppsSub::Archive { .. }
@@ -1960,7 +2192,9 @@ mod tests {
             }
         ));
         assert!(apps_subcommand_requires_version_probe(&AppsSub::Kill {
-            pid: 1
+            pid: Some(1),
+            watch: false,
+            bundle_id: Vec::new(),
         }));
         assert!(apps_subcommand_requires_version_probe(&AppsSub::Signal {
             pid: 1,
@@ -2218,6 +2452,140 @@ mod tests {
     fn pkill_instruments_fallback_is_limited_to_sigkill() {
         assert!(pkill_signal_allows_instruments_fallback(9));
         assert!(!pkill_signal_allows_instruments_fallback(15));
+    }
+
+    #[test]
+    fn parses_apps_kill_pid_and_watch_flags_with_conflicts() {
+        let by_pid = TestCli::parse_from(["apps", "kill", "1234"]);
+        match by_pid.command {
+            AppsSub::Kill {
+                pid,
+                watch,
+                ref bundle_id,
+            } => {
+                assert_eq!(pid, Some(1234));
+                assert!(!watch);
+                assert!(bundle_id.is_empty());
+            }
+            _ => panic!("expected kill subcommand"),
+        }
+
+        let watch = TestCli::parse_from([
+            "apps",
+            "kill",
+            "--watch",
+            "--bundle-id",
+            "com.example.One",
+            "--bundle-id",
+            "com.example.Two",
+        ]);
+        match watch.command {
+            AppsSub::Kill {
+                pid,
+                watch,
+                ref bundle_id,
+            } => {
+                assert_eq!(pid, None);
+                assert!(watch);
+                assert_eq!(*bundle_id, vec!["com.example.One", "com.example.Two"]);
+            }
+            _ => panic!("expected kill --watch subcommand"),
+        }
+        assert_eq!(apps_operation_budget(&watch.command), None);
+
+        assert!(TestCli::try_parse_from(["apps", "kill", "--watch"]).is_err());
+        assert!(
+            TestCli::try_parse_from(["apps", "kill", "42", "--watch", "--bundle-id", "a.b"])
+                .is_err()
+        );
+        assert!(TestCli::try_parse_from(["apps", "kill", "42", "--bundle-id", "a.b"]).is_err());
+        assert!(TestCli::try_parse_from(["apps", "kill"]).is_err());
+    }
+
+    #[test]
+    fn match_app_state_kill_target_checks_bundle_id_exec_name_state_and_positive_pid() {
+        use ios_core::dtx::NSObject;
+        use ios_core::instruments::NotificationEvent;
+        use std::collections::{HashMap, HashSet};
+
+        let bundle_ids = HashSet::from(["com.example.Target".to_string()]);
+        let exec_names =
+            HashMap::from([("TargetExec".to_string(), "com.example.Target".to_string())]);
+
+        let make_event = |selector: &str, entries: Vec<(&str, NSObject)>| NotificationEvent {
+            selector: selector.to_string(),
+            channel_code: 0,
+            payload: NSObject::Dict(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+            ),
+        };
+
+        let by_bundle = make_event(
+            "applicationStateNotification:",
+            vec![
+                (
+                    "ApplicationBundleIdentifier",
+                    NSObject::String("com.example.Target".into()),
+                ),
+                ("pid", NSObject::Int(4321)),
+                ("state_description", NSObject::String("Running".into())),
+            ],
+        );
+        assert_eq!(
+            match_app_state_kill_target(&by_bundle, &bundle_ids, &exec_names),
+            Some((4321, "com.example.Target".to_string()))
+        );
+
+        let by_exec = make_event(
+            "applicationStateNotification:",
+            vec![
+                ("execName", NSObject::String("TargetExec".into())),
+                ("pid", NSObject::Uint(99)),
+                ("state", NSObject::Int(4)),
+            ],
+        );
+        assert_eq!(
+            match_app_state_kill_target(&by_exec, &bundle_ids, &exec_names),
+            Some((99, "com.example.Target".to_string()))
+        );
+
+        let zero_pid = make_event(
+            "applicationStateNotification:",
+            vec![
+                ("execName", NSObject::String("TargetExec".into())),
+                ("pid", NSObject::Int(0)),
+                ("state_description", NSObject::String("Running".into())),
+            ],
+        );
+        assert_eq!(
+            match_app_state_kill_target(&zero_pid, &bundle_ids, &exec_names),
+            None
+        );
+
+        let terminated = make_event(
+            "applicationStateNotification:",
+            vec![
+                ("execName", NSObject::String("TargetExec".into())),
+                ("pid", NSObject::Int(123)),
+                ("state_description", NSObject::String("Terminated".into())),
+            ],
+        );
+        assert_eq!(
+            match_app_state_kill_target(&terminated, &bundle_ids, &exec_names),
+            None
+        );
+
+        let memory = make_event(
+            "memoryLevelNotification:",
+            vec![("pid", NSObject::Int(123))],
+        );
+        assert_eq!(
+            match_app_state_kill_target(&memory, &bundle_ids, &exec_names),
+            None
+        );
     }
 }
 

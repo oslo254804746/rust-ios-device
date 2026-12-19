@@ -93,6 +93,152 @@ impl Reporter for NativeReporter {
     }
 }
 
+pub(super) struct FlaggingReporter<R> {
+    inner: R,
+    became_ready: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<R> FlaggingReporter<R> {
+    pub(super) fn new(inner: R, became_ready: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            inner,
+            became_ready,
+        }
+    }
+}
+
+impl<R: Reporter> Reporter for FlaggingReporter<R> {
+    fn ready(
+        &self,
+        udid: &str,
+        mode: &str,
+        script_mode: bool,
+        device: &impl Device,
+        server_address: &str,
+        rsd_port: u16,
+    ) -> std::io::Result<()> {
+        self.inner
+            .ready(udid, mode, script_mode, device, server_address, rsd_port)?;
+        self.became_ready
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+pub(super) const RECONNECT_BACKOFF_SECS: [u64; 3] = [1, 2, 5];
+
+pub(super) fn reconnect_backoff_delay(attempt: usize) -> Duration {
+    let index = attempt.min(RECONNECT_BACKOFF_SECS.len() - 1);
+    Duration::from_secs(RECONNECT_BACKOFF_SECS[index])
+}
+
+pub(super) async fn wait_for_stop(
+    mut rx: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(super) async fn run_with_reconnect<F, Fut, S>(
+    run_once: F,
+    signal: S,
+    on_retry: impl FnMut(usize, Duration, &anyhow::Error),
+) -> Result<()>
+where
+    F: FnMut(tokio::sync::watch::Receiver<bool>, Arc<std::sync::atomic::AtomicBool>) -> Fut,
+    Fut: Future<Output = Result<()>>,
+    S: Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    run_with_reconnect_using(run_once, signal, reconnect_backoff_delay, on_retry).await
+}
+
+pub(super) async fn run_with_reconnect_using<F, Fut, S>(
+    mut run_once: F,
+    signal: S,
+    backoff_fn: impl Fn(usize) -> Duration,
+    mut on_retry: impl FnMut(usize, Duration, &anyhow::Error),
+) -> Result<()>
+where
+    F: FnMut(tokio::sync::watch::Receiver<bool>, Arc<std::sync::atomic::AtomicBool>) -> Fut,
+    Fut: Future<Output = Result<()>>,
+    S: Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let signal_error = Arc::new(std::sync::Mutex::new(None::<std::io::Error>));
+    let task_stopped = stopped.clone();
+    let task_error = signal_error.clone();
+    let signal_task = tokio::spawn(async move {
+        if let Err(err) = signal.await {
+            let mut guard = task_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(err);
+        }
+        task_stopped.store(true, Ordering::SeqCst);
+        let _ = stop_tx.send_replace(true);
+    });
+    let _abort_guard = AbortOnDrop(signal_task.abort_handle());
+
+    let take_signal_result = || -> Result<()> {
+        let mut guard = signal_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.take() {
+            Some(err) => Err(err.into()),
+            None => Ok(()),
+        }
+    };
+
+    let became_ready = Arc::new(AtomicBool::new(false));
+    let mut attempt = 0usize;
+    loop {
+        if stopped.load(Ordering::SeqCst) {
+            return take_signal_result();
+        }
+        became_ready.store(false, Ordering::SeqCst);
+        match run_once(stop_rx.clone(), became_ready.clone()).await {
+            Ok(()) => return take_signal_result(),
+            Err(err) => {
+                if stopped.load(Ordering::SeqCst) {
+                    return take_signal_result();
+                }
+                if err
+                    .chain()
+                    .any(|cause| cause.is::<ios_core::OperationCancelled>())
+                {
+                    return Err(err);
+                }
+                if became_ready.swap(false, Ordering::SeqCst) {
+                    attempt = 0;
+                }
+                let delay = backoff_fn(attempt);
+                on_retry(attempt, delay, &err);
+                attempt = attempt.saturating_add(1);
+                tokio::select! {
+                    biased;
+                    _ = wait_for_stop(stop_rx.clone()) => return take_signal_result(),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Request<'a> {
     pub(super) udid: &'a str,
     pub(super) opts: ConnectOptions,
@@ -247,5 +393,100 @@ mod disconnect_tests {
         .expect("disconnect monitor must not hang")
         .unwrap_err();
         assert_eq!(error.to_string(), "tunnel disconnected");
+    }
+
+    #[test]
+    fn reconnect_backoff_schedule_is_bounded() {
+        assert_eq!(reconnect_backoff_delay(0), Duration::from_secs(1));
+        assert_eq!(reconnect_backoff_delay(1), Duration::from_secs(2));
+        assert_eq!(reconnect_backoff_delay(2), Duration::from_secs(5));
+        assert_eq!(reconnect_backoff_delay(10), Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn reconnect_retries_with_backoff_resets_after_ready_and_exits_on_signal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<(usize, Duration)>::new()));
+        let (tx, rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+        let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+
+        let attempts_cb = attempts.clone();
+        let tx_cb = tx.clone();
+        let recorded_cb = recorded.clone();
+        run_with_reconnect_using(
+            move |_stop_rx, became_ready| {
+                let attempts_cb = attempts_cb.clone();
+                let tx_cb = tx_cb.clone();
+                async move {
+                    let n = attempts_cb.fetch_add(1, Ordering::SeqCst);
+                    match n {
+                        0 | 1 => Err(anyhow::anyhow!("tunnel disconnected")),
+                        2 => {
+                            became_ready.store(true, Ordering::SeqCst);
+                            Err(anyhow::anyhow!("tunnel disconnected"))
+                        }
+                        _ => {
+                            if let Some(sender) = tx_cb.lock().unwrap().take() {
+                                let _ = sender.send(Ok(()));
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            Ok(())
+                        }
+                    }
+                }
+            },
+            async move { rx.await.unwrap_or(Ok(())) },
+            |attempt| Duration::from_millis((attempt as u64 + 1) * 5),
+            move |attempt, delay, _err| {
+                recorded_cb.lock().unwrap().push((attempt, delay));
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![
+                (0, Duration::from_millis(5)),
+                (1, Duration::from_millis(10)),
+                (0, Duration::from_millis(5)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_cancels_during_backoff_sleep_and_propagates_operation_cancelled() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+        let task = tokio::spawn(async move {
+            run_with_reconnect_using(
+                |_stop, _ready| async { Err(anyhow::anyhow!("transient failure")) },
+                async move { rx.await.unwrap_or(Ok(())) },
+                |_| Duration::from_secs(60),
+                |_, _, _| {},
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(Ok(())).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("reconnect loop must cancel promptly during sleep")
+            .unwrap()
+            .unwrap();
+
+        let err = run_with_reconnect_using(
+            |_stop, _ready| async { Err(anyhow::Error::new(ios_core::OperationCancelled::new())) },
+            std::future::pending::<std::io::Result<()>>(),
+            |_| Duration::from_secs(1),
+            |_, _, _| panic!("must not retry OperationCancelled"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err
+            .chain()
+            .any(|cause| cause.is::<ios_core::OperationCancelled>()));
     }
 }

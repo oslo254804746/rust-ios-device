@@ -129,6 +129,89 @@ pub struct CrashImage {
     pub raw: serde_json::Value,
 }
 
+/// Classification of an IPS JSON v2 report by `bug_type` and body structure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpsReportKind {
+    Crash,
+    Stackshot,
+    KernelPanic,
+    Spindump,
+    Other(String),
+}
+
+/// Normalized callstack frame from an IPS v2 crash, stackshot, panic, or spindump report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IpsFrame {
+    pub image_index: Option<usize>,
+    pub image_name: Option<String>,
+    pub image_uuid: Option<String>,
+    pub image_offset: Option<u64>,
+    pub image_base: Option<u64>,
+    pub symbol: Option<String>,
+    pub symbol_location: Option<u64>,
+    pub address: Option<u64>,
+    pub is_kernel: bool,
+}
+
+/// Normalized thread entry inside an [`IpsProcess`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IpsThread {
+    pub id: Option<u64>,
+    pub name: Option<String>,
+    pub queue: Option<String>,
+    pub triggered: bool,
+    pub state: Vec<String>,
+    pub running: bool,
+    pub frames: Vec<IpsFrame>,
+}
+
+/// Normalized process snapshot inside a [`ParsedIpsReport`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IpsProcess {
+    pub pid: Option<u64>,
+    pub name: String,
+    pub resident_memory_bytes: Option<u64>,
+    pub times_throttled: Option<u64>,
+    pub threads: Vec<IpsThread>,
+    pub images: Vec<CrashImage>,
+}
+
+/// Structured fields parsed from an IPS `bug_type == "210"` kernel panic report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KernelPanicDetails {
+    pub panic_string: Option<String>,
+    pub panic_caller: Option<u64>,
+    pub debugger_message: Option<String>,
+    pub os_version: Option<String>,
+    pub kernel_version: Option<String>,
+    pub kernel_uuid: Option<String>,
+    pub panicked_task_pid: Option<u64>,
+    pub panicked_task_name: Option<String>,
+    pub panicked_thread_id: Option<u64>,
+    pub kexts_in_backtrace: Vec<String>,
+}
+
+/// Typed IPS JSON v2 report supporting stackshots (`288`), kernel panics (`210`),
+/// spindumps, and single-process crash reports (`309`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ParsedIpsReport {
+    pub path: String,
+    pub bug_type: Option<String>,
+    pub kind: IpsReportKind,
+    pub incident_id: Option<String>,
+    pub timestamp: Option<String>,
+    pub os_version: Option<String>,
+    pub product_type: Option<String>,
+    pub exception: Option<String>,
+    pub termination: Option<String>,
+    pub triggered_thread: Option<u64>,
+    pub images: Vec<CrashImage>,
+    pub processes: Vec<IpsProcess>,
+    pub panic: Option<KernelPanicDetails>,
+    pub raw: serde_json::Value,
+}
+
 /// Bounded polling options for [`CrashReportClient::watch_reports`].
 #[derive(Debug, Clone)]
 pub struct CrashWatchOptions {
@@ -576,6 +659,522 @@ pub fn parse_report_bytes(path: &str, data: &[u8]) -> Result<ParsedCrashReport, 
         return parse_legacy_crash(path, data);
     }
     parse_ips(path, data)
+}
+
+/// Parse an IPS JSON v2 report (`bug_type` `288` stackshot, `210` kernel panic,
+/// spindump, or `309` crash report) into a typed multi-process view.
+pub fn parse_ips_report_bytes(
+    path: &str,
+    data: &[u8],
+) -> Result<ParsedIpsReport, CrashReportError> {
+    if data.len() > MAX_CRASH_REPORT_BYTES {
+        return Err(CrashReportError::Protocol(format!(
+            "crash report exceeds {MAX_CRASH_REPORT_BYTES} byte limit"
+        )));
+    }
+    let text = std::str::from_utf8(data)
+        .map_err(|error| report_parse_error("decode IPS report UTF-8", error))?;
+    let (header_text, body_text) = text
+        .split_once('\n')
+        .ok_or_else(|| CrashReportError::Protocol(".ips report is missing its JSON body".into()))?;
+    let header: serde_json::Value = serde_json::from_str(header_text.trim())
+        .map_err(|error| report_parse_error("decode IPS report header JSON", error))?;
+    let body: serde_json::Value = match serde_json::from_str(body_text.trim()) {
+        Ok(body) => body,
+        Err(orig_err) => {
+            if let Some(repaired) = repair_embedded_panic_newline(body_text) {
+                serde_json::from_str(repaired.trim())
+                    .map_err(|error| report_parse_error("decode IPS report body JSON", error))?
+            } else {
+                return Err(report_parse_error("decode IPS report body JSON", orig_err));
+            }
+        }
+    };
+    if !header.is_object() || !body.is_object() {
+        return Err(CrashReportError::Protocol(
+            ".ips header and body must be JSON objects".into(),
+        ));
+    }
+
+    let sources = [&body, &header];
+    let bug_type = first_string(&sources, &["bug_type"]);
+    let kind = classify_ips_kind(bug_type.as_deref(), &body);
+    let images = parse_ips_images(&body);
+    let image_sources = parse_ips_image_sources(&body);
+    let triggered_thread = first_u64(
+        &sources,
+        &["faultingThread", "triggeredThread", "triggered_thread"],
+    );
+
+    let panic = if matches!(kind, IpsReportKind::KernelPanic) {
+        let panic_text = body
+            .get("panicString")
+            .or_else(|| body.get("string"))
+            .and_then(serde_json::Value::as_str);
+        panic_text.map(parse_kernel_panic_details)
+    } else {
+        None
+    };
+
+    let mut processes = parse_ips_processes(&body, &images, &image_sources, triggered_thread);
+    if processes.is_empty() && matches!(kind, IpsReportKind::Crash | IpsReportKind::Other(_)) {
+        let proc_name = first_string(&sources, &["name", "procName", "processName"])
+            .unwrap_or_else(|| "unknown".to_string());
+        let pid = first_u64(&sources, &["pid", "processId"]);
+        let threads = parse_ips_threads_array(&body, &images, &image_sources, triggered_thread);
+        if !threads.is_empty()
+            || pid.is_some()
+            || first_string(&sources, &["name", "procName", "processName"]).is_some()
+        {
+            processes.push(IpsProcess {
+                pid,
+                name: proc_name,
+                resident_memory_bytes: body.get("residentMemoryBytes").and_then(value_to_u64),
+                times_throttled: body.get("timesThrottled").and_then(value_to_u64),
+                threads,
+                images: images.clone(),
+            });
+        }
+    }
+
+    Ok(ParsedIpsReport {
+        path: path.to_string(),
+        bug_type,
+        kind,
+        incident_id: first_string(&sources, &["incident_id", "incidentId"]),
+        timestamp: first_string(&sources, &["timestamp", "date", "captureTime"]),
+        os_version: first_string(&sources, &["os_version", "osVersion"])
+            .or_else(|| panic.as_ref().and_then(|p| p.os_version.clone())),
+        product_type: first_string(&sources, &["modelCode", "productType", "machine"]),
+        exception: nested_string(&sources, &["exception"], &["type", "exceptionType"])
+            .or_else(|| first_string(&sources, &["exceptionType"])),
+        termination: nested_string(&sources, &["termination"], &["reason", "by"])
+            .or_else(|| first_string(&sources, &["terminationReason"])),
+        triggered_thread,
+        images,
+        processes,
+        panic,
+        raw: serde_json::json!({ "header": header, "body": body }),
+    })
+}
+
+fn repair_embedded_panic_newline(body_text: &str) -> Option<String> {
+    let (head, rest) = body_text.split_once("\n  \n")?;
+    let (_, tail) = rest.split_once("\",")?;
+    let mut repaired = String::with_capacity(head.len() + 2 + tail.len());
+    repaired.push_str(head);
+    repaired.push_str("\",");
+    repaired.push_str(tail);
+    Some(repaired)
+}
+
+fn classify_ips_kind(bug_type: Option<&str>, body: &serde_json::Value) -> IpsReportKind {
+    match bug_type {
+        Some("288" | "186" | "188" | "509") => IpsReportKind::Stackshot,
+        Some("210" | "110" | "151" | "10") => IpsReportKind::KernelPanic,
+        Some("11" | "45" | "207" | "222" | "223" | "228" | "310" | "328") => {
+            IpsReportKind::Spindump
+        }
+        Some("309" | "109" | "327" | "385") => IpsReportKind::Crash,
+        _ if body.get("panicString").is_some() => IpsReportKind::KernelPanic,
+        _ if body.get("callTree").is_some() || body.get("spindump").is_some() => {
+            IpsReportKind::Spindump
+        }
+        _ if body.get("processByPid").is_some() => IpsReportKind::Stackshot,
+        Some(other) => IpsReportKind::Other(other.to_string()),
+        None => IpsReportKind::Other("unknown".to_string()),
+    }
+}
+
+fn parse_ips_images(body: &serde_json::Value) -> Vec<CrashImage> {
+    if let Some(arr) = body
+        .get("binaryImages")
+        .and_then(serde_json::Value::as_array)
+    {
+        return arr
+            .iter()
+            .map(|entry| {
+                if let Some(tuple) = entry.as_array() {
+                    let uuid = tuple.first().and_then(value_to_string);
+                    let base = tuple.get(1).and_then(value_to_u64);
+                    let path = tuple.get(3).and_then(value_to_string);
+                    let source = tuple.get(2).and_then(value_to_string);
+                    let name = path
+                        .as_deref()
+                        .map(|p| path_basename(p).to_string())
+                        .or_else(|| source.filter(|s| s.len() > 1))
+                        .or_else(|| uuid.clone());
+                    let mut obj = serde_json::Map::new();
+                    if let Some(b) = base {
+                        obj.insert("base".to_string(), serde_json::Value::from(b));
+                    }
+                    if let Some(u) = &uuid {
+                        obj.insert("uuid".to_string(), serde_json::Value::String(u.clone()));
+                    }
+                    if let Some(p) = &path {
+                        obj.insert("path".to_string(), serde_json::Value::String(p.clone()));
+                    }
+                    CrashImage {
+                        name,
+                        path,
+                        uuid,
+                        raw: serde_json::Value::Object(obj),
+                    }
+                } else {
+                    CrashImage {
+                        name: entry.get("name").and_then(value_to_string),
+                        path: entry.get("path").and_then(value_to_string),
+                        uuid: entry.get("uuid").and_then(value_to_string),
+                        raw: entry.clone(),
+                    }
+                }
+            })
+            .collect();
+    }
+    parse_images(body)
+}
+
+fn parse_ips_image_sources(body: &serde_json::Value) -> Vec<Option<String>> {
+    let Some(arr) = body
+        .get("binaryImages")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|entry| {
+            if let Some(tuple) = entry.as_array() {
+                tuple.get(2).and_then(value_to_string)
+            } else {
+                entry.get("source").and_then(value_to_string)
+            }
+        })
+        .collect()
+}
+
+fn parse_ips_processes(
+    body: &serde_json::Value,
+    images: &[CrashImage],
+    image_sources: &[Option<String>],
+    triggered_thread: Option<u64>,
+) -> Vec<IpsProcess> {
+    let mut out = Vec::new();
+    if let Some(by_pid) = body
+        .get("processByPid")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (pid_key, proc_val) in by_pid {
+            let pid = proc_val
+                .get("pid")
+                .and_then(value_to_u64)
+                .or_else(|| pid_key.parse::<u64>().ok());
+            let name = proc_val
+                .get("procname")
+                .or_else(|| proc_val.get("name"))
+                .or_else(|| proc_val.get("processName"))
+                .and_then(value_to_string)
+                .unwrap_or_else(|| format!("pid {}", pid.unwrap_or(0)));
+            let threads =
+                parse_ips_process_threads(proc_val, images, image_sources, triggered_thread);
+            let proc_images =
+                if proc_val.get("usedImages").is_some() || proc_val.get("binaryImages").is_some() {
+                    parse_ips_images(proc_val)
+                } else {
+                    Vec::new()
+                };
+            out.push(IpsProcess {
+                pid,
+                name,
+                resident_memory_bytes: proc_val.get("residentMemoryBytes").and_then(value_to_u64),
+                times_throttled: proc_val.get("timesThrottled").and_then(value_to_u64),
+                threads,
+                images: proc_images,
+            });
+        }
+        out.sort_by_key(|p| p.pid.unwrap_or(u64::MAX));
+        return out;
+    }
+
+    if let Some(arr) = body.get("processes").and_then(serde_json::Value::as_array) {
+        for proc_val in arr {
+            let pid = proc_val.get("pid").and_then(value_to_u64);
+            let name = proc_val
+                .get("procname")
+                .or_else(|| proc_val.get("name"))
+                .and_then(value_to_string)
+                .unwrap_or_else(|| format!("pid {}", pid.unwrap_or(0)));
+            let threads =
+                parse_ips_process_threads(proc_val, images, image_sources, triggered_thread);
+            out.push(IpsProcess {
+                pid,
+                name,
+                resident_memory_bytes: proc_val.get("residentMemoryBytes").and_then(value_to_u64),
+                times_throttled: proc_val.get("timesThrottled").and_then(value_to_u64),
+                threads,
+                images: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
+fn parse_ips_process_threads(
+    proc_val: &serde_json::Value,
+    images: &[CrashImage],
+    image_sources: &[Option<String>],
+    triggered_thread: Option<u64>,
+) -> Vec<IpsThread> {
+    if let Some(by_tid) = proc_val
+        .get("threadById")
+        .and_then(serde_json::Value::as_object)
+    {
+        let mut threads: Vec<IpsThread> = by_tid
+            .iter()
+            .map(|(tid_key, t_val)| {
+                let id = t_val
+                    .get("id")
+                    .and_then(value_to_u64)
+                    .or_else(|| tid_key.parse::<u64>().ok());
+                parse_single_ips_thread(t_val, id, None, images, image_sources, triggered_thread)
+            })
+            .collect();
+        threads.sort_by_key(|t| t.id.unwrap_or(u64::MAX));
+        return threads;
+    }
+    parse_ips_threads_array(proc_val, images, image_sources, triggered_thread)
+}
+
+fn parse_ips_threads_array(
+    container: &serde_json::Value,
+    images: &[CrashImage],
+    image_sources: &[Option<String>],
+    triggered_thread: Option<u64>,
+) -> Vec<IpsThread> {
+    container
+        .get("threads")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(idx, t_val)| {
+            let id = t_val.get("id").and_then(value_to_u64);
+            parse_single_ips_thread(
+                t_val,
+                id,
+                Some(idx as u64),
+                images,
+                image_sources,
+                triggered_thread,
+            )
+        })
+        .collect()
+}
+
+fn parse_single_ips_thread(
+    t_val: &serde_json::Value,
+    id: Option<u64>,
+    index: Option<u64>,
+    images: &[CrashImage],
+    image_sources: &[Option<String>],
+    triggered_thread: Option<u64>,
+) -> IpsThread {
+    let state = match t_val.get("state") {
+        Some(serde_json::Value::Array(items)) => items.iter().filter_map(value_to_string).collect(),
+        Some(serde_json::Value::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    };
+    let explicit_triggered = t_val
+        .get("triggered")
+        .or_else(|| t_val.get("crashed"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let triggered = explicit_triggered
+        || (triggered_thread.is_some() && (triggered_thread == id || triggered_thread == index));
+    let running = t_val
+        .get("onCPU")
+        .or_else(|| t_val.get("running"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || state.iter().any(|s| {
+            let upper = s.to_ascii_uppercase();
+            upper == "TH_RUN" || upper == "RUNNING" || upper == "ON_CPU" || upper == "ONCPU"
+        });
+    let frames = t_val
+        .get("frames")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|f_val| parse_ips_frame(f_val, images, image_sources))
+        .collect();
+
+    IpsThread {
+        id,
+        name: t_val.get("name").and_then(value_to_string),
+        queue: t_val
+            .get("queue")
+            .or_else(|| t_val.get("dispatchQueue"))
+            .and_then(value_to_string),
+        triggered,
+        state,
+        running,
+        frames,
+    }
+}
+
+fn parse_ips_frame(
+    f_val: &serde_json::Value,
+    images: &[CrashImage],
+    image_sources: &[Option<String>],
+) -> IpsFrame {
+    if let Some(tuple) = f_val.as_array() {
+        let image_index = tuple
+            .first()
+            .and_then(value_to_u64)
+            .and_then(|v| usize::try_from(v).ok());
+        let image_offset = tuple.get(1).and_then(value_to_u64);
+        let image = image_index.and_then(|idx| images.get(idx));
+        let image_base = image.and_then(|img| img.raw.get("base").and_then(value_to_u64));
+        let source = image_index
+            .and_then(|idx| image_sources.get(idx))
+            .and_then(Option::as_deref);
+        let is_kernel = matches!(source, Some("K" | "kernel" | "Kernel" | "P" | "T"));
+        let address = match (image_base, image_offset) {
+            (Some(base), Some(off)) => base.checked_add(off),
+            _ => None,
+        };
+        return IpsFrame {
+            image_index,
+            image_name: image.and_then(|img| img.name.clone().or_else(|| img.path.clone())),
+            image_uuid: image.and_then(|img| img.uuid.clone()),
+            image_offset,
+            image_base,
+            symbol: None,
+            symbol_location: None,
+            address,
+            is_kernel,
+        };
+    }
+
+    let image_index = f_val
+        .get("imageIndex")
+        .and_then(value_to_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    let image = image_index.and_then(|idx| images.get(idx));
+    let image_offset = f_val.get("imageOffset").and_then(value_to_u64);
+    let image_base = image.and_then(|img| img.raw.get("base").and_then(value_to_u64));
+    let address =
+        f_val
+            .get("address")
+            .and_then(value_to_u64)
+            .or_else(|| match (image_base, image_offset) {
+                (Some(base), Some(off)) => base.checked_add(off),
+                _ => None,
+            });
+    let source = image_index
+        .and_then(|idx| image_sources.get(idx))
+        .and_then(Option::as_deref);
+    let is_kernel = f_val
+        .get("kernel")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || matches!(source, Some("K" | "kernel" | "Kernel" | "P" | "T"));
+
+    IpsFrame {
+        image_index,
+        image_name: image
+            .and_then(|img| img.name.clone().or_else(|| img.path.clone()))
+            .or_else(|| f_val.get("image").and_then(value_to_string)),
+        image_uuid: image.and_then(|img| img.uuid.clone()),
+        image_offset,
+        image_base,
+        symbol: f_val.get("symbol").and_then(value_to_string),
+        symbol_location: f_val.get("symbolLocation").and_then(value_to_u64),
+        address,
+        is_kernel,
+    }
+}
+
+fn parse_kernel_panic_details(text: &str) -> KernelPanicDetails {
+    let mut details = KernelPanicDetails {
+        panic_string: None,
+        panic_caller: None,
+        debugger_message: None,
+        os_version: None,
+        kernel_version: None,
+        kernel_uuid: None,
+        panicked_task_pid: None,
+        panicked_task_name: None,
+        panicked_thread_id: None,
+        kexts_in_backtrace: Vec::new(),
+    };
+
+    let mut in_kexts = false;
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if idx == 0 && !trimmed.is_empty() {
+            if let Some(after_caller) = trimmed.strip_prefix("panic(") {
+                if let Some((meta, msg)) = after_caller.split_once("): ") {
+                    details.panic_string = nonempty(msg.trim());
+                    if let Some((_, caller_hex)) = meta.split_once("caller ") {
+                        details.panic_caller = parse_hex_u64(caller_hex.trim());
+                    }
+                } else {
+                    details.panic_string = Some(trimmed.to_string());
+                }
+            } else {
+                details.panic_string = Some(trimmed.to_string());
+            }
+        }
+        if trimmed == "Kernel Extensions in backtrace:" {
+            in_kexts = true;
+            continue;
+        }
+        if in_kexts {
+            if trimmed.is_empty() {
+                in_kexts = false;
+                continue;
+            }
+            if !trimmed.starts_with("dependency:") {
+                details.kexts_in_backtrace.push(trimmed.to_string());
+            }
+            continue;
+        }
+        if let Some(val) = trimmed.strip_prefix("Debugger message:") {
+            details.debugger_message = nonempty(val.trim());
+        } else if let Some(val) = trimmed.strip_prefix("OS version:") {
+            details.os_version = nonempty(val.trim());
+        } else if let Some(val) = trimmed.strip_prefix("Kernel version:") {
+            details.kernel_version = nonempty(val.trim());
+        } else if let Some(val) = trimmed
+            .strip_prefix("Fileset Kernelcache UUID:")
+            .or_else(|| trimmed.strip_prefix("Kernel UUID:"))
+        {
+            if details.kernel_uuid.is_none() {
+                details.kernel_uuid = nonempty(val.trim());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Panicked task ") {
+            if let Some((_, pid_part)) = rest.split_once(": pid ") {
+                if let Some((pid_str, name)) = pid_part.split_once(':') {
+                    details.panicked_task_pid = pid_str.trim().parse::<u64>().ok();
+                    details.panicked_task_name = nonempty(name.trim());
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Panicked thread:") {
+            if let Some((_, tid_str)) = rest.split_once("tid:") {
+                details.panicked_thread_id = tid_str.trim().parse::<u64>().ok();
+            }
+        }
+    }
+
+    details
+}
+
+fn parse_hex_u64(raw: &str) -> Option<u64> {
+    let trimmed = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    u64::from_str_radix(trimmed, 16).ok()
 }
 
 fn parse_ips(path: &str, data: &[u8]) -> Result<ParsedCrashReport, CrashReportError> {
@@ -1540,6 +2139,135 @@ mod tests {
         };
 
         assert_eq!(modified_time(&info), Some("1970-01-02 00:00:00 UTC".into()));
+    }
+
+    #[test]
+    fn parse_ips_v2_stackshot_bug_type_288_extracts_processes_threads_and_tuple_frames() {
+        let header = r#"{"bug_type":"288","incident_id":"SS-1","timestamp":"2026-04-01 12:00:00 +0000","os_version":"iPhone OS 18.0 (22A3354)"}"#;
+        let body = r#"{
+            "binaryImages": [
+                ["11111111-1111-1111-1111-111111111111", 4294967296, "P", "/Applications/Demo.app/Demo"],
+                ["22222222-2222-2222-2222-222222222222", 6442450944, "S", "/usr/lib/libSystem.B.dylib"]
+            ],
+            "processByPid": {
+                "42": {
+                    "pid": 42,
+                    "procname": "Demo",
+                    "residentMemoryBytes": 8192,
+                    "threadById": {
+                        "100": {
+                            "id": 100,
+                            "name": "main",
+                            "state": ["TH_RUN"],
+                            "frames": [[0, 4096], [1, 8192]]
+                        },
+                        "101": {
+                            "id": 101,
+                            "state": ["TH_WAIT"],
+                            "frames": [[1, 1024]]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let input = format!("{header}\n{body}");
+        let parsed = parse_ips_report_bytes("stacks.ips", input.as_bytes()).unwrap();
+        assert_eq!(parsed.bug_type.as_deref(), Some("288"));
+        assert_eq!(parsed.kind, IpsReportKind::Stackshot);
+        assert_eq!(parsed.processes.len(), 1);
+        let proc_entry = &parsed.processes[0];
+        assert_eq!(proc_entry.pid, Some(42));
+        assert_eq!(proc_entry.name, "Demo");
+        assert_eq!(proc_entry.threads.len(), 2);
+        assert!(proc_entry.threads[0].running);
+        assert!(!proc_entry.threads[1].running);
+        assert_eq!(proc_entry.threads[0].frames.len(), 2);
+        assert_eq!(
+            proc_entry.threads[0].frames[0].image_name.as_deref(),
+            Some("Demo")
+        );
+        assert_eq!(proc_entry.threads[0].frames[0].image_offset, Some(4096));
+        assert_eq!(
+            proc_entry.threads[0].frames[0].address,
+            Some(4294967296 + 4096)
+        );
+    }
+
+    #[test]
+    fn parse_ips_v2_kernel_panic_bug_type_210_extracts_panic_and_process_stacks() {
+        let header =
+            r#"{"bug_type":"210","incident_id":"PANIC-1","timestamp":"2026-04-02 01:02:03 +0000"}"#;
+        let body = serde_json::json!({
+            "panicString": "panic(cpu 0 caller 0xfffffff007123456): watchdog timeout\nDebugger message: panic\nOS version: 22A3354\nKernel version: Darwin 24.0.0\nKernel UUID: AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\nPanicked task 0xffffffe000111222: 120 pages, 4 threads: pid 99: SpringBoard\nPanicked thread: 0xffffffe000333444, backtrace: 0xffffffe000555666, tid: 777\n\nKernel Extensions in backtrace:\n  com.apple.driver.Example(1.0)[12345678-1234-1234-1234-1234567890AB]@0xfffffff001000000->0xfffffff001002000\n",
+            "binaryImages": [["99999999-9999-9999-9999-999999999999", 18446744005109088256u64, "K", "kernel"]],
+            "processByPid": {
+                "0": {
+                    "pid": 0,
+                    "procname": "kernel_task",
+                    "threadById": {
+                        "777": {
+                            "id": 777,
+                            "state": ["TH_RUN"],
+                            "frames": [[0, 4096]]
+                        }
+                    }
+                }
+            }
+        });
+        let input = format!("{header}\n{body}");
+        let parsed = parse_ips_report_bytes("panic-full.panic", input.as_bytes()).unwrap();
+        assert_eq!(parsed.kind, IpsReportKind::KernelPanic);
+        let panic = parsed.panic.expect("panic details");
+        assert_eq!(panic.panic_string.as_deref(), Some("watchdog timeout"));
+        assert_eq!(panic.panic_caller, Some(0xffff_fff0_0712_3456));
+        assert_eq!(panic.debugger_message.as_deref(), Some("panic"));
+        assert_eq!(panic.panicked_task_pid, Some(99));
+        assert_eq!(panic.panicked_task_name.as_deref(), Some("SpringBoard"));
+        assert_eq!(panic.panicked_thread_id, Some(777));
+        assert_eq!(panic.kexts_in_backtrace.len(), 1);
+        assert_eq!(parsed.processes.len(), 1);
+        assert!(parsed.processes[0].threads[0].frames[0].is_kernel);
+    }
+
+    #[test]
+    fn parse_ips_v2_crash_bug_type_309_populates_single_process_view() {
+        let header = r#"{"bug_type":"309","name":"DemoApp","incident_id":"C-309"}"#;
+        let body = r#"{
+            "pid": 123,
+            "procName": "DemoApp",
+            "faultingThread": 0,
+            "exception": {"type": "EXC_CRASH"},
+            "usedImages": [{"name": "DemoApp", "path": "/Apps/DemoApp", "uuid": "U-1", "base": 4096}],
+            "threads": [
+                {
+                    "id": 50,
+                    "triggered": true,
+                    "frames": [{"imageIndex": 0, "imageOffset": 256, "symbol": "_main", "symbolLocation": 16}]
+                }
+            ]
+        }"#;
+        let input = format!("{header}\n{body}");
+        let parsed = parse_ips_report_bytes("DemoApp.ips", input.as_bytes()).unwrap();
+        assert_eq!(parsed.kind, IpsReportKind::Crash);
+        assert_eq!(parsed.processes.len(), 1);
+        assert_eq!(parsed.processes[0].name, "DemoApp");
+        assert_eq!(parsed.processes[0].threads.len(), 1);
+        assert!(parsed.processes[0].threads[0].triggered);
+        assert_eq!(
+            parsed.processes[0].threads[0].frames[0].symbol.as_deref(),
+            Some("_main")
+        );
+    }
+
+    #[test]
+    fn parse_ips_v2_spindump_classifies_and_extracts_processes() {
+        let header = r#"{"bug_type":"207","incident_id":"SPIN-1"}"#;
+        let body = r#"{"processByPid":{"12":{"pid":12,"procname":"PerfProc","threadById":{"9":{"id":9,"onCPU":true,"frames":[]}}}}}"#;
+        let input = format!("{header}\n{body}");
+        let parsed = parse_ips_report_bytes("spin.ips", input.as_bytes()).unwrap();
+        assert_eq!(parsed.kind, IpsReportKind::Spindump);
+        assert_eq!(parsed.processes.len(), 1);
+        assert!(parsed.processes[0].threads[0].running);
     }
 
     #[test]
