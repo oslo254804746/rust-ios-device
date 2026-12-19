@@ -44,14 +44,14 @@ enum HidSub {
         )]
         confirm_stop_all: bool,
     },
-    /// Send one Indigo hardware-button event.
+    /// Send one Indigo hardware-button event (defaults to a press: down, hold, up).
     Button {
         #[arg(long, default_value_t = 0x0c)]
         usage_page: u16,
         #[arg(long)]
         usage_code: u16,
-        #[arg(long, default_value = "down")]
-        state: ButtonState,
+        #[arg(long, default_value = "press", value_parser = parse_button_action)]
+        state: ButtonAction,
     },
     /// Tap one normalized touchscreen coordinate.
     Tap {
@@ -170,8 +170,36 @@ impl HidCmd {
                     .await
                     .context("Indigo HID service is unavailable on this device")?;
                 let mut client = IndigoHidServiceClient::from_resolved_metadata(xpc, &metadata)?;
-                client.send_button(usage_page, usage_code, state).await?;
-                print_result(json_output, "button", 1, false)?;
+                let (operation, reports) = match state {
+                    ButtonAction::Press => {
+                        let hold = button_press_hold(usage_page, usage_code);
+                        let op = async {
+                            client
+                                .send_button(usage_page, usage_code, ButtonState::Down)
+                                .await?;
+                            tokio::time::sleep(hold).await;
+                            client
+                                .send_button(usage_page, usage_code, ButtonState::Up)
+                                .await?;
+                            Ok::<(), ios_core::hid::HidError>(())
+                        }
+                        .await;
+                        (op, 2)
+                    }
+                    ButtonAction::Single(single_state) => (
+                        client
+                            .send_button(usage_page, usage_code, single_state)
+                            .await,
+                        1,
+                    ),
+                };
+                let close_result = client.close().await;
+                crate::cmd::test_workflow::combine_results(
+                    operation.map_err(anyhow::Error::new),
+                    close_result.map_err(anyhow::Error::new),
+                    "Indigo HID close failed",
+                )?;
+                print_result(json_output, "button", reports, false)?;
             }
             HidSub::Tap { x, y, service_id } => {
                 let coordinate = TouchCoordinate::new(x, y)?;
@@ -511,6 +539,26 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ButtonAction {
+    Press,
+    Single(ButtonState),
+}
+
+fn parse_button_action(value: &str) -> Result<ButtonAction, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "press" => Ok(ButtonAction::Press),
+        _ => value.parse::<ButtonState>().map(ButtonAction::Single),
+    }
+}
+
+fn button_press_hold(usage_page: u16, usage_code: u16) -> Duration {
+    match (usage_page, usage_code) {
+        (0x0c, 0xcf) | (0x0b, 0x2d) => Duration::from_millis(1000),
+        _ => Duration::from_millis(50),
+    }
+}
+
 fn parse_touch_phase(value: &str) -> Result<TouchPhase, String> {
     value.parse()
 }
@@ -651,6 +699,35 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("single-contact"));
+    }
+
+    #[test]
+    fn button_defaults_to_press_and_uses_expected_hold_durations() {
+        let parsed = TestCli::parse_from(["hid", "--confirm", "button", "--usage-code", "64"]);
+        assert!(matches!(
+            parsed.command.sub,
+            HidSub::Button {
+                usage_page: 0x0c,
+                usage_code: 0x40,
+                state: ButtonAction::Press,
+            }
+        ));
+        assert_eq!(parse_button_action("press"), Ok(ButtonAction::Press));
+        assert_eq!(
+            parse_button_action("down"),
+            Ok(ButtonAction::Single(ButtonState::Down))
+        );
+        assert_eq!(
+            parse_button_action("up"),
+            Ok(ButtonAction::Single(ButtonState::Up))
+        );
+        assert_eq!(
+            parse_button_action("canceled"),
+            Ok(ButtonAction::Single(ButtonState::Canceled))
+        );
+        assert_eq!(button_press_hold(0x0c, 0x40), Duration::from_millis(50));
+        assert_eq!(button_press_hold(0x0c, 0xcf), Duration::from_millis(1000));
+        assert_eq!(button_press_hold(0x0b, 0x2d), Duration::from_millis(1000));
     }
 
     #[derive(clap::Parser)]

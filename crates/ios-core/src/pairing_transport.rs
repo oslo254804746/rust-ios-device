@@ -44,6 +44,7 @@ const TYPE_PUBLIC_KEY: u8 = 0x03;
 const TYPE_PROOF: u8 = 0x04;
 const TYPE_ENCRYPTED_DATA: u8 = 0x05;
 const TYPE_SALT: u8 = 0x02;
+const TYPE_ERROR: u8 = 0x07;
 
 /// Error type for pairing transport.
 #[derive(thiserror::Error)]
@@ -146,6 +147,7 @@ pub async fn pair_new_device(
     // 6. Read device's SRP public key + salt
     let device_data = recv_xpc_pairing_data(&mut framer).await?;
     let device_tlv = parse_tlv(&device_data);
+    check_tlv_error(&device_tlv, "pair-setup M2")?;
 
     let device_pub = device_tlv
         .get(&TYPE_PUBLIC_KEY)
@@ -174,6 +176,7 @@ pub async fn pair_new_device(
     // 9. Read device server proof
     let server_data = recv_xpc_pairing_data(&mut framer).await?;
     let server_tlv = parse_tlv(&server_data);
+    check_tlv_error(&server_tlv, "pair-setup M4")?;
 
     let server_proof = server_tlv
         .get(&TYPE_PROOF)
@@ -202,6 +205,7 @@ pub async fn pair_new_device(
     // 11. Read encrypted device info response (State 6)
     let enc_data = recv_xpc_pairing_data(&mut framer).await?;
     let enc_tlv = parse_tlv(&enc_data);
+    check_tlv_error(&enc_tlv, "pair-setup M6")?;
     let enc_payload = enc_tlv
         .get(&TYPE_ENCRYPTED_DATA)
         .ok_or_else(|| PairingTransportError::Failed("no encrypted data in response".into()))?;
@@ -596,6 +600,24 @@ fn parse_tlv(data: &[u8]) -> HashMap<u8, Vec<u8>> {
     map.into_iter().map(|(k, v)| (k, v.to_vec())).collect()
 }
 
+fn check_tlv_error(tlv: &HashMap<u8, Vec<u8>>, step: &str) -> Result<(), PairingTransportError> {
+    let Some(raw) = tlv.get(&TYPE_ERROR) else {
+        return Ok(());
+    };
+    let reason = match raw.first().copied() {
+        Some(0x01) => "Unknown".to_string(),
+        Some(0x02) => "Authentication failed (invalid PIN or pairing proof rejected)".to_string(),
+        Some(0x03) => "Backoff".to_string(),
+        Some(0x04) => "MaxPeers".to_string(),
+        Some(0x05) => "MaxTries".to_string(),
+        Some(0x06) => "Unavailable".to_string(),
+        Some(0x07) => "Busy".to_string(),
+        Some(code) => format!("TLV error 0x{code:02x}"),
+        None => "TLV error (empty payload)".to_string(),
+    };
+    Err(PairingTransportError::Rejected(format!("{step}: {reason}")))
+}
+
 fn make_encrypted_nonce(sequence_number: u64) -> [u8; 12] {
     let mut nonce = [0u8; 12];
     nonce[..8].copy_from_slice(&sequence_number.to_le_bytes());
@@ -975,6 +997,42 @@ mod tests {
             host_key.as_deref(),
             Some("PcV5xhyuJBL7Qq9HOGeGVwtU4sJLe1jtl/vRy1tRKcI=")
         );
+    }
+
+    #[test]
+    fn check_tlv_error_maps_known_unknown_and_empty_error_codes() {
+        let mut ok_tlv = HashMap::new();
+        ok_tlv.insert(TYPE_PUBLIC_KEY, vec![1, 2, 3]);
+        assert!(check_tlv_error(&ok_tlv, "pair-setup M2").is_ok());
+
+        for (code, expected) in [
+            (0x01, "Unknown"),
+            (
+                0x02,
+                "Authentication failed (invalid PIN or pairing proof rejected)",
+            ),
+            (0x03, "Backoff"),
+            (0x04, "MaxPeers"),
+            (0x05, "MaxTries"),
+            (0x06, "Unavailable"),
+            (0x07, "Busy"),
+            (0x42, "TLV error 0x42"),
+        ] {
+            let mut tlv = HashMap::new();
+            tlv.insert(TYPE_ERROR, vec![code]);
+            let err = check_tlv_error(&tlv, "pair-setup M4").unwrap_err();
+            assert!(
+                matches!(err, PairingTransportError::Rejected(message)
+                    if message == format!("pair-setup M4: {expected}")),
+                "unexpected error for code 0x{code:02x}"
+            );
+        }
+
+        let mut empty = HashMap::new();
+        empty.insert(TYPE_ERROR, Vec::new());
+        let err = check_tlv_error(&empty, "pair-setup M6").unwrap_err();
+        assert!(matches!(err, PairingTransportError::Rejected(message)
+                if message == "pair-setup M6: TLV error (empty payload)"));
     }
 
     #[test]

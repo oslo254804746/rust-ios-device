@@ -32,6 +32,7 @@ pub struct WebInspectorClient<S> {
     connected_application_snapshot_seen: bool,
     pending_events: VecDeque<WebInspectorEvent>,
     pending_event_bytes: usize,
+    send_trailing_blank_frame: bool,
     state: WebInspectorState,
 }
 
@@ -50,8 +51,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebInspectorClient<S> {
             connected_application_snapshot_seen: false,
             pending_events: VecDeque::new(),
             pending_event_bytes: 0,
+            send_trailing_blank_frame: false,
             state: WebInspectorState::default(),
         }
+    }
+
+    /// Enable or disable sending a trailing single-space string plist frame
+    /// (`" "`) immediately after each outbound message frame within the same
+    /// deadline. Defaults to `false`.
+    pub fn set_send_trailing_blank_frame(&mut self, enabled: bool) {
+        self.send_trailing_blank_frame = enabled;
     }
 
     pub fn connection_id(&self) -> &str {
@@ -973,9 +982,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebInspectorClient<S> {
                 plist::Value::Dictionary(arguments),
             ),
         ]));
+        let send_trailing_blank_frame = self.send_trailing_blank_frame;
         await_operation(deadline, "send WebInspector message", async {
             let mut frame = self.begin_frame()?;
             let result = send_plist(&mut frame.io(), &value).await;
+            let result = if result.is_ok() && send_trailing_blank_frame {
+                send_plist(&mut frame.io(), &plist::Value::String(" ".to_string())).await
+            } else {
+                result
+            };
             frame.finish(result)
         })
         .await
@@ -1765,5 +1780,60 @@ mod tests {
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].application.id, "PID:42");
         assert_eq!(pages[0].page.id, 7);
+    }
+
+    async fn read_plist_value(stream: &mut tokio::io::DuplexStream) -> Option<plist::Value> {
+        use tokio::io::AsyncReadExt;
+        let mut len_buf = [0u8; 4];
+        match stream.read_exact(&mut len_buf).await {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return None,
+            Err(err) => panic!("unexpected read error: {err}"),
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.unwrap();
+        Some(plist::from_bytes(&payload).unwrap())
+    }
+
+    #[tokio::test]
+    async fn send_message_defaults_to_single_frame() {
+        let (stream, mut peer) = duplex(16 * 1024);
+        let mut client = WebInspectorClient::with_connection_id(stream, "TEST");
+        client.request_connected_applications().await.unwrap();
+        drop(client);
+
+        let first = read_plist_value(&mut peer).await.expect("first frame");
+        assert_eq!(
+            first
+                .as_dictionary()
+                .and_then(|dict| dict.get("__selector"))
+                .and_then(plist::Value::as_string),
+            Some("_rpc_getConnectedApplications:")
+        );
+        assert!(read_plist_value(&mut peer).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn send_message_appends_blank_frame_when_enabled() {
+        let (stream, mut peer) = duplex(16 * 1024);
+        let mut client = WebInspectorClient::with_connection_id(stream, "TEST");
+        client.set_send_trailing_blank_frame(true);
+        client.request_connected_applications().await.unwrap();
+        drop(client);
+
+        let first = read_plist_value(&mut peer).await.expect("business frame");
+        assert_eq!(
+            first
+                .as_dictionary()
+                .and_then(|dict| dict.get("__selector"))
+                .and_then(plist::Value::as_string),
+            Some("_rpc_getConnectedApplications:")
+        );
+        let blank = read_plist_value(&mut peer)
+            .await
+            .expect("trailing blank frame");
+        assert_eq!(blank.as_string(), Some(" "));
+        assert!(read_plist_value(&mut peer).await.is_none());
     }
 }

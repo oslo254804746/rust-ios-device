@@ -236,6 +236,66 @@ async fn join_owned(task: &mut JoinHandle<Result<()>>) -> Result<()> {
         }
     }
 }
+async fn preflight_hevc_display(udid: &str) -> Result<()> {
+    let version = crate::cmd::connect::probe_product_version(udid).await?;
+    ios_core::display::ensure_display_stream_supported_version(&version.to_string())?;
+    let native = crate::cmd::tunnel::NativeScope::new()?;
+    let check = async {
+        let device = tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            native.connect(udid, ios_core::TunMode::Kernel),
+        )
+        .await
+        .context("HEVC display preflight connection deadline")?
+        .context("HEVC viewer requires a kernel tunnel")?;
+        if let Some(rsd) = device.rsd() {
+            if !rsd.services.contains_key(ios_core::display::SERVICE_NAME) {
+                anyhow::bail!(
+                    "RSD service {} is unavailable on this device",
+                    ios_core::display::SERVICE_NAME
+                );
+            }
+            return Ok(());
+        }
+        if let Some(catalogue) = device.current_rsd_catalogue() {
+            if catalogue
+                .service_port(ios_core::display::SERVICE_NAME)
+                .is_none()
+            {
+                anyhow::bail!(
+                    "RSD service {} is unavailable on this device",
+                    ios_core::display::SERVICE_NAME
+                );
+            }
+            return Ok(());
+        }
+        let (_xpc, metadata) = tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            device.connect_xpc_service_with_metadata(ios_core::display::SERVICE_NAME),
+        )
+        .await
+        .context("HEVC displayservice preflight deadline")?
+        .with_context(|| {
+            format!(
+                "RSD service {} is unavailable on this device",
+                ios_core::display::SERVICE_NAME
+            )
+        })?;
+        if metadata.resolved_service_name.ends_with(".shim.remote") {
+            anyhow::bail!(
+                "RSD service {} resolved to shim {}; RemoteXPC display streaming is unsupported",
+                ios_core::display::SERVICE_NAME,
+                metadata.resolved_service_name
+            );
+        }
+        Ok(())
+    }
+    .await;
+    finish(
+        check,
+        native.close(OPERATION_TIMEOUT + CLEANUP_TIMEOUT).await,
+    )
+}
 #[allow(clippy::too_many_arguments)]
 async fn run_web_server(
     udid: String,
@@ -248,6 +308,9 @@ async fn run_web_server(
     reconnect_attempts: u32,
     reconnect_delay: Duration,
 ) -> Result<()> {
+    if hevc {
+        preflight_hevc_display(&udid).await?;
+    }
     let listener = TcpListener::bind((loopback_address(host)?, port)).await?;
     let bound = listener.local_addr()?;
     let state = WebViewerState::new(access, udid.clone(), bound.port(), share_clipboard);
@@ -285,10 +348,28 @@ async fn run_web_server(
                 biased;
                 _ = forward_stop.changed() => return Ok(()),
                 changed = frame_rx.changed() => {
-                    changed.context("viewer frame producer ended")?;
+                    if let Err(error) = changed {
+                        state_frames.set_disconnected();
+                        return Err(error).context("viewer frame producer ended");
+                    }
                     let frame = frame_rx.borrow_and_update().clone();
-                    if let Some(frame) = frame { state_frames.push_timed_frame("image/png", frame.png,
-                        frame.width as u32, frame.height as u32, frame.timestamp_ms,frame.timestamp_clock).await; }
+                    match frame {
+                        Some(frame) => {
+                            state_frames
+                                .push_timed_frame(
+                                    "image/png",
+                                    frame.png,
+                                    frame.width as u32,
+                                    frame.height as u32,
+                                    frame.timestamp_ms,
+                                    frame.timestamp_clock,
+                                )
+                                .await;
+                        }
+                        None => {
+                            state_frames.set_online(false);
+                        }
+                    }
                 }
             }
         }
@@ -315,7 +396,11 @@ async fn run_web_server(
         signal = tokio::signal::ctrl_c() => signal.map_err(anyhow::Error::from),
         _ = async { if !*state_stop.borrow() { let _ = state_stop.changed().await; } } => Ok(()),
         result = &mut server => { server_finished = true; result.context("viewer HTTP task join failed").and_then(|value| value) },
-        result = &mut producer => { producer_finished = true; result.context("viewer capture task join failed").and_then(|value| value) },
+        result = &mut producer => {
+            producer_finished = true;
+            state.set_disconnected();
+            result.context("viewer capture task join failed").and_then(|value| value)
+        },
         result = &mut device => { device_finished = true; result.context("viewer device task join failed").and_then(|value| value) },
     };
     stop.send_replace(true);
@@ -406,6 +491,9 @@ async fn run_vnc_server(
             !password.is_empty() && password.len() <= 8,
             "RFB password must contain 1..8 bytes; the protocol truncates longer passwords"
         );
+    }
+    if hevc {
+        preflight_hevc_display(&udid).await?;
     }
     let listener = TcpListener::bind((loopback_address(host)?, port)).await?;
     let bound = listener.local_addr()?;

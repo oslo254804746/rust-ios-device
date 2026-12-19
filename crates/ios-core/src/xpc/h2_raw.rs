@@ -46,12 +46,14 @@ const FRAME_DATA: u8 = 0x00;
 const FRAME_HEADERS: u8 = 0x01;
 const FRAME_SETTINGS: u8 = 0x04;
 const FRAME_RST_STREAM: u8 = 0x03;
+const FRAME_PING: u8 = 0x06;
 const FRAME_GOAWAY: u8 = 0x07;
 const FRAME_WINDOW_UPDATE: u8 = 0x08;
 
 const FLAG_END_STREAM: u8 = 0x01;
 const FLAG_END_HEADERS: u8 = 0x04;
 const FLAG_SETTINGS_ACK: u8 = 0x01;
+const FLAG_ACK: u8 = 0x01;
 
 // ── Settings IDs ────────────────────────────────────────────────────────────
 
@@ -192,6 +194,8 @@ pub struct H2Framer<S> {
     // evicted unknown tombstone from being reused as a fresh stream.
     highest_peer_stream_id: u32,
     goaway: Option<GoAwayState>,
+    last_ping_ack: Option<[u8; 8]>,
+    next_ping_seq: u64,
     connection_error: Option<String>,
 }
 
@@ -352,6 +356,7 @@ impl<S> H2Framer<S> {
         self.closed_unknown_order.clear();
         self.reset_streams.clear();
         self.reset_unknown_order.clear();
+        self.last_ping_ack = None;
     }
 }
 
@@ -413,6 +418,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> H2Framer<S> {
             reset_unknown_order: Arrival::new(None),
             highest_peer_stream_id: 0,
             goaway: None,
+            last_ping_ack: None,
+            next_ping_seq: 0,
             connection_error: None,
         }
     }
@@ -755,6 +762,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> H2Framer<S> {
                     .map_err(|original| {
                         PeerStateAdmission::reset(frame.stream_id, error_code, original)
                     })?;
+            }
+            FRAME_PING => {
+                if frame.stream_id != STREAM_INIT {
+                    return Err(
+                        self.connection_protocol_error("PING frame must use stream 0".into())
+                    );
+                }
+                if frame.payload.len() != 8 {
+                    return Err(self.connection_protocol_error(format!(
+                        "PING payload must be 8 bytes, got {}",
+                        frame.payload.len()
+                    )));
+                }
+                let payload: [u8; 8] = frame.payload[..8].try_into().unwrap();
+                if frame.flags & FLAG_ACK == 0 {
+                    self.write_frame_bytes(FRAME_PING, FLAG_ACK, STREAM_INIT, &payload)
+                        .await?;
+                    self.stream.flush().await?;
+                } else {
+                    self.last_ping_ack = Some(payload);
+                }
             }
             FRAME_GOAWAY => {
                 self.process_goaway(frame.stream_id, &frame.payload)?;
@@ -1532,6 +1560,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin> H2Framer<S> {
         Ok(())
     }
 
+    /// Send an HTTP/2 PING frame and wait for the matching PING ACK.
+    ///
+    /// Interleaved frames are dispatched normally so buffered stream DATA is preserved.
+    pub async fn ping(&mut self) -> Result<(), H2Error> {
+        let operation = self.begin_operation()?;
+        let bank = operation.framer.raw_bank.clone();
+        let result = await_operation(
+            operation.deadline,
+            bank.as_ref(),
+            operation.framer.ping_inner(),
+        )?
+        .await;
+        operation.finish(result)
+    }
+
+    async fn ping_inner(&mut self) -> Result<(), H2Error> {
+        self.drain_pending_data_frames()?;
+        let seq = self.next_ping_seq.wrapping_add(1);
+        self.next_ping_seq = seq;
+        let token = seq.to_be_bytes();
+        self.last_ping_ack = None;
+        self.write_frame_bytes(FRAME_PING, 0, STREAM_INIT, &token)
+            .await?;
+        self.stream.flush().await?;
+        while self.last_ping_ack != Some(token) {
+            let frame = self.read_raw_frame().await?;
+            self.dispatch_frame(frame).await?;
+        }
+        Ok(())
+    }
+
     /// Close the sending half of a stream while allowing its final peer response.
     /// An empty END_STREAM frame consumes no flow-control credit.
     #[cfg(any(feature = "cryptex", test))]
@@ -1923,6 +1982,7 @@ fn frame_type_name(frame_type: u8) -> &'static str {
         FRAME_HEADERS => "HEADERS",
         FRAME_RST_STREAM => "RST_STREAM",
         FRAME_SETTINGS => "SETTINGS",
+        FRAME_PING => "PING",
         FRAME_GOAWAY => "GOAWAY",
         FRAME_WINDOW_UPDATE => "WINDOW_UPDATE",
         _ => "OTHER",
@@ -3594,5 +3654,100 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(framer.buffered_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn inbound_ping_replies_with_matching_ack_payload() {
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let mut framer = test_framer(client);
+        let payload = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+        framer
+            .dispatch_frame(RawFrame {
+                raw_fees: None,
+                frame_type: FRAME_PING,
+                flags: 0,
+                stream_id: STREAM_INIT,
+                payload: payload.to_vec(),
+            })
+            .await
+            .unwrap();
+
+        let ack = timeout(Duration::from_secs(1), read_wire_frame(&mut peer))
+            .await
+            .unwrap();
+        assert_eq!(ack.frame_type, FRAME_PING);
+        assert_eq!(ack.flags, FLAG_ACK);
+        assert_eq!(ack.stream_id, STREAM_INIT);
+        assert_eq!(ack.payload, payload);
+    }
+
+    #[tokio::test]
+    async fn outbound_ping_handles_interleaved_data_and_preserves_stream_buffer() {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let mut framer = test_framer(client);
+
+        let (ping_result, ()) = timeout(Duration::from_secs(1), async {
+            tokio::join!(framer.ping(), async {
+                let sent = read_wire_frame(&mut peer).await;
+                assert_eq!(sent.frame_type, FRAME_PING);
+                assert_eq!(sent.flags, 0);
+                assert_eq!(sent.stream_id, STREAM_INIT);
+                assert_eq!(sent.payload, 1u64.to_be_bytes());
+
+                peer.write_all(&build_data_frame(STREAM_SERVER_CLIENT, b"hello"))
+                    .await
+                    .unwrap();
+                peer.write_all(&build_frame(
+                    FRAME_PING,
+                    FLAG_ACK,
+                    STREAM_INIT,
+                    &sent.payload,
+                ))
+                .await
+                .unwrap();
+                peer.flush().await.unwrap();
+            })
+        })
+        .await
+        .unwrap();
+
+        ping_result.unwrap();
+        assert!(framer.is_usable());
+        let data = framer.read_stream(STREAM_SERVER_CLIENT, 5).await.unwrap();
+        assert_eq!(data.as_ref(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn invalid_ping_frames_return_protocol_errors_and_invalidate_connection() {
+        let (client, _peer) = tokio::io::duplex(1024);
+        let mut framer = test_framer(client);
+        let err = framer
+            .dispatch_frame(RawFrame {
+                raw_fees: None,
+                frame_type: FRAME_PING,
+                flags: 0,
+                stream_id: STREAM_SERVER_CLIENT,
+                payload: vec![0; 8],
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, H2Error::Protocol(_)));
+        assert!(!framer.is_usable());
+
+        let (client, _peer) = tokio::io::duplex(1024);
+        let mut framer = test_framer(client);
+        let err = framer
+            .dispatch_frame(RawFrame {
+                raw_fees: None,
+                frame_type: FRAME_PING,
+                flags: 0,
+                stream_id: STREAM_INIT,
+                payload: vec![0; 7],
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, H2Error::Protocol(_)));
+        assert!(!framer.is_usable());
     }
 }

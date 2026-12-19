@@ -178,14 +178,22 @@ impl ValidatedBoundaryArgs {
         HttpBoundary {
             hosts: self.hosts,
             origins: self.origins,
+            allow_devtools_origin: false,
         }
     }
+}
+
+const DEVTOOLS_ORIGIN: &str = "devtools://devtools";
+
+fn is_devtools_origin(value: &str) -> bool {
+    value.eq_ignore_ascii_case(DEVTOOLS_ORIGIN)
 }
 
 #[derive(Clone)]
 pub(crate) struct HttpBoundary {
     hosts: HashSet<AuthorityKey>,
     origins: HashSet<OriginKey>,
+    allow_devtools_origin: bool,
 }
 
 #[derive(Clone)]
@@ -204,6 +212,11 @@ fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 impl HttpBoundary {
+    pub(crate) fn with_devtools_origin(mut self, allow: bool) -> Self {
+        self.allow_devtools_origin = allow;
+        self
+    }
+
     pub(super) fn approved_origin(&self, value: &str) -> Option<OriginKey> {
         OriginKey::parse(value).filter(|origin| self.origins.contains(origin))
     }
@@ -248,8 +261,13 @@ impl HttpBoundary {
             }
         }
         if request.headers().contains_key(header::ORIGIN) {
-            let Some(origin) = single(request.headers(), "origin").and_then(OriginKey::parse)
-            else {
+            let Some(raw_origin) = single(request.headers(), "origin") else {
+                return false;
+            };
+            if self.allow_devtools_origin && is_devtools_origin(raw_origin) {
+                return true;
+            }
+            let Some(origin) = OriginKey::parse(raw_origin) else {
                 return false;
             };
             if !self.origins.contains(&origin) {
@@ -745,5 +763,67 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn devtools_origin_is_allowed_only_when_explicitly_enabled() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        for allow in [false, true] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let router = HttpBoundaryArgs::default()
+                .validate()
+                .unwrap()
+                .for_listener(address)
+                .with_devtools_origin(allow)
+                .protect(
+                    Router::new().route("/", get(|| async { "accepted" })),
+                    ErrorShape::Cdp,
+                );
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            });
+            let base = format!("http://{address}/");
+
+            let response = client
+                .get(&base)
+                .header("origin", "devtools://devtools")
+                .send()
+                .await
+                .unwrap();
+            if allow {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response.headers()["access-control-allow-origin"],
+                    "devtools://devtools"
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+
+            for bad_origin in [
+                "devtools://evil",
+                "devtools://devtools/path",
+                "devtools://devtools:80",
+            ] {
+                let response = client
+                    .get(&base)
+                    .header("origin", bad_origin)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+
+            server.abort();
+            let _ = server.await;
+        }
     }
 }

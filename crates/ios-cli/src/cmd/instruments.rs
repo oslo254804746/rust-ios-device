@@ -1200,6 +1200,91 @@ fn profile_event_failure(error: ios_core::dtx::DtxError) -> anyhow::Error {
     anyhow::Error::new(error).context("core profile event error")
 }
 
+const KDEBUG_STACKSHOT_HEADER: [u8; 4] = 0x59A2_5807u32.to_le_bytes();
+const KDEBUG_RAW_VERSION2: [u8; 4] = 0x55AA_0200u32.to_le_bytes();
+const KDEBUG_RAW_VERSION3: [u8; 4] = 0x55AA_0300u32.to_le_bytes();
+const KDEBUG_RAW_VERSION_SIZE: usize = 4;
+// Layout matches pykdebugparser KdHeaderV2 ("<I8x4xIQ256x", 284 bytes) and 64-bit kd_threadmap (32 bytes),
+// aligned up to 4 KiB (V2_EVENTS_ALIGNMENT).
+const KDEBUG_HEADER_V2_SIZE: usize = 284;
+const KDEBUG_THREADMAP_ENTRY_SIZE: usize = 32;
+const KDEBUG_V2_EVENTS_ALIGNMENT: usize = 4096;
+
+fn kdebug_event_slice<'a>(chunk: &'a [u8], started: &mut bool) -> &'a [u8] {
+    if chunk.starts_with(b"bplist") || chunk.starts_with(&KDEBUG_STACKSHOT_HEADER) {
+        return &[];
+    }
+    let start = if !*started
+        && (chunk.starts_with(&KDEBUG_RAW_VERSION2) || chunk.starts_with(&KDEBUG_RAW_VERSION3))
+    {
+        let header_end = KDEBUG_RAW_VERSION_SIZE + KDEBUG_HEADER_V2_SIZE;
+        let Some(thread_count_bytes) =
+            chunk.get(KDEBUG_RAW_VERSION_SIZE..KDEBUG_RAW_VERSION_SIZE + 4)
+        else {
+            *started = true;
+            return &[];
+        };
+        let thread_count = u32::from_le_bytes([
+            thread_count_bytes[0],
+            thread_count_bytes[1],
+            thread_count_bytes[2],
+            thread_count_bytes[3],
+        ]) as usize;
+        let Some(threadmap_bytes) = thread_count.checked_mul(KDEBUG_THREADMAP_ENTRY_SIZE) else {
+            *started = true;
+            return &[];
+        };
+        let Some(unaligned_end) = header_end.checked_add(threadmap_bytes) else {
+            *started = true;
+            return &[];
+        };
+        let rem = unaligned_end % KDEBUG_V2_EVENTS_ALIGNMENT;
+        if rem == 0 {
+            unaligned_end
+        } else {
+            match unaligned_end.checked_add(KDEBUG_V2_EVENTS_ALIGNMENT - rem) {
+                Some(end) => end,
+                None => {
+                    *started = true;
+                    return &[];
+                }
+            }
+        }
+    } else {
+        0
+    };
+    *started = true;
+    chunk.get(start..).unwrap_or(&[])
+}
+
+fn build_kdebug_filters(class_filter: &[u32], subclass_filter: &[u32]) -> Vec<u32> {
+    if class_filter.is_empty() {
+        return vec![u32::MAX];
+    }
+    let mut filters = std::collections::BTreeSet::new();
+    for &class in class_filter {
+        if class > 0xFF {
+            continue;
+        }
+        if subclass_filter.is_empty() {
+            // Subclass 0xFF selects all subclasses within the class.
+            filters.insert((class << 24) | 0x00FF_0000);
+        } else {
+            for &subclass in subclass_filter {
+                if subclass > 0xFF {
+                    continue;
+                }
+                filters.insert((class << 24) | (subclass << 16));
+            }
+        }
+    }
+    if filters.is_empty() {
+        vec![u32::MAX]
+    } else {
+        filters.into_iter().collect()
+    }
+}
+
 async fn run_kdebug(
     udid: String,
     count: u64,
@@ -1207,7 +1292,7 @@ async fn run_kdebug(
     subclass_filter: Vec<u32>,
     json_output: bool,
 ) -> Result<()> {
-    use ios_core::instruments::{CoreProfileConfig, CoreProfileEvent, CoreProfileSessionClient};
+    use ios_core::instruments::{CoreProfileConfig, CoreProfileSessionClient};
 
     let (_device, stream) = connect_instruments(&udid).await?;
     let mut session = CoreProfileSessionClient::connect(stream)
@@ -1215,19 +1300,44 @@ async fn run_kdebug(
         .map_err(|e| anyhow::Error::new(e).context("DTX error"))?;
 
     let mut config = CoreProfileConfig::fps_defaults();
-    // Use all-events filter by default (u32::MAX)
-    config.filters = vec![u32::MAX];
+    config.update_rate = 100;
+    config.filters = build_kdebug_filters(&class_filter, &subclass_filter);
 
     session
         .start(&config)
         .await
         .map_err(|e| anyhow::Error::new(e).context("core profile start error"))?;
-    let mach_time_info = session.mach_time_info().clone();
 
+    consume_kdebug_events(
+        &mut session,
+        count,
+        &class_filter,
+        &subclass_filter,
+        json_output,
+        tokio::signal::ctrl_c(),
+    )
+    .await
+}
+
+async fn consume_kdebug_events<S>(
+    session: &mut ios_core::instruments::CoreProfileSessionClient<S>,
+    count: u64,
+    class_filter: &[u32],
+    subclass_filter: &[u32],
+    json_output: bool,
+    stop: impl std::future::Future<Output = std::io::Result<()>>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    use ios_core::instruments::CoreProfileEvent;
+
+    let mach_time_info = session.mach_time_info().clone();
     let has_class_filter = !class_filter.is_empty();
     let has_subclass_filter = !subclass_filter.is_empty();
-
     let mut emitted = 0u64;
+    let mut started = false;
+    let mut stop_error = None;
 
     if !json_output {
         crate::output::outln!(
@@ -1245,101 +1355,121 @@ async fn run_kdebug(
         );
     }
 
-    loop {
-        if count > 0 && emitted >= count {
-            break;
-        }
+    tokio::pin!(stop);
+    let loop_result: Result<()> = async {
+        loop {
+            if count > 0 && emitted >= count {
+                break;
+            }
 
-        let event = session
-            .next_event()
-            .await
-            .map_err(|e| anyhow::Error::new(e).context("core profile event error"))?;
-
-        match event {
-            CoreProfileEvent::Notice(_) => continue,
-            CoreProfileEvent::RawChunk(chunk) => {
-                const RECORD_SIZE: usize = 64;
-                for record in chunk.chunks_exact(RECORD_SIZE) {
-                    let mach_time = u64::from_le_bytes(record[0..8].try_into().unwrap_or_default());
-                    let debug_id =
-                        u32::from_le_bytes(record[48..52].try_into().unwrap_or_default());
-
-                    let class = (debug_id >> 24) & 0xFF;
-                    let subclass = (debug_id >> 16) & 0xFF;
-                    let code = (debug_id >> 2) & 0x3FFF;
-                    let func_qual = debug_id & 0x3;
-
-                    if has_class_filter && !class_filter.contains(&class) {
-                        continue;
+            let event = tokio::select! {
+                biased;
+                signal = &mut stop => {
+                    if let Err(err) = signal {
+                        stop_error = Some(err);
                     }
-                    if has_subclass_filter && !subclass_filter.contains(&subclass) {
-                        continue;
-                    }
+                    break;
+                }
+                event = session.next_event() => event.map_err(|e| anyhow::Error::new(e).context("core profile event error"))?,
+            };
 
-                    let timestamp_ns = if mach_time_info.denom > 0 {
-                        (mach_time as f64 * mach_time_info.numer as f64
-                            / mach_time_info.denom as f64) as u64
-                    } else {
-                        mach_time
-                    };
+            match event {
+                CoreProfileEvent::Notice(_) => continue,
+                CoreProfileEvent::RawChunk(chunk) => {
+                    const RECORD_SIZE: usize = 64;
+                    let records = kdebug_event_slice(&chunk, &mut started);
+                    for record in records.chunks_exact(RECORD_SIZE) {
+                        let mach_time =
+                            u64::from_le_bytes(record[0..8].try_into().unwrap_or_default());
+                        let debug_id =
+                            u32::from_le_bytes(record[48..52].try_into().unwrap_or_default());
 
-                    let arg1 = u64::from_le_bytes(record[8..16].try_into().unwrap_or_default());
-                    let arg2 = u64::from_le_bytes(record[16..24].try_into().unwrap_or_default());
-                    let arg3 = u64::from_le_bytes(record[24..32].try_into().unwrap_or_default());
-                    let arg4 = u64::from_le_bytes(record[32..40].try_into().unwrap_or_default());
-                    let tid = u64::from_le_bytes(record[40..48].try_into().unwrap_or_default());
+                        let class = (debug_id >> 24) & 0xFF;
+                        let subclass = (debug_id >> 16) & 0xFF;
+                        let code = (debug_id >> 2) & 0x3FFF;
+                        let func_qual = debug_id & 0x3;
 
-                    let fq_label = match func_qual {
-                        0 => "NONE",
-                        1 => "START",
-                        2 => "END",
-                        3 => "ALL",
-                        _ => "?",
-                    };
+                        if has_class_filter && !class_filter.contains(&class) {
+                            continue;
+                        }
+                        if has_subclass_filter && !subclass_filter.contains(&subclass) {
+                            continue;
+                        }
 
-                    emitted += 1;
-                    if json_output {
-                        crate::output::outln!(
-                            "{}",
-                            serde_json::json!({
-                                "timestamp_ns": timestamp_ns,
-                                "event_id": format!("0x{:08x}", debug_id & 0xFFFF_FFFC),
-                                "class": class,
-                                "subclass": subclass,
-                                "code": code,
-                                "func_qualifier": fq_label,
-                                "arg1": format!("0x{:x}", arg1),
-                                "arg2": format!("0x{:x}", arg2),
-                                "arg3": format!("0x{:x}", arg3),
-                                "arg4": format!("0x{:x}", arg4),
-                                "tid": tid,
-                            })
-                        );
-                    } else {
-                        crate::output::outln!(
-                            "{:<20} {:>5} {:>5} {:>6} {:>5} {:>16x} {:>16x} {:>16x} {:>16x} {:>10}",
-                            timestamp_ns,
-                            class,
-                            subclass,
-                            code,
-                            fq_label,
-                            arg1,
-                            arg2,
-                            arg3,
-                            arg4,
-                            tid,
-                        );
-                    }
+                        let timestamp_ns = if mach_time_info.denom > 0 {
+                            (mach_time as f64 * mach_time_info.numer as f64
+                                / mach_time_info.denom as f64) as u64
+                        } else {
+                            mach_time
+                        };
 
-                    if count > 0 && emitted >= count {
-                        break;
+                        let arg1 = u64::from_le_bytes(record[8..16].try_into().unwrap_or_default());
+                        let arg2 =
+                            u64::from_le_bytes(record[16..24].try_into().unwrap_or_default());
+                        let arg3 =
+                            u64::from_le_bytes(record[24..32].try_into().unwrap_or_default());
+                        let arg4 =
+                            u64::from_le_bytes(record[32..40].try_into().unwrap_or_default());
+                        let tid = u64::from_le_bytes(record[40..48].try_into().unwrap_or_default());
+
+                        let fq_label = match func_qual {
+                            0 => "NONE",
+                            1 => "START",
+                            2 => "END",
+                            3 => "ALL",
+                            _ => "?",
+                        };
+
+                        emitted += 1;
+                        if json_output {
+                            crate::output::outln!(
+                                "{}",
+                                serde_json::json!({
+                                    "timestamp_ns": timestamp_ns,
+                                    "event_id": format!("0x{:08x}", debug_id & 0xFFFF_FFFC),
+                                    "class": class,
+                                    "subclass": subclass,
+                                    "code": code,
+                                    "func_qualifier": fq_label,
+                                    "arg1": format!("0x{:x}", arg1),
+                                    "arg2": format!("0x{:x}", arg2),
+                                    "arg3": format!("0x{:x}", arg3),
+                                    "arg4": format!("0x{:x}", arg4),
+                                    "tid": tid,
+                                })
+                            );
+                        } else {
+                            crate::output::outln!(
+                                "{:<20} {:>5} {:>5} {:>6} {:>5} {:>16x} {:>16x} {:>16x} {:>16x} {:>10}",
+                                timestamp_ns,
+                                class,
+                                subclass,
+                                code,
+                                fq_label,
+                                arg1,
+                                arg2,
+                                arg3,
+                                arg4,
+                                tid,
+                            );
+                        }
+
+                        if count > 0 && emitted >= count {
+                            break;
+                        }
                     }
                 }
             }
         }
+        Ok(())
     }
+    .await;
 
     session.stop().await.ok();
+    loop_result?;
+    if let Some(err) = stop_error {
+        return Err(anyhow::Error::new(err).context("failed to wait for Ctrl+C"));
+    }
     Ok(())
 }
 
@@ -2746,5 +2876,78 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.5KB");
         assert_eq!(format_bytes(5_242_880), "5.0MB");
         assert_eq!(format_bytes(1_610_612_736), "1.5GB");
+    }
+
+    #[test]
+    fn kdebug_event_slice_skips_stackshot_bplist_and_v2_v3_headers() {
+        let mut started = false;
+        let mut stackshot = KDEBUG_STACKSHOT_HEADER.to_vec();
+        stackshot.extend_from_slice(&[0xAA; 128]);
+        assert!(kdebug_event_slice(&stackshot, &mut started).is_empty());
+        assert!(!started);
+
+        assert!(kdebug_event_slice(b"bplist00...", &mut started).is_empty());
+        assert!(!started);
+
+        let record = fps_record(1234);
+        // RAW_VERSION2 with 0 threads -> padded to 4096 bytes, followed by 1 kd_buf record.
+        let mut v2 = KDEBUG_RAW_VERSION2.to_vec();
+        v2.extend_from_slice(&0u32.to_le_bytes());
+        v2.resize(KDEBUG_V2_EVENTS_ALIGNMENT, 0xFF);
+        v2.extend_from_slice(&record);
+        let sliced = kdebug_event_slice(&v2, &mut started);
+        assert!(started);
+        assert_eq!(sliced, record.as_slice());
+
+        // Subsequent chunk starting with RAW_VERSION3 bytes is treated as plain events once started.
+        let mut after_start = KDEBUG_RAW_VERSION3.to_vec();
+        after_start.resize(64, 0x11);
+        assert_eq!(
+            kdebug_event_slice(&after_start, &mut started),
+            after_start.as_slice()
+        );
+
+        // Fresh stream with RAW_VERSION3 and 200 threads -> 288 + 200*32 = 6688 -> aligned to 8192.
+        let mut started_v3 = false;
+        let mut v3 = KDEBUG_RAW_VERSION3.to_vec();
+        v3.extend_from_slice(&200u32.to_le_bytes());
+        v3.resize(8192, 0xEE);
+        v3.extend_from_slice(&record);
+        assert_eq!(kdebug_event_slice(&v3, &mut started_v3), record.as_slice());
+        assert!(started_v3);
+
+        // Corrupt thread count overflows safely to empty slice.
+        let mut started_overflow = false;
+        let mut overflow = KDEBUG_RAW_VERSION2.to_vec();
+        overflow.extend_from_slice(&u32::MAX.to_le_bytes());
+        overflow.resize(512, 0);
+        assert!(kdebug_event_slice(&overflow, &mut started_overflow).is_empty());
+        assert!(started_overflow);
+    }
+
+    #[test]
+    fn build_kdebug_filters_encodes_class_and_subclass() {
+        assert_eq!(build_kdebug_filters(&[], &[]), vec![u32::MAX]);
+        assert_eq!(build_kdebug_filters(&[49], &[]), vec![0x31FF_0000]);
+        assert_eq!(build_kdebug_filters(&[49], &[128]), vec![0x3180_0000]);
+        assert_eq!(
+            build_kdebug_filters(&[49, 1], &[128, 2]),
+            vec![0x0102_0000, 0x0180_0000, 0x3102_0000, 0x3180_0000]
+        );
+        assert_eq!(build_kdebug_filters(&[], &[128]), vec![u32::MAX]);
+    }
+
+    #[tokio::test]
+    async fn kdebug_ctrl_c_sends_stop_to_release_kperf() {
+        let (stream, peer) = tokio::io::duplex(4096);
+        let (mut session, mut peer) = fps_fixture(stream, peer).await;
+        let caller =
+            consume_kdebug_events(&mut session, 0, &[], &[], true, std::future::ready(Ok(())));
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(caller, fps_expect_stop(&mut peer))
+        })
+        .await
+        .unwrap();
+        result.unwrap();
     }
 }

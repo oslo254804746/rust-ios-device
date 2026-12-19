@@ -167,9 +167,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CrashReportClient<S> {
         let compiled = compile_pattern(pattern.unwrap_or("*"))?;
 
         while let Some(dir) = dirs.pop() {
-            for name in self.afc.list_dir(&dir).await? {
+            let listing = match self.afc.list_dir(&dir).await {
+                Ok(listing) => listing,
+                Err(
+                    err @ AfcError::Status(
+                        AfcStatusCode::PermDenied | AfcStatusCode::ObjectNotFound,
+                    ),
+                ) if dir != "." => {
+                    tracing::warn!(
+                        path = %crate::redaction::diagnostic_id(&dir),
+                        error = %crate::redaction::diagnostic_error(&err),
+                        "skipping unreadable crash report directory"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            for name in listing {
                 let path = join_path(&dir, &name);
-                let info = self.afc.stat_info(&path).await?;
+                let info = match self.afc.stat_info(&path).await {
+                    Ok(info) => info,
+                    Err(
+                        err @ AfcError::Status(
+                            AfcStatusCode::PermDenied | AfcStatusCode::ObjectNotFound,
+                        ),
+                    ) => {
+                        tracing::warn!(
+                            path = %crate::redaction::diagnostic_id(&path),
+                            error = %crate::redaction::diagnostic_error(&err),
+                            "skipping unreadable or vanished crash report entry"
+                        );
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                };
                 if is_dir(&info) {
                     dirs.push(path);
                     continue;
@@ -265,7 +296,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CrashReportClient<S> {
                 // is in flight.  Match pmd3's documented exception, but do
                 // not hide failures for arbitrary crash-report entries.
                 Err(AfcError::Status(AfcStatusCode::DirNotEmpty))
-                    if root == "." && path_basename(&child) == "com.apple.appstored" => {}
+                    if (root == "." && path_basename(&child) == "com.apple.appstored")
+                        || child == "./DiagnosticLogs/sysdiagnose" =>
+                {
+                    if child == "./DiagnosticLogs/sysdiagnose" {
+                        tracing::warn!(
+                            path = %crate::redaction::diagnostic_id(&child),
+                            "ignoring non-empty protected sysdiagnose directory during clear"
+                        );
+                    }
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -1828,5 +1868,180 @@ mod tests {
         String::from_utf8_lossy(bytes)
             .trim_end_matches('\0')
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn list_reports_skips_unreadable_subdir_and_vanished_entry() {
+        let (client_side, mut server_side) = duplex(4096);
+        tokio::spawn(async move {
+            loop {
+                let mut hdr_buf = [0u8; AfcHeader::SIZE];
+                if server_side.read_exact(&mut hdr_buf).await.is_err() {
+                    break;
+                }
+                let hdr = AfcHeader::ref_from_bytes(&hdr_buf).unwrap();
+                let header_payload_len = hdr.this_len.get() as usize - AfcHeader::SIZE;
+                let payload_len = (hdr.entire_len.get() - hdr.this_len.get()) as usize;
+                let mut header_payload = vec![0u8; header_payload_len];
+                let mut payload = vec![0u8; payload_len];
+                if header_payload_len > 0 {
+                    server_side.read_exact(&mut header_payload).await.unwrap();
+                }
+                if payload_len > 0 {
+                    server_side.read_exact(&mut payload).await.unwrap();
+                }
+                let path = trim_c_string(&header_payload);
+                match hdr.operation.get() {
+                    x if x == AfcOpcode::ReadDir as u64 => {
+                        if path == "." {
+                            let names = b"Protected\0Vanished.ips\0Good.ips\0";
+                            let resp = AfcHeader::new(
+                                hdr.packet_num.get(),
+                                AfcOpcode::ReadDir,
+                                0,
+                                names.len(),
+                            );
+                            server_side.write_all(resp.as_bytes()).await.unwrap();
+                            server_side.write_all(names).await.unwrap();
+                        } else if path == "./Protected" {
+                            let resp =
+                                AfcHeader::new(hdr.packet_num.get(), AfcOpcode::Status, 8, 0);
+                            server_side.write_all(resp.as_bytes()).await.unwrap();
+                            server_side
+                                .write_all(&10u64.to_le_bytes()) // PermDenied
+                                .await
+                                .unwrap();
+                        } else {
+                            panic!("unexpected ReadDir path: {path}");
+                        }
+                    }
+                    x if x == AfcOpcode::GetFileInfo as u64 => match path.as_str() {
+                        "./Protected" => {
+                            let data = b"st_ifmt\0S_IFDIR\0";
+                            let resp = AfcHeader::new(
+                                hdr.packet_num.get(),
+                                AfcOpcode::GetFileInfo,
+                                0,
+                                data.len(),
+                            );
+                            server_side.write_all(resp.as_bytes()).await.unwrap();
+                            server_side.write_all(data).await.unwrap();
+                        }
+                        "./Vanished.ips" => {
+                            let resp =
+                                AfcHeader::new(hdr.packet_num.get(), AfcOpcode::Status, 8, 0);
+                            server_side.write_all(resp.as_bytes()).await.unwrap();
+                            server_side
+                                .write_all(&8u64.to_le_bytes()) // ObjectNotFound
+                                .await
+                                .unwrap();
+                        }
+                        "./Good.ips" => {
+                            let data = b"st_ifmt\0S_IFREG\0st_size\0\x31\0";
+                            let resp = AfcHeader::new(
+                                hdr.packet_num.get(),
+                                AfcOpcode::GetFileInfo,
+                                0,
+                                data.len(),
+                            );
+                            server_side.write_all(resp.as_bytes()).await.unwrap();
+                            server_side.write_all(data).await.unwrap();
+                        }
+                        other => panic!("unexpected GetFileInfo path: {other}"),
+                    },
+                    other => panic!("unexpected AFC opcode: {other}"),
+                }
+            }
+        });
+
+        let mut client = CrashReportClient::new(client_side);
+        let entries = client.list_reports(Some("*.ips")).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "./Good.ips");
+    }
+
+    #[tokio::test]
+    async fn clear_reports_ignores_dir_not_empty_on_sysdiagnose_only() {
+        for (dir_path, child_name, expect_ok) in [
+            ("DiagnosticLogs", "sysdiagnose", true),
+            ("DiagnosticLogs", "other", false),
+        ] {
+            let (client_side, mut server_side) = duplex(4096);
+            let child_name_owned = child_name.to_owned();
+            tokio::spawn(async move {
+                loop {
+                    let mut hdr_buf = [0u8; AfcHeader::SIZE];
+                    if server_side.read_exact(&mut hdr_buf).await.is_err() {
+                        break;
+                    }
+                    let hdr = AfcHeader::ref_from_bytes(&hdr_buf).unwrap();
+                    let header_payload_len = hdr.this_len.get() as usize - AfcHeader::SIZE;
+                    let payload_len = (hdr.entire_len.get() - hdr.this_len.get()) as usize;
+                    let mut header_payload = vec![0u8; header_payload_len];
+                    let mut payload = vec![0u8; payload_len];
+                    if header_payload_len > 0 {
+                        server_side.read_exact(&mut header_payload).await.unwrap();
+                    }
+                    if payload_len > 0 {
+                        server_side.read_exact(&mut payload).await.unwrap();
+                    }
+                    let path = trim_c_string(&header_payload);
+                    match hdr.operation.get() {
+                        x if x == AfcOpcode::ReadDir as u64 => {
+                            if path == "./DiagnosticLogs" {
+                                let names = format!("{child_name_owned}\0");
+                                let resp = AfcHeader::new(
+                                    hdr.packet_num.get(),
+                                    AfcOpcode::ReadDir,
+                                    0,
+                                    names.len(),
+                                );
+                                server_side.write_all(resp.as_bytes()).await.unwrap();
+                                server_side.write_all(names.as_bytes()).await.unwrap();
+                            } else {
+                                // Empty child dir so remove_all attempts RemovePath directly.
+                                let resp =
+                                    AfcHeader::new(hdr.packet_num.get(), AfcOpcode::ReadDir, 0, 0);
+                                server_side.write_all(resp.as_bytes()).await.unwrap();
+                            }
+                        }
+                        x if x == AfcOpcode::GetFileInfo as u64 => {
+                            let data = b"st_ifmt\0S_IFDIR\0";
+                            let resp = AfcHeader::new(
+                                hdr.packet_num.get(),
+                                AfcOpcode::GetFileInfo,
+                                0,
+                                data.len(),
+                            );
+                            server_side.write_all(resp.as_bytes()).await.unwrap();
+                            server_side.write_all(data).await.unwrap();
+                        }
+                        x if x == AfcOpcode::RemovePath as u64
+                            || x == AfcOpcode::RemovePathAndContents as u64 =>
+                        {
+                            let resp =
+                                AfcHeader::new(hdr.packet_num.get(), AfcOpcode::Status, 8, 0);
+                            server_side.write_all(resp.as_bytes()).await.unwrap();
+                            server_side
+                                .write_all(&33u64.to_le_bytes()) // DirNotEmpty
+                                .await
+                                .unwrap();
+                        }
+                        other => panic!("unexpected AFC opcode: {other}"),
+                    }
+                }
+            });
+
+            let mut client = CrashReportClient::new(client_side);
+            let result = client.clear_reports(dir_path).await;
+            if expect_ok {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert!(matches!(
+                    result.unwrap_err(),
+                    CrashReportError::Afc(AfcError::Status(AfcStatusCode::DirNotEmpty))
+                ));
+            }
+        }
     }
 }

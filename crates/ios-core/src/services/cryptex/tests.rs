@@ -740,3 +740,160 @@ async fn cancelled_routine_reconnects_on_next_call() {
     assert_eq!(reconnects.load(std::sync::atomic::Ordering::SeqCst), 1);
     stuck.abort();
 }
+
+#[test]
+fn cryptex_ddi_build_id_is_27b52() {
+    assert_eq!(LATEST_CRYPTEX_DDI_BUILD_ID, "27B52");
+}
+
+#[test]
+fn ddi_cryptex_support_starts_at_ios_26_4() {
+    for version in ["16.7.0", "17.0.0", "26.3.1"] {
+        assert!(!supports_ddi_cryptex(
+            &semver::Version::parse(version).unwrap()
+        ));
+    }
+    for version in ["26.4.0", "26.5.0", "27.0.0"] {
+        assert!(supports_ddi_cryptex(
+            &semver::Version::parse(version).unwrap()
+        ));
+    }
+}
+
+#[test]
+fn plan_ddi_install_replaces_unmounted_cryptex_or_when_requested() {
+    assert_eq!(
+        plan_ddi_install(true, DeveloperMountState::Personalized, false),
+        InstallAction::ConflictInstalled
+    );
+    assert_eq!(
+        plan_ddi_install(true, DeveloperMountState::Cryptex, false),
+        InstallAction::ConflictInstalled
+    );
+    assert_eq!(
+        plan_ddi_install(true, DeveloperMountState::Personalized, true),
+        InstallAction::ReplaceInstalledAndInstall
+    );
+    assert_eq!(
+        plan_ddi_install(true, DeveloperMountState::NotMounted, false),
+        InstallAction::UninstallStaleAndInstall
+    );
+    assert_eq!(
+        plan_ddi_install(true, DeveloperMountState::NotMounted, true),
+        InstallAction::UninstallStaleAndInstall
+    );
+    assert_eq!(
+        plan_ddi_install(false, DeveloperMountState::Personalized, false),
+        InstallAction::ConflictPersonalizedMounted
+    );
+    assert_eq!(
+        plan_ddi_install(false, DeveloperMountState::Personalized, true),
+        InstallAction::UnmountAndInstall
+    );
+    assert_eq!(
+        plan_ddi_install(false, DeveloperMountState::NotMounted, false),
+        InstallAction::Install
+    );
+}
+
+#[tokio::test]
+async fn query_system_developer_mount_state_classifies_copy_devices_and_fallbacks() {
+    use crate::imagemounter::ImageMounterClient;
+    use crate::test_util::MockStream;
+
+    let mut cryptex_stream =
+        MockStream::with_response(Value::Dictionary(plist::Dictionary::from_iter([(
+            "EntryList".to_string(),
+            Value::Array(vec![Value::Dictionary(plist::Dictionary::from_iter([
+                ("DiskImageType".to_string(), Value::String("Cryptex".into())),
+                (
+                    "MountPath".to_string(),
+                    Value::String("/System/Developer".into()),
+                ),
+            ]))]),
+        )])));
+    assert_eq!(
+        query_system_developer_mount_state(&mut ImageMounterClient::new(&mut cryptex_stream))
+            .await
+            .unwrap(),
+        DeveloperMountState::Cryptex
+    );
+
+    let mut personalized_stream =
+        MockStream::with_response(Value::Dictionary(plist::Dictionary::from_iter([(
+            "EntryList".to_string(),
+            Value::Array(vec![Value::Dictionary(plist::Dictionary::from_iter([(
+                "DiskImageType".to_string(),
+                Value::String("Personalized".into()),
+            )]))]),
+        )])));
+    assert_eq!(
+        query_system_developer_mount_state(&mut ImageMounterClient::new(&mut personalized_stream))
+            .await
+            .unwrap(),
+        DeveloperMountState::Personalized
+    );
+
+    let mut fallback_unmounted = MockStream::with_responses(vec![
+        Value::Dictionary(plist::Dictionary::from_iter([(
+            "EntryList".to_string(),
+            Value::Array(vec![Value::Dictionary(plist::Dictionary::from_iter([
+                (
+                    "DiskImageType".to_string(),
+                    Value::String("Developer".into()),
+                ),
+                ("ImageSignature".to_string(), Value::Data(vec![1, 2])),
+            ]))]),
+        )])),
+        Value::Dictionary(plist::Dictionary::new()),
+        Value::Dictionary(plist::Dictionary::from_iter([(
+            "Error".to_string(),
+            Value::String("InvalidImageType".into()),
+        )])),
+    ]);
+    assert_eq!(
+        query_system_developer_mount_state(&mut ImageMounterClient::new(&mut fallback_unmounted))
+            .await
+            .unwrap(),
+        DeveloperMountState::NotMounted
+    );
+
+    let mut fallback_cryptex = MockStream::with_responses(vec![
+        Value::Dictionary(plist::Dictionary::from_iter([(
+            "Error".to_string(),
+            Value::String("UnknownCommand".into()),
+        )])),
+        Value::Dictionary(plist::Dictionary::new()),
+        Value::Dictionary(plist::Dictionary::from_iter([(
+            "ImageSignature".to_string(),
+            Value::Array(vec![Value::Data(vec![9, 8])]),
+        )])),
+    ]);
+    assert_eq!(
+        query_system_developer_mount_state(&mut ImageMounterClient::new(&mut fallback_cryptex))
+            .await
+            .unwrap(),
+        DeveloperMountState::Cryptex
+    );
+
+    let mut bare_dev_path = MockStream::with_responses(vec![
+        Value::Dictionary(plist::Dictionary::from_iter([(
+            "EntryList".to_string(),
+            Value::Array(vec![Value::Dictionary(plist::Dictionary::from_iter([
+                (
+                    "MountedPath".to_string(),
+                    Value::String("/Developer".into()),
+                ),
+                ("ImageSignature".to_string(), Value::Data(vec![1, 2])),
+            ]))]),
+        )])),
+        Value::Dictionary(plist::Dictionary::new()),
+        Value::Dictionary(plist::Dictionary::new()),
+    ]);
+    assert_eq!(
+        query_system_developer_mount_state(&mut ImageMounterClient::new(&mut bare_dev_path))
+            .await
+            .unwrap(),
+        DeveloperMountState::NotMounted
+    );
+}

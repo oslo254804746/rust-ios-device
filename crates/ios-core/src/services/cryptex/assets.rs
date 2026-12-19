@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::{CryptexError, Result};
 use crate::xpc::message::XpcValue;
 
-pub const LATEST_CRYPTEX_DDI_BUILD_ID: &str = "27A5228h";
+pub const LATEST_CRYPTEX_DDI_BUILD_ID: &str = "27B52";
 const REPOSITORY: &str = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Cryptex";
 pub(super) const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;

@@ -151,11 +151,10 @@ where
                         connect_timeout.as_secs()
                     )
                 })??;
-        let _lease = ownership.take_completed(
-            device
-                .tunnel_handle()
-                .ok_or_else(|| lifecycle::cancelled().context("native tunnel handle missing"))?,
-        )?;
+        let handle = device
+            .tunnel_handle()
+            .ok_or_else(|| lifecycle::cancelled().context("native tunnel handle missing"))?;
+        let _lease = ownership.take_completed(handle)?;
         let server_address = device
             .server_address()
             .ok_or_else(|| anyhow::anyhow!("tunnel started without a server address"))?;
@@ -165,7 +164,7 @@ where
 
         reporter.ready(udid, mode, script_mode, &device, server_address, rsd_port)?;
 
-        signal.await?;
+        wait_for_signal_or_disconnect(signal, handle).await?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
@@ -183,6 +182,31 @@ where
     }
 }
 
+const TUNNEL_LIVENESS_INTERVAL: Duration = Duration::from_millis(250);
+
+async fn wait_for_signal_or_disconnect<S>(signal: S, handle: &TunnelHandle) -> Result<()>
+where
+    S: Future<Output = std::io::Result<()>>,
+{
+    let mut liveness = tokio::time::interval(TUNNEL_LIVENESS_INTERVAL);
+    liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tokio::pin!(signal);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut signal => {
+                result?;
+                return Ok(());
+            }
+            _ = liveness.tick() => {
+                if !handle.is_alive() {
+                    return Err(anyhow::anyhow!("tunnel disconnected"));
+                }
+            }
+        }
+    }
+}
+
 struct StandaloneOwner(retirement::RegistryOwner);
 
 impl Drop for StandaloneOwner {
@@ -193,3 +217,35 @@ impl Drop for StandaloneOwner {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod disconnect_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_exits_promptly_when_tunnel_drops() {
+        let (stream, peer) = tokio::io::duplex(1280);
+        let runtime = ios_core::UserspaceTunDevice::start("fd00::2", "fd00::1", 1280, stream)
+            .await
+            .unwrap();
+        let handle = TunnelHandle::new_userspace(
+            "disconnect-test".into(),
+            ios_core::TunnelInfo {
+                server_address: "fd00::1".into(),
+                server_rsd_port: 58783,
+                client_address: "fd00::2".into(),
+                client_mtu: 1280,
+            },
+            runtime,
+        );
+        drop(peer);
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_signal_or_disconnect(std::future::pending::<std::io::Result<()>>(), &handle),
+        )
+        .await
+        .expect("disconnect monitor must not hang")
+        .unwrap_err();
+        assert_eq!(error.to_string(), "tunnel disconnected");
+    }
+}

@@ -1095,27 +1095,80 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'a,
 {
     Box::pin(async move {
-        let info = afc.stat_info(path).await?;
+        build_file_tree_inner(afc, path, true)
+            .await?
+            .ok_or(ios_core::afc::AfcError::Status(
+                ios_core::afc::AfcStatusCode::ObjectNotFound,
+            ))
+    })
+}
+
+fn build_file_tree_inner<'a, S>(
+    afc: &'a mut ios_core::afc::AfcClient<S>,
+    path: &'a str,
+    is_root: bool,
+) -> Pin<Box<dyn Future<Output = Result<Option<FileTreeEntry>, ios_core::afc::AfcError>> + 'a>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'a,
+{
+    Box::pin(async move {
+        let info = match afc.stat_info(path).await {
+            Ok(info) => info,
+            Err(
+                err @ ios_core::afc::AfcError::Status(
+                    ios_core::afc::AfcStatusCode::PermDenied
+                    | ios_core::afc::AfcStatusCode::ObjectNotFound,
+                ),
+            ) if !is_root => {
+                tracing::warn!(
+                    path = %ios_core::redaction::diagnostic_id(path),
+                    error = %ios_core::redaction::diagnostic_error(&err),
+                    "skipping unreadable or vanished entry during file tree walk"
+                );
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
         let file_type = info.file_type.clone();
         let mut children = Vec::new();
 
         if matches!(file_type.as_deref(), Some("S_IFDIR")) {
-            let mut entries = afc.list_dir(path).await?;
-            entries.sort();
+            let entries = match afc.list_dir(path).await {
+                Ok(mut entries) => {
+                    entries.sort();
+                    entries
+                }
+                Err(
+                    err @ ios_core::afc::AfcError::Status(
+                        ios_core::afc::AfcStatusCode::PermDenied
+                        | ios_core::afc::AfcStatusCode::ObjectNotFound,
+                    ),
+                ) if !is_root => {
+                    tracing::warn!(
+                        path = %ios_core::redaction::diagnostic_id(path),
+                        error = %ios_core::redaction::diagnostic_error(&err),
+                        "skipping unreadable directory during file tree walk"
+                    );
+                    Vec::new()
+                }
+                Err(err) => return Err(err),
+            };
             for name in entries {
                 let child_path = join_device_path(path, &name);
-                children.push(build_file_tree(afc, &child_path).await?);
+                if let Some(child) = build_file_tree_inner(afc, &child_path, false).await? {
+                    children.push(child);
+                }
             }
         }
 
-        Ok(FileTreeEntry {
+        Ok(Some(FileTreeEntry {
             name: tree_entry_name(path),
             path: path.to_string(),
             file_type,
             size: info.size,
             link_target: info.link_target,
             children,
-        })
+        }))
     })
 }
 
@@ -1888,5 +1941,134 @@ mod tests {
         assert!(err
             .to_string()
             .contains("--identifier is required for CoreDevice app container domains"));
+    }
+
+    #[tokio::test]
+    async fn build_file_tree_skips_unreadable_child_dirs_and_keeps_root_errors_fatal() {
+        use tokio::io::AsyncReadExt;
+
+        const AFC_MAGIC: u64 = 0x4141_504C_3641_4643;
+        const AFC_OP_STATUS: u64 = 0x01;
+        const AFC_OP_READ_DIR: u64 = 0x03;
+        const AFC_OP_GET_FILE_INFO: u64 = 0x0A;
+
+        async fn send_afc_frame(
+            stream: &mut tokio::io::DuplexStream,
+            packet_num: u64,
+            op: u64,
+            hp: &[u8],
+            payload: &[u8],
+        ) {
+            let this_len = 40u64 + hp.len() as u64;
+            let entire_len = this_len + payload.len() as u64;
+            let mut buf = Vec::with_capacity(entire_len as usize);
+            buf.extend_from_slice(&AFC_MAGIC.to_le_bytes());
+            buf.extend_from_slice(&entire_len.to_le_bytes());
+            buf.extend_from_slice(&this_len.to_le_bytes());
+            buf.extend_from_slice(&packet_num.to_le_bytes());
+            buf.extend_from_slice(&op.to_le_bytes());
+            buf.extend_from_slice(hp);
+            buf.extend_from_slice(payload);
+            stream.write_all(&buf).await.unwrap();
+        }
+
+        async fn read_afc_req(
+            stream: &mut tokio::io::DuplexStream,
+        ) -> std::io::Result<(u64, u64, String)> {
+            let mut hdr = [0u8; 40];
+            stream.read_exact(&mut hdr).await?;
+            let this_len = u64::from_le_bytes(hdr[16..24].try_into().unwrap()) as usize;
+            let packet_num = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+            let op = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+            let mut hp = vec![0u8; this_len - 40];
+            stream.read_exact(&mut hp).await?;
+            let path = String::from_utf8_lossy(&hp)
+                .trim_end_matches('\0')
+                .to_string();
+            Ok((packet_num, op, path))
+        }
+
+        // Case 1: Child dir PermDenied and vanished child are skipped while siblings remain.
+        let (client_stream, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            while let Ok(Ok((num, op, path))) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), read_afc_req(&mut server))
+                    .await
+            {
+                match (op, path.as_str()) {
+                    (AFC_OP_GET_FILE_INFO, "/") => {
+                        send_afc_frame(
+                            &mut server,
+                            num,
+                            AFC_OP_GET_FILE_INFO,
+                            &[],
+                            b"st_ifmt\0S_IFDIR\0",
+                        )
+                        .await;
+                    }
+                    (AFC_OP_READ_DIR, "/") => {
+                        send_afc_frame(
+                            &mut server,
+                            num,
+                            AFC_OP_READ_DIR,
+                            &[],
+                            b"Good.txt\0Protected\0Vanished.txt\0",
+                        )
+                        .await;
+                    }
+                    (AFC_OP_GET_FILE_INFO, "/Protected") => {
+                        send_afc_frame(
+                            &mut server,
+                            num,
+                            AFC_OP_GET_FILE_INFO,
+                            &[],
+                            b"st_ifmt\0S_IFDIR\0",
+                        )
+                        .await;
+                    }
+                    (AFC_OP_READ_DIR, "/Protected") => {
+                        send_afc_frame(&mut server, num, AFC_OP_STATUS, &10u64.to_le_bytes(), &[])
+                            .await;
+                    }
+                    (AFC_OP_GET_FILE_INFO, "/Vanished.txt") => {
+                        send_afc_frame(&mut server, num, AFC_OP_STATUS, &8u64.to_le_bytes(), &[])
+                            .await;
+                    }
+                    (AFC_OP_GET_FILE_INFO, "/Good.txt") => {
+                        send_afc_frame(
+                            &mut server,
+                            num,
+                            AFC_OP_GET_FILE_INFO,
+                            &[],
+                            b"st_ifmt\0S_IFREG\0st_size\0\x34\0",
+                        )
+                        .await;
+                    }
+                    other => panic!("unexpected AFC request: {other:?}"),
+                }
+            }
+        });
+        let mut afc = ios_core::afc::AfcClient::new(client_stream);
+        let tree = build_file_tree(&mut afc, "/").await.unwrap();
+        let names: Vec<&str> = tree.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["Good.txt", "Protected"]);
+        assert!(tree.children[1].children.is_empty());
+        drop(afc);
+        server_task.await.unwrap();
+
+        // Case 2: Root PermDenied remains fatal.
+        let (client_stream, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let (num, op, path) = read_afc_req(&mut server).await.unwrap();
+            assert_eq!((op, path.as_str()), (AFC_OP_GET_FILE_INFO, "/"));
+            send_afc_frame(&mut server, num, AFC_OP_STATUS, &10u64.to_le_bytes(), &[]).await;
+        });
+        let mut afc = ios_core::afc::AfcClient::new(client_stream);
+        let err = build_file_tree(&mut afc, "/").await.unwrap_err();
+        assert!(matches!(
+            err,
+            ios_core::afc::AfcError::Status(ios_core::afc::AfcStatusCode::PermDenied)
+        ));
+        server_task.await.unwrap();
     }
 }

@@ -1,7 +1,7 @@
 # Cryptex Developer Disk Images
 
 The CLI selects the Cryptex backend for `ddi auto`, `ddi mount`, `ddi status`
-and `ddi unmount` on iOS 27 and later. Earlier versions continue using
+and `ddi unmount` on iOS 26.4 and later. Earlier versions continue using
 mobile_image_mounter. `ddi list`, `devices`, `lookup` and the legacy
 personalization commands still query mobile_image_mounter; use
 `ddi cryptex list` to inspect installed Cryptex images.
@@ -19,17 +19,17 @@ ios -u <UDID> ddi cryptex uninstall com.apple.MobileAsset.DDI
 
 Cryptex commands use a userspace RSD tunnel. Installation requires Developer
 Mode and the service's advertised `CryptexInstall` / `ReadIdentifiers`
-capabilities when capability metadata is present. An existing DDI Cryptex or
-a Personalized image mounted at `/System/Developer` causes a conflict error.
-Resolve that conflict explicitly before retrying installation.
+capabilities when capability metadata is present. An installed-but-unmounted
+DDI Cryptex is automatically replaced (or pass `--replace` to force replacing
+an already-mounted Cryptex). A Personalized image mounted at `/System/Developer`
+causes a conflict error unless replaced.
 
-Automatic installation downloads the pinned public DDI build `27A5228h`
-(`com.apple.MobileAsset.DDI` `v27.1.5228.8`) into the cache, reads its
-BuildManifest, requests a Cryptex1 signing ticket from Apple TSS, uploads the
-five announced payloads and verifies that the DDI Cryptex appears in the
-installed list. Apple signing availability is required. `--restore-dir` on
-`auto-install` selects local assets. `ddi mount --path` also accepts the
-unpacked Restore directory on iOS 27+.
+Automatic installation downloads the pinned public DDI build `27B52` into the
+cache, reads its BuildManifest, requests a Cryptex1 signing ticket from Apple
+TSS, uploads the five announced payloads and verifies that the DDI Cryptex
+appears in the installed list. Apple signing availability is required.
+`--restore-dir` on `auto-install` selects local assets. `ddi mount --path`
+also accepts the unpacked Restore directory on iOS 26.4+.
 
 The manifest's nonce-domain handle drives personalization. It is distinct
 from a nonce table index: `nonce --nonce-domain INDEX` and

@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Result;
 use axum::extract::{Json, Request, State};
 use axum::http::{header, StatusCode};
-use axum::response::{Html, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,8 @@ pub struct WebViewerState {
     pub port: u16,
     pub clients: Arc<Semaphore>,
     pub stopped: AtomicBool,
+    pub online: Arc<AtomicBool>,
+    pub disconnected: Arc<AtomicBool>,
     pub stop_notify: Arc<Notify>,
     pub stop_signal: watch::Sender<bool>,
 }
@@ -67,6 +69,8 @@ impl WebViewerState {
             port,
             clients: Arc::new(Semaphore::new(2)),
             stopped: AtomicBool::new(false),
+            online: Arc::new(AtomicBool::new(false)),
+            disconnected: Arc::new(AtomicBool::new(false)),
             stop_notify: Arc::new(Notify::new()),
             stop_signal,
         })
@@ -114,7 +118,26 @@ impl WebViewerState {
             let mut guard = self.frame.write().await;
             *guard = Some(frame);
         }
+        self.online.store(true, Ordering::SeqCst);
+        self.disconnected.store(false, Ordering::SeqCst);
         self.new_frame_notify.notify_waiters();
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.online.load(Ordering::SeqCst)
+    }
+
+    pub fn set_online(&self, online: bool) {
+        self.online.store(online, Ordering::SeqCst);
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::SeqCst)
+    }
+
+    pub fn set_disconnected(&self) {
+        self.online.store(false, Ordering::SeqCst);
+        self.disconnected.store(true, Ordering::SeqCst);
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -183,6 +206,7 @@ pub fn create_viewer_router(state: Arc<WebViewerState>) -> Router {
     );
     let protected = Router::new()
         .route("/", get(handle_index))
+        .route("/status", get(handle_status))
         .route("/frame", get(handle_frame))
         .route("/stream", get(handle_stream))
         .route("/stop", post(handle_stop))
@@ -208,23 +232,44 @@ pub fn create_viewer_router(state: Arc<WebViewerState>) -> Router {
         .merge(protected)
 }
 
+#[derive(Serialize)]
+struct StatusResponse {
+    online: bool,
+    disconnected: bool,
+}
+
+async fn handle_status(
+    State(state): State<Arc<WebViewerState>>,
+    Extension(_principal): Extension<Principal>,
+) -> Json<StatusResponse> {
+    Json(StatusResponse {
+        online: state.is_online(),
+        disconnected: state.is_disconnected(),
+    })
+}
+
 async fn handle_frame(
     State(state): State<Arc<WebViewerState>>,
     Extension(_principal): Extension<Principal>,
-) -> Result<Response, StatusCode> {
-    let frame = state
-        .frame
-        .read()
-        .await
-        .clone()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+) -> Result<Response, Response> {
+    let online = state.is_online();
+    let frame = state.frame.read().await.clone();
+    let Some(frame) = frame else {
+        return Err(Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header("X-Viewer-Online", if online { "true" } else { "false" })
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response()));
+    };
     Response::builder()
         .header(header::CONTENT_TYPE, frame.mime_type)
         .header("X-Timestamp-Clock", frame.timestamp_clock)
         .header("X-Timestamp", frame.timestamp_ms.to_string())
+        .header("X-Viewer-Online", if online { "true" } else { "false" })
         .header(header::CACHE_CONTROL, "no-store")
         .body(axum::body::Body::from(frame.data))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn viewer_scope(
@@ -381,13 +426,13 @@ async fn handle_button(
     Extension(principal): Extension<Principal>,
     Json(req): Json<ButtonRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    let (page, code) = match req.name.to_lowercase().as_str() {
-        "home" => BTN_HOME,
-        "lock" => BTN_LOCK,
-        "vol_up" => BTN_VOL_UP,
-        "vol_down" => BTN_VOL_DOWN,
-        "mute" => BTN_MUTE,
-        "siri" => BTN_SIRI,
+    let ((page, code), hold) = match req.name.to_lowercase().as_str() {
+        "home" => (BTN_HOME, Duration::from_millis(50)),
+        "lock" => (BTN_LOCK, Duration::from_millis(50)),
+        "vol_up" | "volume_up" => (BTN_VOL_UP, Duration::from_millis(100)),
+        "vol_down" | "volume_down" => (BTN_VOL_DOWN, Duration::from_millis(100)),
+        "mute" => (BTN_MUTE, Duration::from_millis(50)),
+        "siri" => (BTN_SIRI, Duration::from_millis(1000)),
         _ => return Err(StatusCode::BAD_REQUEST),
     };
 
@@ -401,7 +446,7 @@ async fn handle_button(
             principal.clone(),
         )
         .await?;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(hold).await;
     state
         .submit(
             DeviceCommand::Input(VncInputAction::Button {
@@ -626,6 +671,20 @@ const VIEWER_HTML: &str = r#"<!DOCTYPE html>
     background: #000;
     cursor: crosshair;
   }
+  #offline-overlay {
+    position: absolute;
+    inset: 16px;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(18, 18, 20, 0.72);
+    color: #fafafa;
+    border-radius: 16px;
+    font-size: 16px;
+    font-weight: 600;
+    pointer-events: none;
+  }
+  #offline-overlay.visible { display: flex; }
   footer {
     width: 100%;
     padding: 8px 24px;
@@ -655,6 +714,7 @@ const VIEWER_HTML: &str = r#"<!DOCTYPE html>
 </header>
 <main>
   <img id="screen-frame" tabindex="0" alt="Connect to view the device screen" />
+  <div id="offline-overlay">Device offline — reconnecting…</div>
 </main>
 <footer>
   <span id="status">Status: Disconnected</span>
@@ -663,11 +723,17 @@ const VIEWER_HTML: &str = r#"<!DOCTYPE html>
 <script>
   const img = document.getElementById('screen-frame');
   const statusEl = document.getElementById('status');
+  const overlayEl = document.getElementById('offline-overlay');
 
   let bearer = '', active = false, imageUrl = null;
   let commands = Promise.resolve();
   const heldKeys = new Map();
   function headers() { return bearer ? { Authorization: 'Bearer ' + bearer } : {}; }
+  function setOfflineOverlay(visible, text) {
+    if (!overlayEl) return;
+    overlayEl.classList.toggle('visible', visible);
+    if (text) overlayEl.textContent = text;
+  }
   async function request(url, options = {}) {
     const response = await fetch(url, { ...options, headers: { ...headers(), ...options.headers } });
     if (!response.ok) throw new Error('Device request failed (HTTP ' + response.status + ')');
@@ -680,15 +746,39 @@ const VIEWER_HTML: &str = r#"<!DOCTYPE html>
     active = true;
     try {
       while (active) {
-        const response = await request('/frame');
+        const response = await fetch('/frame', { headers: headers() });
+        if (response.status === 401 || response.status === 403) {
+          throw new Error('Device request failed (HTTP ' + response.status + ')');
+        }
+        if (response.status === 503) {
+          setOfflineOverlay(true, 'Device offline — reconnecting…');
+          statusEl.textContent = 'Status: Reconnecting (HTTP 503)';
+          await new Promise(resolve => setTimeout(resolve, 500));
+          continue;
+        }
+        if (!response.ok) {
+          throw new Error('Device request failed (HTTP ' + response.status + ')');
+        }
+        const online = response.headers.get('X-Viewer-Online') !== 'false';
         const url = URL.createObjectURL(await response.blob());
         const previous = imageUrl;
         imageUrl = url; img.src = url;
         if (previous) URL.revokeObjectURL(previous);
-        statusEl.textContent = 'Status: Connected';
-        await new Promise(resolve => setTimeout(resolve, 100));
+        if (online) {
+          setOfflineOverlay(false);
+          statusEl.textContent = 'Status: Connected';
+        } else {
+          setOfflineOverlay(true, 'Device offline — reconnecting…');
+          statusEl.textContent = 'Status: Reconnecting';
+        }
+        await new Promise(resolve => setTimeout(resolve, online ? 100 : 500));
       }
-    } catch (error) { active = false; bearer = ''; statusEl.textContent = error.message; }
+    } catch (error) {
+      active = false;
+      bearer = '';
+      setOfflineOverlay(false);
+      statusEl.textContent = error.message;
+    }
   }
   async function postJson(url, data) {
     try {
@@ -699,7 +789,7 @@ const VIEWER_HTML: &str = r#"<!DOCTYPE html>
   function sendButton(name) { postJson('/input/button', { name }); }
   async function stopStream() {
     if (await postJson('/stop', {})) statusEl.textContent = 'Status: Shutdown requested';
-    active = false; bearer = ''; img.removeAttribute('src');
+    active = false; bearer = ''; setOfflineOverlay(false); img.removeAttribute('src');
     if (imageUrl) { URL.revokeObjectURL(imageUrl); imageUrl = null; }
   }
   img.addEventListener('mousedown', e => { if (e.button === 0) { img.focus(); handlePointer('down', e); } });
@@ -739,3 +829,88 @@ const VIEWER_HTML: &str = r#"<!DOCTYPE html>
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn status_and_frame_headers_reflect_online_and_disconnected_state() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = WebViewerState::new(
+            AccessControl::trusted_test_local(),
+            "test-device".into(),
+            addr.port(),
+            false,
+        );
+        let router = create_viewer_router(state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let base = format!("http://{addr}");
+
+        let status: serde_json::Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/status"))
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            status,
+            serde_json::json!({ "online": false, "disconnected": false })
+        );
+
+        let resp = client.get(format!("{base}/frame")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()["x-viewer-online"], "false");
+
+        state
+            .push_frame("image/png", vec![0x89, 0x50, 0x4e, 0x47], 1, 1, 10)
+            .await;
+        let resp = client.get(format!("{base}/frame")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-viewer-online"], "true");
+
+        state.set_online(false);
+        let resp = client.get(format!("{base}/frame")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-viewer-online"], "false");
+
+        state.set_disconnected();
+        let status: serde_json::Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/status"))
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            status,
+            serde_json::json!({ "online": false, "disconnected": true })
+        );
+
+        assert!(VIEWER_HTML.contains("X-Viewer-Online"));
+        assert!(VIEWER_HTML.contains("response.status === 503"));
+        assert!(VIEWER_HTML.contains("offline-overlay"));
+
+        server.abort();
+        let _ = server.await;
+    }
+}

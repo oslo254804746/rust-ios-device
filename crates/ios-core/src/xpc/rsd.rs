@@ -214,6 +214,8 @@ const HANDSHAKE_MODES: [HandshakeMode; 4] = [
     HandshakeMode::Passive,
 ];
 #[cfg(feature = "tunnel")]
+const FIRST_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(feature = "tunnel")]
 pub(crate) const RSD_HANDSHAKE_ATTEMPTS: usize = HANDSHAKE_MODES.len();
 
 /// Both routed TCP and userspace proxy connections use the same identity and
@@ -382,7 +384,8 @@ where
             )
             .await?;
             let response_timeout = match mode {
-                HandshakeMode::Active | HandshakeMode::Queued => Duration::from_secs(4),
+                HandshakeMode::Active => FIRST_REPLY_TIMEOUT,
+                HandshakeMode::Queued => Duration::from_secs(4),
                 HandshakeMode::Legacy => Duration::from_secs(3),
                 HandshakeMode::Passive => Duration::from_secs(2),
             };
@@ -616,11 +619,14 @@ where
                 continue;
             }
         };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let response_budget = match mode {
-            HandshakeMode::Active | HandshakeMode::Queued => Duration::from_secs(4),
+            HandshakeMode::Active => FIRST_REPLY_TIMEOUT,
+            HandshakeMode::Queued => Duration::from_secs(4),
             HandshakeMode::Legacy => Duration::from_secs(3),
             HandshakeMode::Passive => Duration::from_secs(2),
-        };
+        }
+        .min(remaining);
         match tokio::time::timeout(
             response_budget,
             read_checked_handshake(&mut framer, &mut parse),
@@ -1981,6 +1987,19 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> XpcConnection<S> {
     /// Send a dictionary as an XPC message on the clientServer stream.
     pub async fn send(&mut self, body: XpcValue) -> Result<(), XpcError> {
         self.send_with_flags(body, 0).await.map(|_| ())
+    }
+
+    /// Send an HTTP/2 PING and wait for its matching acknowledgement.
+    pub async fn ping(&mut self) -> Result<(), XpcError> {
+        let operation = self.begin_operation(None)?;
+        let result =
+            await_xpc_operation(operation.deadline, operation.connection.ping_inner()).await;
+        operation.finish(result)
+    }
+
+    async fn ping_inner(&mut self) -> Result<(), XpcError> {
+        self.operation_progressed = true;
+        self.framer.ping().await.map_err(|e| h2_error("PING: ", e))
     }
 
     /// Send a dictionary as an XPC message on the clientServer stream with

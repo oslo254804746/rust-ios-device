@@ -91,9 +91,30 @@ pub(super) async fn connect_lockdown_port(
     }
 }
 
+const HEARTBEAT_MARCO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 static TCP_HEARTBEATS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<(String, String), tokio::task::AbortHandle>>,
 > = std::sync::OnceLock::new();
+
+type HeartbeatLockMap =
+    std::sync::Mutex<std::collections::HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>;
+
+static TCP_HEARTBEAT_LOCKS: std::sync::OnceLock<HeartbeatLockMap> = std::sync::OnceLock::new();
+
+fn heartbeat_lock(key: &(String, String)) -> Arc<tokio::sync::Mutex<()>> {
+    let locks =
+        TCP_HEARTBEAT_LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|existing, lock| existing == key || Arc::strong_count(lock) > 1);
+    Arc::clone(
+        guard
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
 
 pub(super) async fn ensure_tcp_heartbeat(
     udid: &str,
@@ -107,13 +128,15 @@ pub(super) async fn ensure_tcp_heartbeat(
         return Ok(());
     }
     let key = (udid.to_string(), host.clone());
+    let key_lock = heartbeat_lock(&key);
+    let _flight = key_lock.lock().await;
     let map =
         TCP_HEARTBEATS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(guard) = map.lock() {
-        if let Some(handle) = guard.get(&key) {
-            if !handle.is_finished() {
-                return Ok(());
-            }
+    {
+        let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, handle| !handle.is_finished());
+        if guard.contains_key(&key) {
+            return Ok(());
         }
     }
 
@@ -141,16 +164,12 @@ pub(super) async fn ensure_tcp_heartbeat(
     }
 
     let _marco: plist::Value = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        HEARTBEAT_MARCO_TIMEOUT,
         crate::lockdown::protocol::recv_lockdown(&mut hb_stream),
     )
     .await
     .map_err(|source| {
-        crate::error::context::deadline_io(
-            "heartbeat Marco recv",
-            std::time::Duration::from_secs(5),
-            source,
-        )
+        crate::error::context::deadline_io("heartbeat Marco recv", HEARTBEAT_MARCO_TIMEOUT, source)
     })??;
     crate::lockdown::protocol::send_lockdown(&mut hb_stream, &Polo { command: "Polo" }).await?;
 
@@ -167,10 +186,10 @@ pub(super) async fn ensure_tcp_heartbeat(
             }
         }
     });
-    if let Ok(mut guard) = map.lock() {
-        if let Some(old) = guard.insert(key, join.abort_handle()) {
-            old.abort();
-        }
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|_, handle| !handle.is_finished());
+    if let Some(old) = guard.insert(key, join.abort_handle()) {
+        old.abort();
     }
     Ok(())
 }
@@ -444,5 +463,20 @@ mod tests {
         assert!(!err.to_string().contains("test-udid"));
         assert!(err.to_string().contains("pair record for device id:"));
         assert!(matches!(err, CoreError::Unsupported(_)));
+    }
+
+    #[test]
+    fn heartbeat_lock_serializes_same_key_and_separates_distinct_keys() {
+        let key_a = ("hb-lock-a".to_string(), "192.0.2.10".to_string());
+        let key_b = ("hb-lock-b".to_string(), "192.0.2.11".to_string());
+        let a1 = heartbeat_lock(&key_a);
+        let a2 = heartbeat_lock(&key_a);
+        let b1 = heartbeat_lock(&key_b);
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b1));
+        assert_eq!(HEARTBEAT_MARCO_TIMEOUT, std::time::Duration::from_secs(15));
+        drop((a1, a2, b1));
+        // Calling for another key prunes idle entries without panicking.
+        let _ = heartbeat_lock(&("hb-lock-c".to_string(), "192.0.2.12".to_string()));
     }
 }

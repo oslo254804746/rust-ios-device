@@ -1196,13 +1196,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AfcClient<S> {
                     Some(ReadResponseLimit::data(to_read_usize)),
                 )
                 .await?;
-            buf.extend_from_slice(&pkt.payload);
-            if (pkt.payload.len() as u64) < to_read {
+            let received = pkt.payload.len() as u64;
+            if received == 0 {
                 break;
             }
-            remaining -= to_read;
+            if received > to_read {
+                return Err(AfcError::Protocol(
+                    "AFC pread returned more bytes than requested".into(),
+                ));
+            }
+            buf.extend_from_slice(&pkt.payload);
+            remaining -= received;
             current_offset = current_offset
-                .checked_add(to_read)
+                .checked_add(received)
                 .ok_or_else(|| AfcError::Protocol("AFC pread offset overflow".into()))?;
         }
         Ok(Bytes::from(buf))
@@ -2725,6 +2731,65 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pread_loops_across_short_reads_until_complete_or_eof() {
+        for stop_with_eof in [false, true] {
+            let (stream, mut peer) = tokio::io::duplex(4096);
+            let mut client = AfcClient::new(stream);
+
+            let caller = async { client.pread(7, 5, 10).await.unwrap() };
+            let server = async {
+                // First request asks for 5 bytes at offset 10; return only 3 bytes.
+                let mut bytes = [0u8; AfcHeader::SIZE];
+                peer.read_exact(&mut bytes).await.unwrap();
+                let header = AfcHeader::ref_from_bytes(&bytes).unwrap();
+                assert_eq!(header.operation.get(), AFC_OP_FILE_READ_OFFSET);
+                let mut hp = vec![0u8; 24];
+                peer.read_exact(&mut hp).await.unwrap();
+                assert_eq!(&hp[..8], &7u64.to_le_bytes());
+                assert_eq!(&hp[8..16], &5u64.to_le_bytes());
+                assert_eq!(&hp[16..24], &10u64.to_le_bytes());
+                lifecycle_reply(
+                    &mut peer,
+                    header.packet_num.get(),
+                    AfcOpcode::Data,
+                    &[],
+                    b"abc",
+                )
+                .await;
+
+                // Second request asks for remaining 2 bytes at offset 13.
+                peer.read_exact(&mut bytes).await.unwrap();
+                let header = AfcHeader::ref_from_bytes(&bytes).unwrap();
+                assert_eq!(header.operation.get(), AFC_OP_FILE_READ_OFFSET);
+                peer.read_exact(&mut hp).await.unwrap();
+                assert_eq!(&hp[..8], &7u64.to_le_bytes());
+                assert_eq!(&hp[8..16], &2u64.to_le_bytes());
+                assert_eq!(&hp[16..24], &13u64.to_le_bytes());
+                let reply: &[u8] = if stop_with_eof { b"" } else { b"de" };
+                lifecycle_reply(
+                    &mut peer,
+                    header.packet_num.get(),
+                    AfcOpcode::Data,
+                    &[],
+                    reply,
+                )
+                .await;
+            };
+
+            let (data, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(caller, server)
+            })
+            .await
+            .unwrap();
+            if stop_with_eof {
+                assert_eq!(data.as_ref(), b"abc");
+            } else {
+                assert_eq!(data.as_ref(), b"abcde");
+            }
+        }
     }
 
     #[tokio::test]

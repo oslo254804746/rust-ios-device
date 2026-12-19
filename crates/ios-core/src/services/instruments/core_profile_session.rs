@@ -430,7 +430,6 @@ fn build_config_dict(config: &CoreProfileConfig) -> Vec<(String, plist::Value)> 
         plist::Value::String(config.uuid.clone()),
     );
 
-    // pymobiledevice3's core profile tap config does not send a top-level `ur`.
     let mut dict = vec![(
         "tc".to_string(),
         plist::Value::Array(vec![plist::Value::Dictionary(trigger)]),
@@ -442,6 +441,10 @@ fn build_config_dict(config: &CoreProfileConfig) -> Vec<(String, plist::Value)> 
     if let Some(buffer_mode) = config.buffer_mode {
         dict.push(("bm".to_string(), plist::Value::Integer(buffer_mode.into())));
     }
+    dict.push((
+        "ur".to_string(),
+        plist::Value::Integer(config.update_rate.into()),
+    ));
 
     dict
 }
@@ -514,6 +517,10 @@ fn archive_core_profile_config(config: &CoreProfileConfig) -> Vec<u8> {
     if let Some(buffer_mode) = config.buffer_mode {
         root.push(("bm".to_string(), ConfigArchiveValue::Integer(buffer_mode)));
     }
+    root.push((
+        "ur".to_string(),
+        ConfigArchiveValue::Integer(config.update_rate),
+    ));
 
     let mut objects = vec![Value::String("$null".to_string())];
     let root_uid = archive_config_value_into(ConfigArchiveValue::Dict(root), &mut objects);
@@ -681,12 +688,22 @@ fn decode_core_profile_object(object: NSObject) -> Result<Option<CoreProfileEven
                 .and_then(nsobject_as_i64_ref)
                 .unwrap_or_default();
             if status != 0 {
-                return Err(DtxError::Protocol(notice.to_string()));
+                return Err(DtxError::Protocol(format_core_profile_notice_error(notice)));
             }
         }
     }
 
     Ok(Some(CoreProfileEvent::Notice(object)))
+}
+
+fn format_core_profile_notice_error(notice: &str) -> String {
+    if notice.to_ascii_lowercase().contains("could not lock kperf") {
+        format!(
+            "another trace, Instruments, or kperf session is already holding kperf on the device (stop it and wait a few seconds before retrying): {notice}"
+        )
+    } else {
+        notice.to_string()
+    }
 }
 
 fn nsobject_as_data_ref(value: &NSObject) -> Option<&Bytes> {
@@ -862,7 +879,8 @@ mod tests {
                 && matches!(value, Value::Array(items) if items.len() == 1)));
         assert!(dict.iter().any(|(key, value)| key == "bm"
             && matches!(value, Value::Integer(v) if v.as_signed() == Some(0))));
-        assert!(!dict.iter().any(|(key, _)| key == "ur"));
+        assert!(dict.iter().any(|(key, value)| key == "ur"
+            && matches!(value, Value::Integer(v) if v.as_signed() == Some(500))));
 
         let trigger = dict
             .iter()
@@ -975,7 +993,8 @@ mod tests {
         assert!(dict.iter().any(|(key, value)| key == "rp"
             && matches!(value, Value::Integer(v) if v.as_signed() == Some(10))));
         assert!(!dict.iter().any(|(key, _)| key == "bm"));
-        assert!(!dict.iter().any(|(key, _)| key == "ur"));
+        assert!(dict.iter().any(|(key, value)| key == "ur"
+            && matches!(value, Value::Integer(v) if v.as_signed() == Some(500))));
 
         let trigger = dict
             .iter()
@@ -1006,6 +1025,7 @@ mod tests {
         let root = decoded.as_dict().expect("root dict");
         assert_eq!(root.get("rp").and_then(|v| v.as_int()), Some(10));
         assert!(!root.contains_key("bm"));
+        assert_eq!(root.get("ur").and_then(|v| v.as_int()), Some(500));
         let tc = root.get("tc").and_then(|v| v.as_array()).expect("tc array");
         let trigger_obj = tc[0].as_dict().expect("trigger dict");
         assert!(!trigger_obj.contains_key("csd"));
@@ -1033,6 +1053,26 @@ mod tests {
         let error = decode_core_profile_payload(DtxPayload::Raw(Bytes::from(payload)))
             .expect_err("notice payload should be rejected");
         assert!(error.to_string().contains("kperf already owned"));
+    }
+
+    #[test]
+    fn maps_could_not_lock_kperf_notice_to_actionable_error() {
+        let payload = nskeyedarchiver_encode::archive_dict(vec![
+            (
+                "notice".to_string(),
+                Value::String(
+                    "_lockKPerf: could not lock kperf. Likely another session just started.."
+                        .to_string(),
+                ),
+            ),
+            ("status".to_string(), Value::Integer(1.into())),
+        ]);
+
+        let error = decode_core_profile_payload(DtxPayload::Raw(Bytes::from(payload)))
+            .expect_err("kperf lock failure should be rejected");
+        let message = error.to_string();
+        assert!(message.contains("already holding kperf"));
+        assert!(message.contains("could not lock kperf"));
     }
 
     #[test]
@@ -1303,7 +1343,7 @@ mod tests {
                 assert!(matches!(
                     args.first(),
                     Some(NSObject::Dict(dict))
-                        if !dict.contains_key("ur")
+                        if dict.get("ur") == Some(&NSObject::Int(500))
                             && dict.get("rp") == Some(&NSObject::Int(100))
                             && dict.get("bm") == Some(&NSObject::Int(0))
                             && matches!(

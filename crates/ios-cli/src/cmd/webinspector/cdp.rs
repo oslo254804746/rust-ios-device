@@ -34,7 +34,7 @@ mod browser_tasks;
 use browser_tasks::stop_browser_page;
 use browser_tasks::{report_cleanup, stop_browser_pages, BrowserPageCleanup, BrowserPageSession};
 
-const MAX_CDP_CLIENT_MESSAGE_BYTES: usize = 1024 * 1024;
+const MAX_CDP_CLIENT_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const CDP_TARGET_POLL: Duration = Duration::from_secs(2);
 const CDP_PAGE_CHANNEL: usize = 64;
 const CDP_PAGE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -85,7 +85,9 @@ pub(super) async fn run_cdp_server(
         server_state(udid, &host, port, timeout, access, boundary).await?;
     serve(
         listener,
-        boundary.protect(cdp_router(state), crate::http_diagnostics::ErrorShape::Cdp),
+        boundary
+            .with_devtools_origin(true)
+            .protect(cdp_router(state), crate::http_diagnostics::ErrorShape::Cdp),
     )
     .await
 }
@@ -179,6 +181,9 @@ async fn handle_cdp_socket(
                     .connect(&server.udid, budget.remaining()?)
                     .await?;
                 let mut client = WebInspectorClient::new(stream);
+                if device.is_some() {
+                    client.set_send_trailing_blank_frame(true);
+                }
                 let remaining = budget.cap(&mut client)?;
                 client.start_preserving_errors(remaining).await?;
                 let (application_id, page) =
@@ -776,6 +781,9 @@ async fn open_cdp_browser_page_at(
                     .connect(&server.udid, budget.remaining()?)
                     .await?;
                 let mut client = WebInspectorClient::new(stream);
+                if device.is_some() {
+                    client.set_send_trailing_blank_frame(true);
+                }
                 let remaining = budget.cap(&mut client)?;
                 client.start_preserving_errors(remaining).await?;
                 let (application_id, page) =
@@ -1012,14 +1020,14 @@ async fn load_browser_discovery(server: &ServerState) -> Result<BrowserDiscovery
     budget
         .drive(
             Box::pin(async {
-                let InspectorConnection {
-                    device: _device,
-                    stream,
-                } = server
+                let InspectorConnection { device, stream } = server
                     .source
                     .connect(&server.udid, budget.remaining()?)
                     .await?;
                 let mut client = WebInspectorClient::new(stream);
+                if device.is_some() {
+                    client.set_send_trailing_blank_frame(true);
+                }
                 let remaining = budget.cap(&mut client)?;
                 client.start_preserving_errors(remaining).await?;
                 budget.cap(&mut client)?;

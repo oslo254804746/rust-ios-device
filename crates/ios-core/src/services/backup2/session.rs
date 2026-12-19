@@ -12,6 +12,7 @@ use super::host_fs::{
     list_layout_directory, manifest_relative_path_string, metadata_file_path, move_layout_item,
     open_layout_file_for_read, read_backup_dictionary, remove_layout_item, resolve_relative_path,
     run_blocking, sanitize_relative_path, validate_backup_identifier, with_layout,
+    write_info_plist,
 };
 use super::{
     BackupDirectoryLayout, BackupOptions, BackupResult, Mobilebackup2Client, Mobilebackup2Error,
@@ -26,15 +27,15 @@ use super::lifecycle::{await_operation, finish_results};
 use super::manifest::patch_backup_directory;
 use super::protocol::{
     copy_transfer_payload, derive_required_free_space, discard_transfer_payload,
-    insert_file_failure, insufficient_disk_space_message, non_empty_protocol_string,
-    plist_number_to_f64, plist_number_to_u64, plist_value_to_bool, read_prefixed_string,
-    read_u32_be, redacted_protocol_dictionary, redacted_protocol_value, write_prefixed_string,
-    write_transfer_frame, BackupRequest, ChangePasswordRequest, ExtractRequest, HelloRequest,
-    InfoRequest, ListRequest, RestoreRequest, RestoreRequestOptions, UnbackRequest,
-    BULK_OPERATION_ERROR, DOWNLOAD_CHUNK_SIZE, EMPTY_PARAMETER_STRING,
+    insert_file_failure, insufficient_disk_space_message, invalid_backup_message,
+    non_empty_protocol_string, plist_number_to_f64, plist_number_to_u64, plist_value_to_bool,
+    read_prefixed_string, read_u32_be, redacted_protocol_dictionary, redacted_protocol_value,
+    write_prefixed_string, write_transfer_frame, BackupRequest, ChangePasswordRequest,
+    ExtractRequest, HelloRequest, InfoRequest, ListRequest, RestoreRequest, RestoreRequestOptions,
+    UnbackRequest, BULK_OPERATION_ERROR, DOWNLOAD_CHUNK_SIZE, EMPTY_PARAMETER_STRING,
     FILE_TRANSFER_CODE_FILE_DATA, FILE_TRANSFER_CODE_LOCAL_ERROR, FILE_TRANSFER_CODE_REMOTE_ERROR,
-    FILE_TRANSFER_CODE_SUCCESS, MB_ERROR_INSUFFICIENT_DISK_SPACE, PURGE_DISK_SPACE_ERROR,
-    PURGE_DISK_SPACE_ERROR_STRING,
+    FILE_TRANSFER_CODE_SUCCESS, MB_ERROR_INSUFFICIENT_DISK_SPACE, MB_ERROR_INVALID_BACKUP,
+    PURGE_DISK_SPACE_ERROR, PURGE_DISK_SPACE_ERROR_STRING,
 };
 #[cfg(test)]
 use std::path::PathBuf;
@@ -238,6 +239,16 @@ where
             })
             .await?;
         }
+
+        let mut updated_info = info_plist.clone();
+        updated_info.insert(
+            "Last Backup Date".to_string(),
+            plist::Value::Date(plist::Date::from(std::time::SystemTime::now())),
+        );
+        with_layout(&layout, move |layout| {
+            write_info_plist(&layout.device_directory, &updated_info)
+        })
+        .await?;
 
         Ok(BackupResult {
             layout,
@@ -801,6 +812,11 @@ where
                                     self.required_free_space,
                                 ),
                             ));
+                        }
+                        if error_code == MB_ERROR_INVALID_BACKUP {
+                            return Err(Mobilebackup2Error::Protocol(invalid_backup_message(
+                                &safe_payload,
+                            )));
                         }
                         return Err(Mobilebackup2Error::Protocol(format!(
                             "backup process returned ErrorCode={error_code}: {safe_payload:?}"
@@ -2102,6 +2118,131 @@ mod tests {
         assert!(message.contains("needs more than 188622327 bytes free"));
         assert!(message.contains("host reported 1000000 bytes"));
         assert!(message.contains("MBErrorDomain/105"));
+    }
+
+    #[tokio::test]
+    async fn invalid_backup_process_error_reports_clear_retry_diagnostic() {
+        let layout = BackupDirectoryLayout {
+            root: PathBuf::from("backup-root"),
+            device_directory: PathBuf::from("backup-root/device-id"),
+            target_identifier: "device-id".into(),
+        };
+        let (client_stream, mut server_stream) = duplex(4096);
+        let task = tokio::spawn(async move {
+            let mut client = Mobilebackup2Client::new(client_stream);
+            client.run_loop(&layout).await
+        });
+
+        server_stream
+            .write_all(&encode_test_frame(&plist::Value::Array(vec![
+                plist::Value::String("DLMessageProcessMessage".into()),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([
+                    (
+                        "ErrorCode".to_string(),
+                        plist::Value::Integer(205u64.into()),
+                    ),
+                    (
+                        "ErrorDescription".to_string(),
+                        plist::Value::String("Manifest references files not in backup".into()),
+                    ),
+                ])),
+            ])))
+            .await
+            .expect("write invalid-backup response");
+
+        let error = task
+            .await
+            .expect("run loop task")
+            .expect_err("invalid backup should fail the operation");
+        let message = error.to_string();
+        assert!(message.contains("MBErrorDomain/205"));
+        assert!(message.contains("Manifest references files not in backup"));
+        assert!(message.contains("--full"));
+    }
+
+    #[tokio::test]
+    async fn backup_writes_last_backup_date_on_success_and_preserves_old_info_on_failure() {
+        for succeed in [false, true] {
+            let root = test_backup_root(
+                if succeed {
+                    "last-date-ok"
+                } else {
+                    "last-date-fail"
+                },
+                "source-id",
+            );
+            let device_dir = root.join("source-id");
+            let initial_info = plist::Dictionary::from_iter([(
+                "Device Name".to_string(),
+                plist::Value::String("Original".into()),
+            )]);
+            plist::to_file_xml(
+                device_dir.join("Info.plist"),
+                &plist::Value::Dictionary(initial_info),
+            )
+            .unwrap();
+            plist::to_file_xml(
+                device_dir.join("Manifest.plist"),
+                &plist::Value::Dictionary(plist::Dictionary::new()),
+            )
+            .unwrap();
+            plist::to_file_xml(
+                device_dir.join("Status.plist"),
+                &plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                    "IsFullBackup".to_string(),
+                    plist::Value::Boolean(false),
+                )])),
+            )
+            .unwrap();
+            std::fs::write(device_dir.join("Manifest.db"), b"data").unwrap();
+            let old_info_bytes = std::fs::read(device_dir.join("Info.plist")).unwrap();
+
+            let (stream, mut peer) = duplex(16 * 1024);
+            let client_root = root.clone();
+            let caller_info = plist::Dictionary::from_iter([(
+                "Device Name".to_string(),
+                plist::Value::String("Refreshed".into()),
+            )]);
+            let task = tokio::spawn(async move {
+                let mut client = Mobilebackup2Client::new(stream);
+                client
+                    .backup(&client_root, "source-id", false, &caller_info)
+                    .await
+            });
+
+            complete_device_link_handshake(&mut peer).await;
+            let _ = read_test_frame(&mut peer).await;
+            if succeed {
+                complete_process_message(&mut peer, 0, None).await;
+            } else {
+                complete_process_message(&mut peer, 205, None).await;
+            }
+            let _ = read_test_frame(&mut peer).await;
+
+            let result = task.await.unwrap();
+            if succeed {
+                result.unwrap();
+                let updated = plist::Value::from_file(device_dir.join("Info.plist"))
+                    .unwrap()
+                    .into_dictionary()
+                    .unwrap();
+                assert_eq!(
+                    updated.get("Device Name").and_then(plist::Value::as_string),
+                    Some("Refreshed")
+                );
+                assert!(matches!(
+                    updated.get("Last Backup Date"),
+                    Some(plist::Value::Date(_))
+                ));
+            } else {
+                assert!(result.is_err());
+                assert_eq!(
+                    std::fs::read(device_dir.join("Info.plist")).unwrap(),
+                    old_info_bytes
+                );
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

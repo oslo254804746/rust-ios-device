@@ -17,6 +17,7 @@ pub(super) const PURGE_DISK_SPACE_ERROR_STRING: &str = "DLPurgeDiskSpace failed 
 // BackupAgent2 adds this amount to every purge request beyond the actual free-space threshold.
 const PURGE_REQUEST_OVERSHOOT: u64 = 0x8000_0000;
 pub(super) const MB_ERROR_INSUFFICIENT_DISK_SPACE: u64 = 105;
+pub(super) const MB_ERROR_INVALID_BACKUP: u64 = 205;
 pub(super) const EMPTY_PARAMETER_STRING: &str = "___EmptyParameterString___";
 // BackupAgent2 buffers one complete transfer frame before writing it to disk. Keep frames small
 // enough for large incremental Manifest.db files to avoid exhausting the device process.
@@ -312,6 +313,21 @@ pub(super) fn insufficient_disk_space_message(
     }
 }
 
+pub(super) fn invalid_backup_message(response: &plist::Dictionary) -> String {
+    let description = response
+        .get("ErrorDescription")
+        .and_then(plist::Value::as_string)
+        .filter(|value| !value.is_empty());
+    match description {
+        Some(description) => format!(
+            "backup process returned ErrorCode={MB_ERROR_INVALID_BACKUP}: {description} (MBErrorDomain/{MB_ERROR_INVALID_BACKUP}); backup files were removed or modified while the backup was running, contradicting its manifest records. Retry the backup (the device verifies the directory first and falls back to a full backup if incomplete), or pass `--full` / use an empty directory."
+        ),
+        None => format!(
+            "backup process returned ErrorCode={MB_ERROR_INVALID_BACKUP} (MBErrorDomain/{MB_ERROR_INVALID_BACKUP}): backup files were removed or modified while the backup was running, contradicting its manifest records. Retry the backup (the device verifies the directory first and falls back to a full backup if incomplete), or pass `--full` / use an empty directory; response: {response:?}"
+        ),
+    }
+}
+
 pub(super) fn plist_value_to_bool(value: &plist::Value) -> Option<bool> {
     match value {
         plist::Value::Boolean(value) => Some(*value),
@@ -400,6 +416,24 @@ mod tests {
         assert!(message.contains("host reported 1000000 bytes"));
         assert!(message.contains("187622328 more needed"));
         assert!(message.contains("MBErrorDomain/105"));
+    }
+
+    #[test]
+    fn invalid_backup_message_explains_concurrent_modification_and_retry() {
+        let with_desc = plist::Dictionary::from_iter([(
+            "ErrorDescription".to_string(),
+            plist::Value::String("Manifest references files not in backup".into()),
+        )]);
+        let message = invalid_backup_message(&with_desc);
+        assert!(message.contains("MBErrorDomain/205"));
+        assert!(message.contains("Manifest references files not in backup"));
+        assert!(message.contains("removed or modified while the backup was running"));
+        assert!(message.contains("--full"));
+
+        let without_desc = plist::Dictionary::new();
+        let fallback = invalid_backup_message(&without_desc);
+        assert!(fallback.contains("MBErrorDomain/205"));
+        assert!(fallback.contains("--full"));
     }
 
     #[tokio::test]

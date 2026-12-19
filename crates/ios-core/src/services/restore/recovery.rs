@@ -16,6 +16,8 @@ use std::future::Future;
 use super::img4::{stitch_img4_component, StitchedImg4Component};
 use super::RestoreError;
 
+const RESTORE_BOOT_ARGS: &str = "rd=md0 nand-enable-reformat=1 -progress -restore";
+
 /// Device enumeration mode observed across the Recovery / Ramdisk boot pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RecoveryDeviceMode {
@@ -229,6 +231,13 @@ where
             name: "auto-boot".into(),
             value: "false".into(),
             save: true,
+        });
+    }
+    if macos_variant || build_major >= 8 {
+        steps.push(RecoveryBootStep::SetEnv {
+            name: "boot-args".into(),
+            value: RESTORE_BOOT_ARGS.into(),
+            save: false,
         });
     }
 
@@ -466,6 +475,33 @@ pub async fn execute_recovery_ramdisk_handoff<T: RecoveryReenumerationTransport>
         executed_commands.push(saveenv_cmd.to_owned());
     }
 
+    for step in &plan.steps {
+        if let RecoveryBootStep::SetEnv {
+            name,
+            value,
+            save: false,
+        } = step
+        {
+            // Match MobileDevice's `_setArgs` / pmd3: prefer non-persistent `setenvnp`,
+            // falling back to `setenv` only if an older iBoot rejects `setenvnp`.
+            let setenvnp_cmd = format!("setenvnp {name} {value}");
+            let applied = match transport.send_iboot_command(&setenvnp_cmd).await {
+                Ok(()) => setenvnp_cmd,
+                Err(err) if crate::classify_error(&err) != crate::ErrorClass::Cancelled => {
+                    tracing::debug!(
+                        error = %crate::redaction::diagnostic_error(&err),
+                        "iBoot rejected setenvnp; falling back to setenv"
+                    );
+                    let setenv_cmd = format!("setenv {name} {value}");
+                    transport.send_iboot_command(&setenv_cmd).await?;
+                    setenv_cmd
+                }
+                Err(err) => return Err(err),
+            };
+            executed_commands.push(applied);
+        }
+    }
+
     for upload in plan.uploads.iter().filter(|u| !u.stage1_dfu) {
         transport
             .send_iboot_buffer(&upload.stitched.component_name, &upload.stitched.img4_bytes)
@@ -679,7 +715,18 @@ mod tests {
                 .executed_commands
                 .contains(&"setenv auto-boot false".to_string()));
             assert!(receipt.executed_commands.contains(&"saveenv".to_string()));
-            assert!(receipt.executed_commands.contains(&"ramdisk".to_string()));
+            let expected_boot_args = format!("setenvnp boot-args {RESTORE_BOOT_ARGS}");
+            let boot_args_idx = receipt
+                .executed_commands
+                .iter()
+                .position(|cmd| cmd == &expected_boot_args)
+                .expect("setenvnp boot-args command should be sent");
+            let ramdisk_idx = receipt
+                .executed_commands
+                .iter()
+                .position(|cmd| cmd == "ramdisk")
+                .expect("ramdisk command should be sent");
+            assert!(boot_args_idx < ramdisk_idx);
             assert!(receipt
                 .executed_commands
                 .contains(&"devicetree".to_string()));
@@ -696,5 +743,80 @@ mod tests {
                     .starts_with(&["iBSS".to_string(), "iBEC".to_string(),]));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn boot_args_falls_back_to_setenv_when_setenvnp_is_rejected() {
+        struct RejectSetenvnp<S>(SimulatedRecoveryTransport<S>);
+        impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> RecoveryReenumerationTransport
+            for RejectSetenvnp<S>
+        {
+            type RestoredStream = S;
+            async fn enter_recovery_from_normal(&mut self) -> Result<(), RestoreError> {
+                self.0.enter_recovery_from_normal().await
+            }
+            async fn wait_for_recovery_iboot(&mut self, ecid: u64) -> Result<(), RestoreError> {
+                self.0.wait_for_recovery_iboot(ecid).await
+            }
+            async fn send_iboot_buffer(
+                &mut self,
+                component: &str,
+                img4_bytes: &[u8],
+            ) -> Result<(), RestoreError> {
+                self.0.send_iboot_buffer(component, img4_bytes).await
+            }
+            async fn send_iboot_command(&mut self, cmd: &str) -> Result<(), RestoreError> {
+                if cmd.starts_with("setenvnp ") {
+                    return Err(RestoreError::Protocol("unknown command setenvnp".into()));
+                }
+                self.0.send_iboot_command(cmd).await
+            }
+            async fn wait_for_restored_external(
+                &mut self,
+                ecid: u64,
+            ) -> Result<Self::RestoredStream, RestoreError> {
+                self.0.wait_for_restored_external(ecid).await
+            }
+        }
+
+        let identity = sample_identity();
+        let plan = build_recovery_ramdisk_plan(
+            RecoveryDeviceMode::RecoveryIboot,
+            0x1122_3344,
+            &identity,
+            b"AP_IMG4_TICKET_BYTES",
+            None,
+            None,
+            |name, _path| Ok(format!("RAW_{name}").into_bytes()),
+        )
+        .unwrap();
+        let (client_stream, _peer_stream) = tokio::io::duplex(1024);
+        let mut inner = SimulatedRecoveryTransport::new(
+            RecoveryDeviceMode::RecoveryIboot,
+            0x1122_3344,
+            client_stream,
+        );
+        inner.mode = RecoveryDeviceMode::RecoveryIboot;
+        let mut transport = RejectSetenvnp(inner);
+
+        let (_stream, receipt) = execute_recovery_ramdisk_handoff(&plan, &mut transport)
+            .await
+            .unwrap();
+        let expected_fallback = format!("setenv boot-args {RESTORE_BOOT_ARGS}");
+        let boot_args_idx = receipt
+            .executed_commands
+            .iter()
+            .position(|cmd| cmd == &expected_fallback)
+            .expect("setenv fallback should be sent");
+        let ramdisk_idx = receipt
+            .executed_commands
+            .iter()
+            .position(|cmd| cmd == "ramdisk")
+            .expect("ramdisk command should be sent");
+        assert!(boot_args_idx < ramdisk_idx);
+        assert_eq!(
+            receipt.executed_commands.last().map(String::as_str),
+            Some("bootx")
+        );
     }
 }

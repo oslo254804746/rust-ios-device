@@ -180,7 +180,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RestoredClient<S> {
             let dict = value.into_dictionary().ok_or_else(|| {
                 RestoreError::Protocol("restored response is not a dictionary".into())
             })?;
-            if dict.contains_key("Error") {
+            let msg_type = dict.get("MsgType").and_then(Value::as_string);
+            if dict.contains_key("Error")
+                && !matches!(msg_type, Some("StatusMsg" | "BBUpdateStatusMsg"))
+            {
                 return Err(RestoreError::Protocol("restored returned an error".into()));
             }
             Ok(dict)
@@ -418,6 +421,42 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RestoredClient<S> {
     }
 }
 
+/// Extract a human-readable description from a restored `CFErrorRef` plist payload.
+pub(crate) fn extract_cferror_description(dict: &Dictionary) -> Option<String> {
+    let error = dict.get("Error")?.as_dictionary()?;
+    let user_info = error
+        .get("Content")
+        .and_then(Value::as_dictionary)
+        .and_then(|content| content.get("UserInfo"))
+        .and_then(Value::as_dictionary)
+        .and_then(|ui| ui.get("Content"))
+        .and_then(Value::as_dictionary)
+        .or_else(|| error.get("UserInfo").and_then(Value::as_dictionary))?;
+    for key in [
+        "NSDescription",
+        "NSLocalizedDescription",
+        "LocalizedDescription",
+    ] {
+        let Some(value) = user_info.get(key) else {
+            continue;
+        };
+        let text = value
+            .as_string()
+            .or_else(|| {
+                value
+                    .as_dictionary()
+                    .and_then(|d| d.get("Content"))
+                    .and_then(Value::as_string)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(text) = text {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
 /// Convert an incoming plist dictionary from restored into a typed lifecycle event.
 pub fn restore_event_from_plist(dict: &Dictionary) -> RestoreLifecycleEvent {
     let msg_type = dict.get("MsgType").and_then(Value::as_string);
@@ -436,9 +475,15 @@ pub fn restore_event_from_plist(dict: &Dictionary) -> RestoreLifecycleEvent {
                     raw: indexmap::IndexMap::new(),
                 };
             };
+            let message = if code != 0 {
+                extract_cferror_description(dict)
+                    .or_else(|| super::restore_status_message(code).map(ToString::to_string))
+            } else {
+                super::restore_status_message(code).map(ToString::to_string)
+            };
             RestoreLifecycleEvent::Status {
                 code,
-                message: super::restore_status_message(code).map(ToString::to_string),
+                message,
                 log: dict
                     .get("Log")
                     .and_then(Value::as_string)
@@ -964,9 +1009,10 @@ where
                     .and_then(Value::as_boolean)
                     .unwrap_or(false);
                 if !accepted {
+                    let detail = extract_cferror_description(&incoming)
+                        .unwrap_or_else(|| format!("{:?}", incoming.get("Error")));
                     return Err(RestoreError::Protocol(format!(
-                        "BBUpdateStatusMsg rejected baseband update: {:?}",
-                        incoming.get("Error")
+                        "BBUpdateStatusMsg rejected baseband update: {detail}"
                     )));
                 }
                 state_machine.record_data_request_served("BBUpdateStatusMsg".into());
@@ -1369,18 +1415,25 @@ where
             if assets.acknowledge_final_status
                 && matches!(
                     event,
-                    RestoreLifecycleEvent::Status {
-                        code: 0,
-                        finished: true,
-                        ..
-                    }
+                    RestoreLifecycleEvent::Status { finished: true, .. }
+                        | RestoreLifecycleEvent::Status { code: 1.., .. }
                 )
             {
                 let ack = Dictionary::from_iter([(
                     "MsgType".to_owned(),
                     Value::String("ReceivedFinalStatusMsg".into()),
                 )]);
-                client.send_plist_response(&ack, 0).await?;
+                let ack_result = client.send_plist_response(&ack, 0).await;
+                if matches!(
+                    event,
+                    RestoreLifecycleEvent::Status {
+                        code: 0,
+                        finished: true,
+                        ..
+                    }
+                ) {
+                    ack_result?;
+                }
             }
 
             state_machine.process_event(&event)?;
@@ -1413,3 +1466,273 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cferror_tests {
+    use super::*;
+
+    fn cferror_status_msg(code: u64, key: &str, nested: bool, description: &str) -> Dictionary {
+        let desc_value = if nested {
+            Value::Dictionary(Dictionary::from_iter([
+                (
+                    "EncodedObjectType".to_owned(),
+                    Value::String("CFStringRef".into()),
+                ),
+                ("Content".to_owned(), Value::String(description.into())),
+            ]))
+        } else {
+            Value::String(description.into())
+        };
+        let user_info = Value::Dictionary(Dictionary::from_iter([
+            (
+                "EncodedObjectType".to_owned(),
+                Value::String("CFDictionaryRef".into()),
+            ),
+            (
+                "Content".to_owned(),
+                Value::Dictionary(Dictionary::from_iter([(key.to_owned(), desc_value)])),
+            ),
+        ]));
+        let error = Value::Dictionary(Dictionary::from_iter([
+            (
+                "EncodedObjectType".to_owned(),
+                Value::String("CFErrorRef".into()),
+            ),
+            (
+                "Content".to_owned(),
+                Value::Dictionary(Dictionary::from_iter([
+                    ("Code".to_owned(), Value::Integer(code.into())),
+                    ("UserInfo".to_owned(), user_info),
+                ])),
+            ),
+        ]));
+        Dictionary::from_iter([
+            ("MsgType".to_owned(), Value::String("StatusMsg".into())),
+            ("Status".to_owned(), Value::Integer(code.into())),
+            ("Error".to_owned(), error),
+        ])
+    }
+
+    #[test]
+    fn extracts_cferror_description_variants() {
+        let nested = cferror_status_msg(
+            68,
+            "NSDescription",
+            true,
+            "update not allowed 27.2.1 < 27.3\n",
+        );
+        assert_eq!(
+            extract_cferror_description(&nested).as_deref(),
+            Some("update not allowed 27.2.1 < 27.3")
+        );
+        let direct = cferror_status_msg(68, "NSDescription", false, "downgrade refused");
+        assert_eq!(
+            extract_cferror_description(&direct).as_deref(),
+            Some("downgrade refused")
+        );
+        let localized = cferror_status_msg(68, "LocalizedDescription", true, "localized reason");
+        assert_eq!(
+            extract_cferror_description(&localized).as_deref(),
+            Some("localized reason")
+        );
+        let event = restore_event_from_plist(&nested);
+        assert!(matches!(
+            event,
+            RestoreLifecycleEvent::Status {
+                code: 68,
+                message: Some(ref msg),
+                finished: false,
+                ..
+            } if msg == "update not allowed 27.2.1 < 27.3"
+        ));
+    }
+
+    #[tokio::test]
+    async fn receive_allows_error_key_in_status_and_bb_update_msgs_and_acks_failure() {
+        let (control, mut peer) = tokio::io::duplex(16384);
+        let remote = tokio::spawn(async move {
+            let q1: Dictionary = read_plist_frame(&mut peer, MAX_FRAME).await.unwrap();
+            assert_eq!(q1["Request"].as_string(), Some("QueryType"));
+            write_xml_plist_frame(
+                &mut peer,
+                &Dictionary::from_iter([
+                    (
+                        "Type".to_owned(),
+                        Value::String("com.apple.mobile.restored".into()),
+                    ),
+                    (
+                        "RestoreProtocolVersion".to_owned(),
+                        Value::Integer(15.into()),
+                    ),
+                ]),
+                MAX_FRAME,
+            )
+            .await
+            .unwrap();
+            let q2: Dictionary = read_plist_frame(&mut peer, MAX_FRAME).await.unwrap();
+            assert_eq!(q2["QueryKey"].as_string(), Some("HardwareInfo"));
+            write_xml_plist_frame(
+                &mut peer,
+                &Dictionary::from_iter([(
+                    "HardwareInfo".to_owned(),
+                    Value::Dictionary(Dictionary::from_iter([(
+                        "UniqueChipID".to_owned(),
+                        Value::Integer(42.into()),
+                    )])),
+                )]),
+                MAX_FRAME,
+            )
+            .await
+            .unwrap();
+            let _start: Dictionary = read_plist_frame(&mut peer, MAX_FRAME).await.unwrap();
+            write_xml_plist_frame(
+                &mut peer,
+                &cferror_status_msg(68, "NSDescription", true, "downgrade blocked"),
+                MAX_FRAME,
+            )
+            .await
+            .unwrap();
+            let ack: Dictionary = read_plist_frame(&mut peer, MAX_FRAME).await.unwrap();
+            assert_eq!(ack["MsgType"].as_string(), Some("ReceivedFinalStatusMsg"));
+        });
+
+        let cancel = OperationCancel::new();
+        let mut client =
+            RestoredClient::connect(control, 42, Duration::from_secs(5), cancel.clone())
+                .await
+                .unwrap();
+        let mut sm = RestoreStateMachine::new();
+        sm.receive_nonces(Some(vec![1]), None).unwrap();
+        let assets = RestoredProtocolAssets::new(
+            Dictionary::new(),
+            b"AP".to_vec(),
+            Dictionary::new(),
+            Some(vec![1]),
+        );
+        let mut image = std::io::Cursor::new(Vec::<u8>::new());
+        let err = run_restored_protocol_session(
+            &mut client,
+            sm,
+            Dictionary::from_iter([("RestoreBehavior".to_owned(), Value::String("Update".into()))]),
+            &assets,
+            |_| Ok(Vec::new()),
+            |_, _| Ok((Dictionary::new(), Vec::new())),
+            &mut image,
+            |_| {
+                std::future::ready(Err::<tokio::io::DuplexStream, _>(RestoreError::Protocol(
+                    "unused".into(),
+                )))
+            },
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:?} {err}").contains("downgrade blocked")
+                || err.source_contains_reason("downgrade blocked")
+        );
+        remote.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn receive_allows_error_key_in_bb_update_status_msg() {
+        let (control, mut peer) = tokio::io::duplex(16384);
+        let remote = tokio::spawn(async move {
+            let _: Dictionary = read_plist_frame(&mut peer, MAX_FRAME).await.unwrap();
+            write_xml_plist_frame(
+                &mut peer,
+                &Dictionary::from_iter([
+                    (
+                        "Type".to_owned(),
+                        Value::String("com.apple.mobile.restored".into()),
+                    ),
+                    (
+                        "RestoreProtocolVersion".to_owned(),
+                        Value::Integer(15.into()),
+                    ),
+                ]),
+                MAX_FRAME,
+            )
+            .await
+            .unwrap();
+            let _: Dictionary = read_plist_frame(&mut peer, MAX_FRAME).await.unwrap();
+            write_xml_plist_frame(
+                &mut peer,
+                &Dictionary::from_iter([(
+                    "HardwareInfo".to_owned(),
+                    Value::Dictionary(Dictionary::from_iter([(
+                        "UniqueChipID".to_owned(),
+                        Value::Integer(42.into()),
+                    )])),
+                )]),
+                MAX_FRAME,
+            )
+            .await
+            .unwrap();
+            let _: Dictionary = read_plist_frame(&mut peer, MAX_FRAME).await.unwrap();
+            write_xml_plist_frame(
+                &mut peer,
+                &Dictionary::from_iter([
+                    (
+                        "MsgType".to_owned(),
+                        Value::String("BBUpdateStatusMsg".into()),
+                    ),
+                    ("Accepted".to_owned(), Value::Boolean(false)),
+                    ("Error".to_owned(), Value::String("bb rejected".into())),
+                ]),
+                MAX_FRAME,
+            )
+            .await
+            .unwrap();
+        });
+
+        let cancel = OperationCancel::new();
+        let mut client = RestoredClient::connect(control, 42, Duration::from_secs(5), cancel)
+            .await
+            .unwrap();
+        client
+            .start_update(
+                &Value::Integer(15.into()),
+                Dictionary::from_iter([(
+                    "RestoreBehavior".to_owned(),
+                    Value::String("Update".into()),
+                )]),
+            )
+            .await
+            .unwrap();
+        let msg = client.next_message().await.unwrap();
+        assert_eq!(msg["MsgType"].as_string(), Some("BBUpdateStatusMsg"));
+        assert_eq!(msg["Error"].as_string(), Some("bb rejected"));
+        remote.await.unwrap();
+    }
+
+    trait ErrorReasonExt {
+        fn source_contains_reason(&self, needle: &str) -> bool;
+    }
+
+    impl ErrorReasonExt for RestoreError {
+        fn source_contains_reason(&self, needle: &str) -> bool {
+            let mut next: Option<&(dyn std::error::Error + 'static)> = Some(self);
+            while let Some(err) = next {
+                if let Some(exec) =
+                    err.downcast_ref::<super::super::state_machine::RestoreExecutionError>()
+                {
+                    if let RestoreState::Failed(
+                        super::super::state_machine::RestoreFailure::StatusCode {
+                            message: Some(ref msg),
+                            ..
+                        },
+                    ) = exec.report.final_state
+                    {
+                        return msg.contains(needle);
+                    }
+                    if exec.cause.to_string().contains(needle) {
+                        return true;
+                    }
+                }
+                next = err.source();
+            }
+            false
+        }
+    }
+}

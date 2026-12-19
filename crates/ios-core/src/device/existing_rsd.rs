@@ -371,7 +371,7 @@ async fn prepare_selected_from_source<T>(
     };
     clock
         .run(async {
-            let identity = source.identity().await?;
+            let identity = source.identity_for_route(route).await?;
             clock.check()?;
             let (catalogue, receipt, fee) = crate::xpc::rsd::checked_handshake_prepared(
                 || async {
@@ -410,7 +410,7 @@ async fn prepare_owned_from_source(
     bank: &std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Result<super::PreparedRsdOwner, CoreError> {
     prepare_owned_with_connector(
-        || source.identity(),
+        || source.identity_for_route(route),
         || source.dial(route),
         route.proxy_port.map(|_| route.endpoint),
         deadline,
@@ -491,6 +491,12 @@ where
 
 trait Source: Send + Sync {
     fn identity(&self) -> BoxFuture<'_, Result<uuid::Uuid, XpcError>>;
+    fn identity_for_route(
+        &self,
+        _route: ExistingRsdRoute,
+    ) -> BoxFuture<'_, Result<uuid::Uuid, XpcError>> {
+        self.identity()
+    }
     fn dial(&self, route: ExistingRsdRoute) -> BoxFuture<'_, Result<ServiceStream, CoreError>>;
 }
 
@@ -499,6 +505,20 @@ struct NativeSource;
 impl Source for NativeSource {
     fn identity(&self) -> BoxFuture<'_, Result<uuid::Uuid, XpcError>> {
         Box::pin(crate::xpc::rsd::default_handshake_uuid())
+    }
+
+    fn identity_for_route(
+        &self,
+        route: ExistingRsdRoute,
+    ) -> BoxFuture<'_, Result<uuid::Uuid, XpcError>> {
+        Box::pin(async move {
+            if route.proxy_port.is_some() {
+                crate::xpc::rsd::default_handshake_uuid().await
+            } else {
+                let host = route.endpoint.ip().to_string();
+                Ok(crate::xpc::identity::rsd_handshake_uuid_for_host(&host).await?)
+            }
+        })
     }
 
     fn dial(&self, route: ExistingRsdRoute) -> BoxFuture<'_, Result<ServiceStream, CoreError>> {
@@ -538,7 +558,7 @@ async fn observe_selected_from_source(
 ) -> Result<(ExistingRsdObservation, RsdSelectionReceipt), CoreError> {
     clock
         .run(async {
-            let identity = source.identity().await?;
+            let identity = source.identity_for_route(route).await?;
             clock.check()?;
             let observation = crate::xpc::rsd::checked_handshake_with_connector_observed(
                 || async {

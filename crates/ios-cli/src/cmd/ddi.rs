@@ -61,12 +61,15 @@ enum DdiSub {
     Unmount,
     /// Download and mount a developer disk image
     Mount {
-        /// Local DDI directory; iOS 17–26 accepts Restore or its parent
+        /// Local DDI directory; iOS 17–26.3 accepts Restore or its parent
         #[arg(long)]
         path: Option<PathBuf>,
         /// Cache directory for downloaded DDIs
         #[arg(long)]
         cache_dir: Option<PathBuf>,
+        /// Replace an already mounted or installed DDI after staging the new one
+        #[arg(long)]
+        replace: bool,
     },
 }
 
@@ -89,6 +92,9 @@ enum CryptexSub {
         restore_dir: Option<PathBuf>,
         #[arg(long)]
         cache_dir: Option<PathBuf>,
+        /// Replace an existing installed or mounted DDI after staging the new one
+        #[arg(long)]
+        replace: bool,
     },
     /// Uninstall a Cryptex image by identifier
     Uninstall {
@@ -104,7 +110,7 @@ impl DdiCmd {
 
         match self.sub {
             DdiSub::Cryptex { command } => run_cryptex(udid, json, command).await,
-            DdiSub::Auto { cache_dir } => run_mount(udid, None, cache_dir).await,
+            DdiSub::Auto { cache_dir } => run_mount(udid, None, cache_dir, false).await,
             DdiSub::Status => run_status(udid, json).await,
             DdiSub::List => run_list(udid, json).await,
             DdiSub::Devices => run_devices(udid, json).await,
@@ -116,7 +122,11 @@ impl DdiCmd {
                 run_personalization_identifiers(udid, json, image_type).await
             }
             DdiSub::Unmount => run_unmount(udid).await,
-            DdiSub::Mount { path, cache_dir } => run_mount(udid, path, cache_dir).await,
+            DdiSub::Mount {
+                path,
+                cache_dir,
+                replace,
+            } => run_mount(udid, path, cache_dir, replace).await,
         }
     }
 }
@@ -132,18 +142,36 @@ async fn run_status(udid: String, json: bool) -> Result<()> {
         let device = connect_cryptex_device(&udid).await?;
         let mut client = ios_core::cryptex::CryptexClient::connect(&device).await?;
         let installed = client.installed_ddi().await?;
+        let mount_state = ios_core::cryptex::developer_mount_state(&device).await?;
+        let mounted = mount_state != ios_core::cryptex::DeveloperMountState::NotMounted;
         if json {
             crate::output::outln!(
                 "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"mounted": installed.is_some(), "backend": "cryptex", "installed": installed})
-                )?
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mounted": mounted,
+                    "backend": "cryptex",
+                    "installed": installed,
+                    "mount_state": mount_state_label(mount_state),
+                }))?
             );
         } else if let Some(installed) = installed {
+            if mounted {
+                crate::output::outln!(
+                    "DDI Cryptex {} {} is installed and mounted.",
+                    installed.identifier,
+                    installed.version
+                );
+            } else {
+                crate::output::outln!(
+                    "DDI Cryptex {} {} is installed but not mounted.",
+                    installed.identifier,
+                    installed.version
+                );
+            }
+        } else if mounted {
             crate::output::outln!(
-                "DDI Cryptex {} {} is installed.",
-                installed.identifier,
-                installed.version
+                "A {} developer disk image is mounted at /System/Developer.",
+                mount_state_label(mount_state)
             );
         } else {
             crate::output::outln!("No DDI Cryptex installed.");
@@ -449,15 +477,11 @@ async fn run_unmount(udid: String) -> Result<()> {
         .connect_service(ios_core::imagemounter::protocol::SERVICE_NAME)
         .await?;
     let mut client = ios_core::imagemounter::ImageMounterClient::new(&mut *stream);
-    let developer = client
-        .lookup_image_signatures("Developer")
+    let mounted = client
+        .is_image_mounted()
         .await
         .map_err(|e| anyhow::Error::new(e).context("image mounter"))?;
-    let personalized = client
-        .lookup_image_signatures("Personalized")
-        .await
-        .map_err(|e| anyhow::Error::new(e).context("image mounter"))?;
-    if developer.is_empty() && personalized.is_empty() {
+    if !mounted {
         crate::output::outln!("No developer disk images mounted.");
         return Ok(());
     }
@@ -475,6 +499,7 @@ async fn run_mount(
     udid: String,
     local_path: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
+    replace: bool,
 ) -> Result<()> {
     use ios_core::imagemounter::ImageMounterClient;
 
@@ -489,10 +514,11 @@ async fn run_mount(
     crate::output::write_error_line(format_args!("Device iOS version: {version}"))?;
     if uses_cryptex(&version) {
         let device = connect_cryptex_device(&udid).await?;
-        let installed = ios_core::cryptex::auto_install_ddi(
+        let installed = ios_core::cryptex::auto_install_ddi_with_options(
             &device,
             local_path.as_deref(),
             cache_dir.as_deref(),
+            replace,
         )
         .await?;
         crate::output::write_error_line(format_args!(
@@ -504,30 +530,52 @@ async fn run_mount(
     }
 
     // Check if already mounted
-    {
+    let (mounted, personalized_sigs) = {
         let mut stream = device
             .connect_service(ios_core::imagemounter::protocol::SERVICE_NAME)
             .await?;
         let mut client = ImageMounterClient::new(&mut *stream);
-        if client.is_image_mounted().await? {
-            crate::output::write_error_line(format_args!(
-                "Developer disk image is already mounted."
-            ))?;
-            return Ok(());
+        if version.major >= 17 {
+            let personalized_sigs = client.lookup_image_signatures("Personalized").await?;
+            let mounted = !personalized_sigs.is_empty() || client.is_image_mounted().await?;
+            (mounted, personalized_sigs)
+        } else {
+            (client.is_image_mounted().await?, Vec::new())
         }
+    };
+
+    if mounted && !replace && (version.major < 17 || local_path.is_none()) {
+        crate::output::write_error_line(format_args!("Developer disk image is already mounted."))?;
+        return Ok(());
     }
 
     if version.major >= 17 {
         // Personalized DDI path
-        mount_personalized(&device, local_path, cache_dir).await
+        mount_personalized(
+            &device,
+            local_path,
+            cache_dir,
+            mounted,
+            &personalized_sigs,
+            replace,
+        )
+        .await
     } else {
         // Standard DDI path
-        mount_standard(&device, &version, local_path, cache_dir).await
+        mount_standard(&device, &version, local_path, cache_dir, mounted && replace).await
     }
 }
 
 fn uses_cryptex(version: &semver::Version) -> bool {
-    version.major >= 27
+    ios_core::cryptex::supports_ddi_cryptex(version)
+}
+
+fn mount_state_label(state: ios_core::cryptex::DeveloperMountState) -> &'static str {
+    match state {
+        ios_core::cryptex::DeveloperMountState::NotMounted => "not_mounted",
+        ios_core::cryptex::DeveloperMountState::Cryptex => "cryptex",
+        ios_core::cryptex::DeveloperMountState::Personalized => "personalized",
+    }
 }
 
 async fn connect_cryptex_device(udid: &str) -> Result<ios_core::ConnectedDevice> {
@@ -546,7 +594,22 @@ fn supports_cryptex_management(version: &semver::Version) -> bool {
     version.major >= 17
 }
 
-async fn ensure_cryptex_supported(udid: &str) -> Result<()> {
+fn check_cryptex_version(version: &semver::Version, requires_ddi_install: bool) -> Result<()> {
+    if requires_ddi_install {
+        if !uses_cryptex(version) {
+            return Err(crate::output::unsupported_cli_decision(
+                "DDI Cryptex installation requires iOS 26.4+",
+            ));
+        }
+    } else if !supports_cryptex_management(version) {
+        return Err(crate::output::unsupported_cli_decision(
+            "Cryptex management requires iOS 17 or later",
+        ));
+    }
+    Ok(())
+}
+
+async fn ensure_cryptex_supported(udid: &str, requires_ddi_install: bool) -> Result<()> {
     let probe = ios_core::connect(
         udid,
         ios_core::device::ConnectOptions {
@@ -558,27 +621,25 @@ async fn ensure_cryptex_supported(udid: &str) -> Result<()> {
     .await?;
     let version = probe.product_version().await?;
     drop(probe);
-    if !supports_cryptex_management(&version) {
-        return Err(crate::output::unsupported_cli_decision(
-            "Cryptex management requires iOS 17 or later",
-        ));
-    }
-    Ok(())
+    check_cryptex_version(&version, requires_ddi_install)
 }
 
 async fn run_cryptex(udid: String, json: bool, command: CryptexSub) -> Result<()> {
     use ios_core::cryptex::{CryptexClient, NonceDomain};
-    ensure_cryptex_supported(&udid).await?;
+    let requires_ddi_install = matches!(command, CryptexSub::AutoInstall { .. });
+    ensure_cryptex_supported(&udid, requires_ddi_install).await?;
     let device = connect_cryptex_device(&udid).await?;
     if let CryptexSub::AutoInstall {
         restore_dir,
         cache_dir,
+        replace,
     } = command
     {
-        let installed = ios_core::cryptex::auto_install_ddi(
+        let installed = ios_core::cryptex::auto_install_ddi_with_options(
             &device,
             restore_dir.as_deref(),
             cache_dir.as_deref(),
+            replace,
         )
         .await?;
         if json {
@@ -651,6 +712,7 @@ async fn mount_standard(
     version: &semver::Version,
     local_path: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
+    unmount_first: bool,
 ) -> Result<()> {
     use ios_core::imagemounter::{DdiDownloader, ImageMounterClient};
 
@@ -679,6 +741,12 @@ async fn mount_standard(
         .connect_service(ios_core::imagemounter::protocol::SERVICE_NAME)
         .await?;
     let mut client = ImageMounterClient::new(&mut *stream);
+    if unmount_first {
+        client
+            .unmount_image("/Developer")
+            .await
+            .map_err(|e| anyhow::Error::new(e).context("unmount existing image failed"))?;
+    }
     client
         .mount_standard(&image, &signature)
         .await
@@ -688,10 +756,38 @@ async fn mount_standard(
     Ok(())
 }
 
+fn sha384_digest(bytes: &[u8]) -> [u8; 48] {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha384::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn should_replace_personalized(
+    mounted: bool,
+    mounted_signatures: &[Vec<u8>],
+    candidate_image: &[u8],
+    replace: bool,
+) -> bool {
+    if !mounted {
+        return false;
+    }
+    if replace {
+        return true;
+    }
+    let digest = sha384_digest(candidate_image);
+    !mounted_signatures
+        .iter()
+        .any(|sig| sig.as_slice() == digest.as_slice())
+}
+
 async fn mount_personalized(
     device: &ios_core::ConnectedDevice,
     local_path: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
+    mounted: bool,
+    mounted_signatures: &[Vec<u8>],
+    replace: bool,
 ) -> Result<()> {
     use ios_core::imagemounter::tss;
     use ios_core::imagemounter::{BuildManifest, DdiDownloader, ImageMounterClient};
@@ -700,6 +796,11 @@ async fn mount_personalized(
         DdiDownloader::new(cache_dir).download_personalized().await
     })
     .await?;
+
+    if mounted && !should_replace_personalized(mounted, mounted_signatures, &ddi.image, replace) {
+        crate::output::write_error_line(format_args!("Developer disk image is already mounted."))?;
+        return Ok(());
+    }
 
     crate::output::write_error_line(format_args!("Parsing BuildManifest..."))?;
     let manifest = BuildManifest::parse(&ddi.build_manifest).map_err(anyhow::Error::new)?;
@@ -733,6 +834,16 @@ async fn mount_personalized(
     let ticket = tss::get_tss_ticket(&tss_request)
         .await
         .map_err(anyhow::Error::new)?;
+
+    if mounted {
+        crate::output::write_error_line(format_args!(
+            "Unmounting existing personalized DDI from /System/Developer..."
+        ))?;
+        client
+            .unmount_image("/System/Developer")
+            .await
+            .map_err(|e| anyhow::Error::new(e).context("unmount existing image failed"))?;
+    }
 
     crate::output::write_error_line(format_args!(
         "Mounting personalized DDI ({} bytes)...",
@@ -1057,13 +1168,43 @@ mod tests {
     }
 
     #[test]
-    fn cryptex_selection_starts_at_ios_27() {
-        for version in ["16.7.0", "17.0.0", "26.9.0"] {
+    fn cryptex_selection_starts_at_ios_26_4() {
+        for version in ["16.7.0", "17.0.0", "26.3.1"] {
             assert!(!uses_cryptex(&semver::Version::parse(version).unwrap()));
         }
-        for version in ["27.0.0", "27.2.0", "28.0.0"] {
+        for version in ["26.4.0", "26.9.0", "27.0.0", "27.2.0", "28.0.0"] {
             assert!(uses_cryptex(&semver::Version::parse(version).unwrap()));
         }
+    }
+
+    #[test]
+    fn cryptex_version_check_gates_auto_install_and_management() {
+        assert!(check_cryptex_version(&semver::Version::parse("16.7.0").unwrap(), false).is_err());
+        assert!(check_cryptex_version(&semver::Version::parse("17.0.0").unwrap(), false).is_ok());
+        assert!(check_cryptex_version(&semver::Version::parse("26.3.1").unwrap(), true).is_err());
+        assert!(check_cryptex_version(&semver::Version::parse("26.4.0").unwrap(), true).is_ok());
+    }
+
+    #[test]
+    fn personalized_mount_sha384_comparison_and_replace_flag() {
+        let image = b"candidate-dmg-bytes";
+        let digest = sha384_digest(image).to_vec();
+        assert!(!should_replace_personalized(false, &[], image, false));
+        assert!(!should_replace_personalized(false, &[], image, true));
+        assert!(!should_replace_personalized(
+            true,
+            std::slice::from_ref(&digest),
+            image,
+            false
+        ));
+        assert!(should_replace_personalized(
+            true,
+            &[vec![0xaa; 48]],
+            image,
+            false
+        ));
+        assert!(should_replace_personalized(true, &[], image, false));
+        assert!(should_replace_personalized(true, &[digest], image, true));
     }
 
     #[test]
@@ -1114,7 +1255,25 @@ mod tests {
             "/tmp/Restore",
         ]);
         assert!(
-            matches!(cli.command, DdiSub::Cryptex { command: CryptexSub::AutoInstall { restore_dir: Some(path), cache_dir: None } } if path.as_path() == std::path::Path::new("/tmp/Restore"))
+            matches!(cli.command, DdiSub::Cryptex { command: CryptexSub::AutoInstall { restore_dir: Some(path), cache_dir: None, replace: false } } if path.as_path() == std::path::Path::new("/tmp/Restore"))
+        );
+
+        let cli_replace = TestCli::parse_from(["ddi", "cryptex", "auto-install", "--replace"]);
+        assert!(matches!(
+            cli_replace.command,
+            DdiSub::Cryptex {
+                command: CryptexSub::AutoInstall {
+                    restore_dir: None,
+                    cache_dir: None,
+                    replace: true
+                }
+            }
+        ));
+
+        let mount_replace =
+            TestCli::parse_from(["ddi", "mount", "--path", "/tmp/Restore", "--replace"]);
+        assert!(
+            matches!(mount_replace.command, DdiSub::Mount { path: Some(path), cache_dir: None, replace: true } if path.as_path() == std::path::Path::new("/tmp/Restore"))
         );
     }
 

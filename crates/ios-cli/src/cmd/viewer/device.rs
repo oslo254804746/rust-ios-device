@@ -416,17 +416,19 @@ impl DeviceInput {
                 }
             }
         }
-        if let Some(client) = &mut self.indigo {
+        if let Some(mut client) = self.indigo.take() {
             for (page, code) in std::mem::take(&mut self.buttons) {
                 if let Err(error) = client.send_button(page, code, ButtonState::Canceled).await {
                     failures.push(error.into());
                 }
             }
+            if let Err(error) = client.close().await {
+                failures.push(error.into());
+            }
         }
         self.universal = None;
         self.keys.clear();
         self.contact = None;
-        self.indigo = None;
         self.pasteboard = None;
         self.orientation = None;
         if let Some(mut display) = self.starting_display.take() {

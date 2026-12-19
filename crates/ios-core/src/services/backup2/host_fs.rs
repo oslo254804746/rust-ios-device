@@ -94,17 +94,17 @@ pub fn initialize_backup_directory(
     }
     let full = should_do_full_backup(full, &device_directory)?;
 
-    let (mut info_file, info_pending) =
-        crate::staged_file::create(&device_directory.join("Info.plist"))?;
-    let result = plist::to_writer_xml(
-        &mut info_file,
-        &plist::Value::Dictionary(info_plist.clone()),
-    )
-    .map_err(Mobilebackup2Error::from)
-    .and_then(|()| info_file.sync_all().map_err(Mobilebackup2Error::from));
-    drop(info_file);
-    result?;
-    info_pending.commit()?;
+    let info_path = device_directory.join("Info.plist");
+    let info_missing = matches!(
+        fs::symlink_metadata(&info_path),
+        Err(error) if error.kind() == ErrorKind::NotFound
+    );
+    // Keep the previous Info.plist for an incremental backup until the device
+    // finishes and manifest pruning succeeds, matching Status.plist and
+    // pymobiledevice3's `if full or not info_path.exists()` behavior.
+    if full || info_missing {
+        write_info_plist(&device_directory, info_plist)?;
+    }
 
     let status_path = device_directory.join("Status.plist");
     let status_missing = matches!(
@@ -169,6 +169,25 @@ pub fn initialize_backup_directory(
         device_directory,
         target_identifier: target_identifier.to_string(),
     })
+}
+
+pub(super) fn write_info_plist(
+    device_directory: &Path,
+    info_plist: &plist::Dictionary,
+) -> Result<(), Mobilebackup2Error> {
+    let info_path = device_directory.join("Info.plist");
+    validate_seed_file_path(&info_path)?;
+    let (mut info_file, info_pending) = crate::staged_file::create(&info_path)?;
+    let result = plist::to_writer_xml(
+        &mut info_file,
+        &plist::Value::Dictionary(info_plist.clone()),
+    )
+    .map_err(Mobilebackup2Error::from)
+    .and_then(|()| info_file.sync_all().map_err(Mobilebackup2Error::from));
+    drop(info_file);
+    result?;
+    info_pending.commit()?;
+    Ok(())
 }
 
 fn validate_seed_file_path(path: &Path) -> Result<(), Mobilebackup2Error> {
@@ -1518,6 +1537,52 @@ mod tests {
         assert_eq!(
             std::fs::read(layout.device_directory.join("Manifest.plist")).unwrap(),
             old_manifest
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incremental_backup_preserves_existing_info_plist() {
+        let root = test_temp_dir().join(format!(
+            "ios-core-backup2-incremental-info-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let device_dir = root.join("device-id");
+        std::fs::create_dir_all(&device_dir).unwrap();
+        let original_info = plist::Dictionary::from_iter([(
+            "Device Name".to_string(),
+            plist::Value::String("Previous".into()),
+        )]);
+        plist::to_file_xml(
+            device_dir.join("Info.plist"),
+            &plist::Value::Dictionary(original_info),
+        )
+        .unwrap();
+        plist::to_file_xml(
+            device_dir.join("Manifest.plist"),
+            &plist::Value::Dictionary(plist::Dictionary::new()),
+        )
+        .unwrap();
+        plist::to_file_xml(
+            device_dir.join("Status.plist"),
+            &plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                "IsFullBackup".to_string(),
+                plist::Value::Boolean(false),
+            )])),
+        )
+        .unwrap();
+        std::fs::write(device_dir.join("Manifest.db"), b"data").unwrap();
+        let old_info = std::fs::read(device_dir.join("Info.plist")).unwrap();
+
+        let new_info = plist::Dictionary::from_iter([(
+            "Device Name".to_string(),
+            plist::Value::String("Updated".into()),
+        )]);
+        let layout = initialize_backup_directory(&root, "device-id", &new_info, false).unwrap();
+        assert_eq!(
+            std::fs::read(layout.device_directory.join("Info.plist")).unwrap(),
+            old_info
         );
 
         std::fs::remove_dir_all(root).unwrap();

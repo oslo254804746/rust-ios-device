@@ -7,6 +7,8 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 static HANDSHAKE_UUID: OnceCell<Uuid> = OnceCell::const_new();
+#[cfg(target_os = "macos")]
+static REMOTED_HANDSHAKE_UUID: OnceCell<Option<Uuid>> = OnceCell::const_new();
 
 pub(crate) async fn default_handshake_uuid() -> io::Result<Uuid> {
     HANDSHAKE_UUID
@@ -15,11 +17,72 @@ pub(crate) async fn default_handshake_uuid() -> io::Result<Uuid> {
         .copied()
 }
 
-async fn resolve_handshake_uuid() -> io::Result<Uuid> {
+/// Return macOS `remoted`'s local UUID when available (for links owned by
+/// `remoted`), falling back to [`default_handshake_uuid`]. Other platforms
+/// always return [`default_handshake_uuid`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) async fn remoted_handshake_uuid() -> io::Result<Uuid> {
     #[cfg(target_os = "macos")]
-    if let Some(identity) = host_remoted_uuid().await {
+    if let Some(identity) = *REMOTED_HANDSHAKE_UUID.get_or_init(host_remoted_uuid).await {
         return Ok(identity);
     }
+    default_handshake_uuid().await
+}
+
+/// Resolve the RSD handshake UUID for a direct peer host. On macOS, if the
+/// host routes over an interface owned by `remoted`, use `remoted`'s UUID;
+/// otherwise (and on all other platforms) use [`default_handshake_uuid`].
+pub(crate) async fn rsd_handshake_uuid_for_host(host: &str) -> io::Result<Uuid> {
+    #[cfg(target_os = "macos")]
+    {
+        let target = host
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(host);
+        if !target.is_empty()
+            && !target.starts_with('-')
+            && !target
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        {
+            let mut route_cmd = tokio::process::Command::new("/sbin/route");
+            route_cmd.args(["-n", "get"]);
+            if target.contains(':') {
+                route_cmd.arg("-inet6");
+            }
+            route_cmd.arg(target);
+            if let Ok(route_out) =
+                bounded_command_output(&mut route_cmd, std::time::Duration::from_secs(5)).await
+            {
+                if let Some(iface) = std::str::from_utf8(&route_out)
+                    .ok()
+                    .and_then(parse_route_interface)
+                {
+                    let mut dump_cmd = tokio::process::Command::new("/usr/libexec/remotectl");
+                    dump_cmd.arg("dumpstate");
+                    if let Ok(dump_out) =
+                        bounded_command_output(&mut dump_cmd, std::time::Duration::from_secs(10))
+                            .await
+                    {
+                        if let Ok(dump_text) = std::str::from_utf8(&dump_out) {
+                            if parse_remotectl_interfaces(dump_text)
+                                .iter()
+                                .any(|name| name == iface)
+                            {
+                                return remoted_handshake_uuid().await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = host;
+    default_handshake_uuid().await
+}
+
+async fn resolve_handshake_uuid() -> io::Result<Uuid> {
     Ok(hostname_uuid(&current_hostname()?))
 }
 
@@ -54,7 +117,12 @@ pub(crate) fn current_hostname() -> io::Result<String> {
     }
     #[cfg(not(unix))]
     {
-        parse_environment_hostname(std::env::var("COMPUTERNAME"))
+        match std::env::var("COMPUTERNAME") {
+            Err(std::env::VarError::NotPresent) => {
+                parse_environment_hostname(std::env::var("HOSTNAME"))
+            }
+            other => parse_environment_hostname(other),
+        }
     }
 }
 
@@ -119,6 +187,29 @@ fn parse_remotectl_local_uuid(output: &str) -> Option<Uuid> {
         }
     }
     None
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_remotectl_interfaces(output: &str) -> Vec<String> {
+    let mut interfaces = Vec::new();
+    for line in output.lines() {
+        let Some(value) = line.trim().strip_prefix("InterfaceName =>") else {
+            continue;
+        };
+        let name = value.trim();
+        if !name.is_empty() && !interfaces.iter().any(|existing| existing == name) {
+            interfaces.push(name.to_owned());
+        }
+    }
+    interfaces
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_route_interface(output: &str) -> Option<&str> {
+    output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("interface:").map(str::trim))
+        .filter(|name| !name.is_empty())
 }
 
 #[cfg(target_os = "macos")]
@@ -301,6 +392,40 @@ mod tests {
             default_handshake_uuid().await.unwrap(),
             hostname_uuid(&current_hostname().unwrap())
         );
+    }
+
+    #[test]
+    fn remotectl_and_route_interface_parsers_extract_expected_names() {
+        let dump = "\
+Local device\r\n\
+\tUUID: CDAEC34E-898B-4D74-BA1A-718E98D83C40\r\n\
+Remote device\r\n\
+    InterfaceName => anpi0\r\n\
+    OtherInterfaceName => ignored0\r\n\
+    InterfaceName =>   \r\n\
+    InterfaceName => en5\r\n\
+    InterfaceName => anpi0\r\n";
+        assert_eq!(parse_remotectl_interfaces(dump), vec!["anpi0", "en5"]);
+        assert!(parse_remotectl_interfaces("no interfaces here").is_empty());
+
+        let route = "   route to: fe80::1\n  interface: anpi0\n      flags: <UP>\n";
+        assert_eq!(parse_route_interface(route), Some("anpi0"));
+        assert_eq!(parse_route_interface("  interface:   \n"), None);
+        assert_eq!(parse_route_interface("no interface line"), None);
+    }
+
+    #[tokio::test]
+    async fn non_macos_remoted_and_host_uuid_fall_back_to_default() {
+        let default = default_handshake_uuid().await.unwrap();
+        assert_eq!(rsd_handshake_uuid_for_host("::1").await.unwrap(), default);
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(remoted_handshake_uuid().await.unwrap(), default);
+            assert_eq!(
+                rsd_handshake_uuid_for_host("fd00::1").await.unwrap(),
+                default
+            );
+        }
     }
 
     #[tokio::test]

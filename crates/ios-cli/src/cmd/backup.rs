@@ -122,7 +122,12 @@ enum BackupSubcommand {
         password: Option<String>,
         #[arg(long)]
         system: bool,
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        #[arg(
+            long,
+            default_value_t = true,
+            action = clap::ArgAction::Set,
+            help = "Reboot the device after restoring. When disabled (--reboot false), restored files and settings may read back stale until reboot because running daemons keep serving cached values."
+        )]
         reboot: bool,
         #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         copy: bool,
@@ -1312,6 +1317,10 @@ async fn build_backup_info_plist(device: &ios_core::ConnectedDevice) -> Result<p
             plist::Value::String(device_name.clone()),
         ),
         ("Device Name".to_string(), plist::Value::String(device_name)),
+        (
+            "Last Backup Date".to_string(),
+            plist::Value::Date(plist::Date::from(std::time::SystemTime::now())),
+        ),
         (
             "Build Version".to_string(),
             plist::Value::String(dict_get_string(values, "BuildVersion").unwrap_or_default()),

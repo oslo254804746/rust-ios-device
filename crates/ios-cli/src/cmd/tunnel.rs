@@ -1091,8 +1091,16 @@ impl TunnelAgentState {
         )
         .await?;
         for (upstream, result) in upstreams.into_iter().zip(results) {
-            let listing = result.context("federation upstream failed")?;
-            grouped.push_remote(upstream, listing);
+            match result {
+                Ok(listing) => grouped.push_remote(upstream, listing),
+                Err(error) if is_skippable_upstream_error(&error) => {
+                    tracing::warn!(
+                        error = %ios_core::redaction::diagnostic_error(error.as_ref()),
+                        "federation upstream unreachable or timed out; skipping"
+                    );
+                }
+                Err(error) => return Err(error).context("federation upstream failed"),
+            }
         }
         Ok(grouped)
     }
@@ -1130,7 +1138,17 @@ impl TunnelAgentState {
         )
         .await?;
         for (upstream, result) in candidates.into_iter().zip(results) {
-            let listing = result.context("target upstream failed")?;
+            let listing = match result {
+                Ok(listing) => listing,
+                Err(error) if is_skippable_upstream_error(&error) => {
+                    tracing::warn!(
+                        error = %ios_core::redaction::diagnostic_error(error.as_ref()),
+                        "target upstream unreachable or timed out; skipping"
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error).context("target upstream failed"),
+            };
             if let Some(entries) = listing.entries(&query.udid) {
                 if let Some(entry) = entries.iter().find(|entry| {
                     query.interface.as_ref().map_or(true, |interface| {
@@ -3476,6 +3494,13 @@ impl TunnelAgentState {
         drop(old);
         drop(prepared);
     }
+}
+
+fn is_skippable_upstream_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(|err| err.is_connect() || err.is_timeout())
 }
 
 async fn fetch_upstream_listing(

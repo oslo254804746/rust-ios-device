@@ -42,24 +42,21 @@ impl BuildManifest {
         chip_id: u64,
     ) -> Result<&plist::Dictionary, ImageMounterError> {
         for identity in &self.build_identities {
-            let id_board = get_int_value(identity, "ApBoardID").unwrap_or(u64::MAX);
-            let id_chip = get_int_value(identity, "ApChipID").unwrap_or(u64::MAX);
+            // Skip identities without board/chip IDs (such as the Cryptex1 entry).
+            let (Some(id_board), Some(id_chip)) = (
+                get_int_value(identity, "ApBoardID"),
+                get_int_value(identity, "ApChipID"),
+            ) else {
+                continue;
+            };
 
             if id_board == board_id && id_chip == chip_id {
                 return Ok(identity);
             }
         }
 
-        // Fallback: try matching chip ID only (some manifests don't have per-board entries)
-        for identity in &self.build_identities {
-            let id_chip = get_int_value(identity, "ApChipID").unwrap_or(u64::MAX);
-            if id_chip == chip_id {
-                return Ok(identity);
-            }
-        }
-
         Err(ImageMounterError::Protocol(format!(
-            "no matching BuildIdentity for board_id={board_id:#x}, chip_id={chip_id:#x}"
+            "device (board_id={board_id:#x}, chip_id={chip_id:#x}) is not listed in the PersonalizedDMG BuildManifest.plist; use Cryptex DDI on iOS 26.4+"
         )))
     }
 }
@@ -77,5 +74,59 @@ fn get_int_value(dict: &plist::Dictionary, key: &str) -> Option<u64> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plist::Value;
+
+    fn identity(board: Option<Value>, chip: Option<Value>, tag: &str) -> plist::Dictionary {
+        let mut dict = plist::Dictionary::new();
+        if let Some(board) = board {
+            dict.insert("ApBoardID".into(), board);
+        }
+        if let Some(chip) = chip {
+            dict.insert("ApChipID".into(), chip);
+        }
+        dict.insert("Tag".into(), Value::String(tag.into()));
+        dict
+    }
+
+    #[test]
+    fn find_identity_requires_exact_board_and_chip_match() {
+        let manifest = BuildManifest {
+            build_identities: vec![
+                identity(None, None, "cryptex"),
+                identity(
+                    Some(Value::String("0x04".into())),
+                    Some(Value::String("0x8120".into())),
+                    "wrong-board",
+                ),
+                identity(
+                    Some(Value::Integer(0x06.into())),
+                    Some(Value::String("0x8120".into())),
+                    "exact",
+                ),
+            ],
+        };
+
+        let matched = manifest.find_identity(0x06, 0x8120).unwrap();
+        assert_eq!(matched.get("Tag").and_then(Value::as_string), Some("exact"));
+
+        let err = manifest.find_identity(0x08, 0x8120).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("PersonalizedDMG"));
+        assert!(message.contains("Cryptex DDI"));
+        assert!(message.contains("26.4+"));
+    }
+
+    #[test]
+    fn find_identity_skips_entries_missing_board_or_chip_even_at_u64_max() {
+        let manifest = BuildManifest {
+            build_identities: vec![identity(None, None, "cryptex")],
+        };
+        assert!(manifest.find_identity(u64::MAX, u64::MAX).is_err());
     }
 }

@@ -669,19 +669,33 @@ async fn produce_hevc(
     let mut mux = transport::HevcTs::default();
     let operation = async {
         let input = async {
+            let mut saw_media = false;
             loop {
-                if let Some(au) = session
-                    .recv_access_unit(std::time::Duration::from_secs(5))
+                let silence_timeout = if saw_media {
+                    std::time::Duration::from_secs(8)
+                } else {
+                    std::time::Duration::from_secs(30)
+                };
+                match session
+                    .recv_access_unit_with_keepalive(silence_timeout)
                     .await?
                 {
-                    ensure!(
-                        au.data.len() <= MAX_ENCODED_BYTES,
-                        "HEVC access unit exceeds budget"
-                    );
-                    // One process retains parameter sets and all reference pictures.
-                    mux.write_access_unit(&mut stdin, &au.data, au.timestamp)
-                        .await
-                        .context(MediaDecodeFailure)?;
+                    Some(au) => {
+                        saw_media = true;
+                        ensure!(
+                            au.data.len() <= MAX_ENCODED_BYTES,
+                            "HEVC access unit exceeds budget"
+                        );
+                        // One process retains parameter sets and all reference pictures.
+                        mux.write_access_unit(&mut stdin, &au.data, au.timestamp)
+                            .await
+                            .context(MediaDecodeFailure)?;
+                    }
+                    None => {
+                        // Healthy idle screen with RTCP/UDP keepalive; switch
+                        // from the initial 30s startup window to the 8s window.
+                        saw_media = true;
+                    }
                 }
             }
             #[allow(unreachable_code)]
@@ -750,6 +764,11 @@ pub async fn produce(
                     .await
                     {
                         return Ok(());
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => return Ok(()),
+                        probe = probe_rsd_reachable(&udid, &native) => probe?,
                     }
                 }
                 Err(error) => return Err(error),
@@ -857,6 +876,32 @@ impl std::fmt::Display for MediaDecodeFailure {
     }
 }
 impl std::error::Error for MediaDecodeFailure {}
+async fn probe_rsd_reachable(udid: &str, native: &crate::cmd::tunnel::NativeScope) -> Result<()> {
+    let probe = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let device = native.connect(udid, ios_core::TunMode::Kernel).await?;
+        if let (Some(addr), Some(port)) = (device.server_address(), device.rsd_port()) {
+            if device.userspace_port().is_none() {
+                let ip: std::net::IpAddr = addr.parse().context("parse RSD address")?;
+                let stream = tokio::net::TcpStream::connect((ip, port))
+                    .await
+                    .context("RSD endpoint unreachable")?;
+                drop(stream);
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+        let _ = device
+            .connect_rsd_service(ios_core::display::SERVICE_NAME)
+            .await
+            .context("RSD displayservice unreachable")?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("RSD reachability probe deadline")
+    .and_then(|value| value);
+    let cleanup = native.collect(super::device::CLEANUP_TIMEOUT).await;
+    super::finish(probe, cleanup)
+}
+
 async fn wait_reconnect(stop: &mut watch::Receiver<bool>, delay: std::time::Duration) -> bool {
     if *stop.borrow() {
         return true;

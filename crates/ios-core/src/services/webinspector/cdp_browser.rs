@@ -668,7 +668,7 @@ impl BrowserCdpState {
                 let nested = params
                     .and_then(|p| p.get("message"))
                     .and_then(Value::as_str)
-                    .filter(|text| text.len() <= 1024 * 1024)
+                    .filter(|text| text.len() <= 64 * 1024 * 1024)
                     .and_then(|text| serde_json::from_str::<Value>(text).ok())
                     .filter(|nested| {
                         nested.is_object()
@@ -775,7 +775,7 @@ pub fn reply(request: &Value, result: Value) -> Value {
 /// Logical compact-JSON relay ceiling, including a nonflat nested string and
 /// its outer Target envelope. Native parser/temporary allocations are separate.
 pub fn validate_routed_message(message: &Value) -> Result<(), super::WebInspectorError> {
-    const LIMIT: usize = 1024 * 1024;
+    const LIMIT: usize = 64 * 1024 * 1024;
     super::retained::encoded_size(message, LIMIT, "CDP relay message bytes", LIMIT).map(|_| ())
 }
 
@@ -1181,7 +1181,7 @@ mod tests {
         assert_eq!(detached[0]["params"]["sessionId"], child);
         assert_eq!(sent(&mut state, request)[0]["error"]["code"], -32001);
         assert!(state.page_message(&child, json!({"id":11})).is_none());
-        let oversized = json!({"method":"Target.receivedMessageFromTarget","params":{"message":"x".repeat(1024*1024)}});
+        let oversized = json!({"method":"Target.receivedMessageFromTarget","params":{"message":"x".repeat(64 * 1024 * 1024)}});
         assert_eq!(
             crate::classify_error(&validate_routed_message(&oversized).unwrap_err()),
             crate::ErrorClass::ResourceLimit

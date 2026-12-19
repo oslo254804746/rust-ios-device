@@ -736,6 +736,69 @@ impl MediaStreamSession {
         }
     }
 
+    /// Receive the next assembled access unit while treating RTCP-only traffic
+    /// (and partial RTP datagrams) as a healthy idle stream instead of timing out.
+    ///
+    /// Returns `Ok(None)` when `silence_timeout` elapses after at least one UDP
+    /// datagram (RTP or RTCP) was received during the window, and
+    /// `Err(DisplayError::Timeout)` only when zero datagrams arrived.
+    pub async fn recv_access_unit_with_keepalive(
+        &mut self,
+        silence_timeout: Duration,
+    ) -> Result<Option<RawAccessUnit>, DisplayError> {
+        let mut packet = vec![0u8; MAX_RTP_PACKET_BYTES];
+        let started = tokio::time::Instant::now();
+        let window_deadline = started
+            .checked_add(silence_timeout)
+            .ok_or_else(|| DisplayError::Protocol("RTP receive deadline overflow".into()))?;
+        let mut last_datagram_at = started;
+        let mut saw_rtcp = false;
+        let mut saw_datagram = false;
+        loop {
+            let now = tokio::time::Instant::now();
+            let remaining = window_deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                return if saw_rtcp
+                    || saw_datagram
+                    || now.saturating_duration_since(last_datagram_at) < silence_timeout
+                {
+                    Ok(None)
+                } else {
+                    Err(DisplayError::Timeout)
+                };
+            }
+            let n = match tokio::time::timeout(remaining, self.socket.recv(&mut packet)).await {
+                Ok(result) => result?,
+                Err(_elapsed) => {
+                    let expired_at = tokio::time::Instant::now();
+                    return if saw_rtcp
+                        || saw_datagram
+                        || expired_at.saturating_duration_since(last_datagram_at) < silence_timeout
+                    {
+                        Ok(None)
+                    } else {
+                        Err(DisplayError::Timeout)
+                    };
+                }
+            };
+            saw_datagram = true;
+            last_datagram_at = tokio::time::Instant::now();
+            if is_rtcp_datagram(&packet[..n]) {
+                saw_rtcp = true;
+                continue;
+            }
+            if let Some(rtp) = RtpPacket::parse(&packet[..n])? {
+                self.update_highest_sequence(rtp.sequence);
+                if self.remote_ssrc.is_none() {
+                    self.remote_ssrc = Some(rtp.ssrc);
+                }
+                if let Some(au) = self.assembler.push(rtp)? {
+                    return Ok(Some(au));
+                }
+            }
+        }
+    }
+
     fn update_highest_sequence(&self, sequence: u16) {
         if !self.highest_sequence_seen.swap(true, Ordering::Relaxed) {
             self.highest_sequence
@@ -2455,5 +2518,45 @@ mod tests {
         }
         assert!(ensure_display_stream_supported_version("27.0").is_ok());
         assert!(ensure_display_stream_supported_version("27.2").is_ok());
+    }
+
+    #[tokio::test]
+    async fn recv_access_unit_with_keepalive_handles_rtcp_idle_and_silence() {
+        let (client, _peer, _open) = crate::test_native::connected_xpc_pair().await;
+        let receiver = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let receiver_addr = receiver.local_addr().unwrap();
+        let mut session = MediaStreamSession {
+            service: Some(DisplayServiceClient::new(client)),
+            socket: receiver,
+            kind: MediaKind::Video,
+            id: uuid::Uuid::new_v4(),
+            assembler: RtpAssembler::new(MediaKind::Video, 1024, 10),
+            sender: None,
+            local_ssrc: None,
+            remote_ssrc: None,
+            highest_sequence: Arc::new(AtomicU32::new(0)),
+            highest_sequence_seen: Arc::new(AtomicBool::new(false)),
+            rtcp_task: None,
+            drain_task: None,
+        };
+
+        sender
+            .send_to(&[0x80, 201, 0, 1, 0, 0, 0, 0], receiver_addr)
+            .await
+            .unwrap();
+        assert_eq!(
+            session
+                .recv_access_unit_with_keepalive(Duration::from_millis(60))
+                .await
+                .unwrap(),
+            None
+        );
+
+        let err = session
+            .recv_access_unit_with_keepalive(Duration::from_millis(40))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DisplayError::Timeout));
     }
 }

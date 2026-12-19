@@ -539,7 +539,7 @@ impl VncSession {
                 _ => None,
             };
             if let Some((page, code)) = button {
-                // Send button click (down then up)
+                // Send button click (down, hold to avoid switch-bounce filtering, then up)
                 self.state
                     .dispatch(VncInputAction::Button {
                         page,
@@ -547,6 +547,7 @@ impl VncSession {
                         down: true,
                     })
                     .await?;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 self.state
                     .dispatch(VncInputAction::Button {
                         page,

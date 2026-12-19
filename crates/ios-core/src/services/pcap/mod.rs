@@ -252,6 +252,7 @@ pub fn write_global_header<W: std::io::Write>(writer: &mut W) -> Result<(), Pcap
         0xd4, 0xc3, 0xb2, 0xa1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0xff, 0xff, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
     ])?;
+    writer.flush()?;
     Ok(())
 }
 
@@ -265,6 +266,7 @@ pub fn write_packet_record<W: std::io::Write>(
     writer.write_all(&length.to_le_bytes())?;
     writer.write_all(&length.to_le_bytes())?;
     writer.write_all(&packet.payload)?;
+    writer.flush()?;
     Ok(())
 }
 
@@ -500,6 +502,43 @@ mod tests {
         write_global_header(&mut buf).unwrap();
         assert_eq!(&buf[..4], &[0xd4, 0xc3, 0xb2, 0xa1]);
         assert_eq!(buf.len(), 24);
+    }
+
+    #[test]
+    fn write_helpers_flush_after_header_and_each_packet() {
+        struct FlushCountingWriter {
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+        impl std::io::Write for FlushCountingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+        let mut writer = FlushCountingWriter {
+            bytes: Vec::new(),
+            flushes: 0,
+        };
+        write_global_header(&mut writer).unwrap();
+        assert_eq!(writer.flushes, 1);
+        let packet = CapturedPacket {
+            ts_sec: 1,
+            ts_usec: 2,
+            interface_name: "en0".into(),
+            pid: 0,
+            pid2: 0,
+            proc_name: String::new(),
+            proc_name2: String::new(),
+            payload: vec![0xaa, 0xbb],
+        };
+        write_packet_record(&mut writer, &packet).unwrap();
+        assert_eq!(writer.flushes, 2);
+        assert_eq!(writer.bytes.len(), 24 + 16 + 2);
     }
 
     #[test]

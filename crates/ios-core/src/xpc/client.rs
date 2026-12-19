@@ -32,6 +32,11 @@ impl XpcClient {
         self.inner.is_usable()
     }
 
+    /// Send an HTTP/2 PING and wait for its matching acknowledgement.
+    pub async fn ping(&mut self) -> Result<(), XpcError> {
+        self.inner.ping().await
+    }
+
     /// Connect to an XPC service at the given IPv6 address and port.
     pub async fn connect(addr: Ipv6Addr, port: u16) -> Result<Self, XpcError> {
         let sock_addr = SocketAddr::new(addr.into(), port);

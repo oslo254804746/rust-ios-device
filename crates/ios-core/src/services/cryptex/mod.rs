@@ -1,6 +1,6 @@
 //! Cryptex DDI installation over `com.apple.security.cryptexd.remote`.
 //!
-//! Each routine gets a fresh connection. The iOS 27 DDI is personalized with
+//! Each routine gets a fresh connection. The iOS 26.4+ DDI is personalized with
 //! a Cryptex1 ticket and the nonce-domain **handle** from its build identity.
 
 mod assets;
@@ -107,6 +107,44 @@ fn native_error(
     CryptexError::Io(crate::error::context::retained_io(kind, phase, source))
 }
 
+pub fn supports_ddi_cryptex(version: &semver::Version) -> bool {
+    (version.major, version.minor) >= (26, 4)
+}
+
+/// Observed mount state of `/System/Developer` reported by `mobile_image_mounter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeveloperMountState {
+    NotMounted,
+    Cryptex,
+    Personalized,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallAction {
+    Install,
+    UninstallStaleAndInstall,
+    ReplaceInstalledAndInstall,
+    UnmountAndInstall,
+    ConflictInstalled,
+    ConflictPersonalizedMounted,
+}
+
+fn plan_ddi_install(
+    has_installed_cryptex: bool,
+    mount_state: DeveloperMountState,
+    replace: bool,
+) -> InstallAction {
+    let mounted = mount_state != DeveloperMountState::NotMounted;
+    match (has_installed_cryptex, mounted, replace) {
+        (true, true, false) => InstallAction::ConflictInstalled,
+        (true, true, true) => InstallAction::ReplaceInstalledAndInstall,
+        (true, false, _) => InstallAction::UninstallStaleAndInstall,
+        (false, true, false) => InstallAction::ConflictPersonalizedMounted,
+        (false, true, true) => InstallAction::UnmountAndInstall,
+        (false, false, _) => InstallAction::Install,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct InstalledCryptex {
     pub identifier: String,
@@ -211,6 +249,15 @@ impl CryptexClient {
             .await?
             .into_iter()
             .find(|entry| entry.identifier == DDI_IDENTIFIER))
+    }
+
+    pub async fn uninstall_ddi(&mut self) -> Result<Option<InstalledCryptex>> {
+        let installed = self.installed_ddi().await?;
+        if let Some(ref entry) = installed {
+            self.uninstall(&entry.identifier, Some(&entry.version))
+                .await?;
+        }
+        Ok(installed)
     }
 
     pub async fn read_personalization_identifiers(&mut self) -> Result<plist::Dictionary> {
@@ -326,42 +373,229 @@ impl CryptexClient {
     }
 }
 
-/// Personalize, install, and verify the iOS 27 DDI. Existing mounter images are
-/// an explicit conflict, never evidence that the Cryptex is ready.
+/// Query whether `/System/Developer` is currently mounted via `mobile_image_mounter`.
+pub async fn developer_mount_state(device: &ConnectedDevice) -> Result<DeveloperMountState> {
+    bounded(ROUTINE_TIMEOUT, "image mounter mount status", async {
+        let stream = device
+            .connect_rsd_service(crate::imagemounter::protocol::SERVICE_NAME)
+            .await?;
+        let mut mounter = crate::imagemounter::ImageMounterClient::new(stream);
+        query_system_developer_mount_state(&mut mounter)
+            .await
+            .map_err(CryptexError::from)
+    })
+    .await?
+}
+
+fn classify_system_developer_entries(entries: &[plist::Dictionary]) -> Option<DeveloperMountState> {
+    let mut saw_personalized = false;
+    for entry in entries {
+        if entry.get("IsMounted").and_then(plist::Value::as_boolean) == Some(false) {
+            continue;
+        }
+        let disk_image_type = entry.get("DiskImageType").and_then(plist::Value::as_string);
+        let entry_image_type = entry.get("ImageType").and_then(plist::Value::as_string);
+        let personalized_image_type = entry
+            .get("PersonalizedImageType")
+            .and_then(plist::Value::as_string);
+        let mounted_path = entry
+            .get("MountedPath")
+            .or_else(|| entry.get("MountPath"))
+            .and_then(plist::Value::as_string);
+        if disk_image_type == Some("Cryptex")
+            || entry_image_type == Some("Cryptex")
+            || personalized_image_type == Some("Cryptex")
+        {
+            return Some(DeveloperMountState::Cryptex);
+        }
+        let has_explicit_type = disk_image_type.is_some()
+            || entry_image_type.is_some()
+            || personalized_image_type.is_some();
+        let has_signature = entry
+            .get("ImageSignature")
+            .and_then(plist::Value::as_data)
+            .is_some_and(|sig| !sig.is_empty());
+        if disk_image_type == Some("Personalized")
+            || entry_image_type == Some("Personalized")
+            || personalized_image_type == Some("Personalized")
+            || personalized_image_type == Some("DeveloperDiskImage")
+            || mounted_path == Some("/System/Developer")
+            || (!has_explicit_type
+                && has_signature
+                && matches!(mounted_path, None | Some("/System/Developer")))
+        {
+            saw_personalized = true;
+        }
+    }
+    saw_personalized.then_some(DeveloperMountState::Personalized)
+}
+
+fn is_unsupported_image_type_error(err: &crate::imagemounter::protocol::ImageMounterError) -> bool {
+    match err {
+        crate::imagemounter::protocol::ImageMounterError::DeviceError(msg) => {
+            matches!(
+                msg.as_str(),
+                "InvalidImageType"
+                    | "UnknownImageType"
+                    | "UnsupportedImageType"
+                    | "UnknownCommand"
+                    | "InvalidCommand"
+                    | "CommandNotSupported"
+                    | "UnsupportedCommand"
+            ) || {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("invalid image type")
+                    || lower.contains("unknown image type")
+                    || lower.contains("unknown command")
+                    || lower.contains("not supported")
+                    || lower.contains("unsupported")
+            }
+        }
+        _ => false,
+    }
+}
+
+pub(crate) async fn query_system_developer_mount_state<S>(
+    mounter: &mut crate::imagemounter::ImageMounterClient<S>,
+) -> std::result::Result<DeveloperMountState, crate::imagemounter::protocol::ImageMounterError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    match mounter.copy_devices().await {
+        Ok(entries) => {
+            if let Some(state) = classify_system_developer_entries(&entries) {
+                return Ok(state);
+            }
+        }
+        Err(err) if crate::imagemounter::protocol::is_copy_devices_unsupported(&err) => {}
+        Err(err) => return Err(err),
+    }
+    if !mounter
+        .lookup_image_signatures("Personalized")
+        .await?
+        .is_empty()
+    {
+        return Ok(DeveloperMountState::Personalized);
+    }
+    match mounter.lookup_image_signatures("Cryptex").await {
+        Ok(sigs) if !sigs.is_empty() => Ok(DeveloperMountState::Cryptex),
+        Ok(_) => Ok(DeveloperMountState::NotMounted),
+        Err(err) if is_unsupported_image_type_error(&err) => Ok(DeveloperMountState::NotMounted),
+        Err(err) => Err(err),
+    }
+}
+
+async fn unmount_system_developer_if_mounted(device: &ConnectedDevice) -> Result<()> {
+    bounded(ROUTINE_TIMEOUT, "image mounter unmount", async {
+        let stream = device
+            .connect_rsd_service(crate::imagemounter::protocol::SERVICE_NAME)
+            .await?;
+        let mut mounter = crate::imagemounter::ImageMounterClient::new(stream);
+        if query_system_developer_mount_state(&mut mounter).await?
+            != DeveloperMountState::NotMounted
+        {
+            mounter.unmount_image("/System/Developer").await?;
+        }
+        Ok::<(), CryptexError>(())
+    })
+    .await?
+}
+
+/// Personalize, install, and verify the iOS 26.4+ DDI Cryptex. An installed
+/// cryptex whose image is no longer mounted at `/System/Developer` is replaced
+/// automatically once replacement assets are validated or downloaded.
 pub async fn auto_install_ddi(
     device: &ConnectedDevice,
     restore_dir: Option<&Path>,
     cache_dir: Option<&Path>,
 ) -> Result<InstalledCryptex> {
-    if device.product_version().await?.major < 27 {
+    auto_install_ddi_with_options(device, restore_dir, cache_dir, false).await
+}
+
+/// Personalize, install, and verify the iOS 26.4+ DDI Cryptex.
+///
+/// When `replace` is `true`, an existing mounted DDI Cryptex or Personalized
+/// image is removed only after replacement assets are loaded or downloaded.
+pub async fn auto_install_ddi_with_options(
+    device: &ConnectedDevice,
+    restore_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+    replace: bool,
+) -> Result<InstalledCryptex> {
+    if !supports_ddi_cryptex(&device.product_version().await?) {
         return Err(CryptexError::Unsupported(
-            "DDI Cryptex installation requires iOS 27+",
+            "DDI Cryptex installation requires iOS 26.4+",
         ));
     }
     let mut client = CryptexClient::connect(device).await?;
     client.require_feature(FEATURE_INSTALL)?;
     client.require_feature(FEATURE_IDENTIFIERS)?;
-    if let Some(installed) = client.installed_ddi().await? {
-        return Err(CryptexError::Conflict(format!(
-            "{} {} is already installed",
-            installed.identifier, installed.version
-        )));
-    }
-    bounded(ROUTINE_TIMEOUT, "image mounter preflight", async {
-        let stream = device.connect_rsd_service(crate::imagemounter::protocol::SERVICE_NAME).await?;
+    let installed = client.installed_ddi().await?;
+    let mount_state = bounded(ROUTINE_TIMEOUT, "image mounter preflight", async {
+        let stream = device
+            .connect_rsd_service(crate::imagemounter::protocol::SERVICE_NAME)
+            .await?;
         let mut mounter = crate::imagemounter::ImageMounterClient::new(stream);
         if !mounter.query_developer_mode_status().await? {
             return Err(CryptexError::Protocol("Developer Mode is disabled".into()));
         }
-        if !mounter.lookup_image_signatures("Personalized").await?.is_empty() {
-            return Err(CryptexError::Conflict("a Personalized image owns /System/Developer; unmount it before installing a Cryptex DDI".into()));
+        query_system_developer_mount_state(&mut mounter)
+            .await
+            .map_err(CryptexError::from)
+    })
+    .await??;
+    let action = plan_ddi_install(installed.is_some(), mount_state, replace);
+    match action {
+        InstallAction::ConflictInstalled => {
+            let installed = installed.as_ref().expect("installed cryptex");
+            return Err(CryptexError::Conflict(format!(
+                "{} {} is already installed",
+                installed.identifier, installed.version
+            )));
         }
-        Ok(())
-    }).await??;
+        InstallAction::ConflictPersonalizedMounted => {
+            return Err(CryptexError::Conflict(
+                "a Personalized image owns /System/Developer; unmount it before installing a Cryptex DDI"
+                    .into(),
+            ));
+        }
+        InstallAction::Install
+        | InstallAction::UninstallStaleAndInstall
+        | InstallAction::ReplaceInstalledAndInstall
+        | InstallAction::UnmountAndInstall => {}
+    }
+    // Validate or download replacement assets before removing anything on device.
     let assets = match restore_dir {
         Some(path) => CryptexDdiAssets::load(path).await?,
         None => CryptexDdiAssets::download(cache_dir).await?,
     };
+    match action {
+        InstallAction::UninstallStaleAndInstall => {
+            let installed = installed.expect("installed cryptex");
+            tracing::warn!(
+                identifier = %crate::redaction::diagnostic_id(&installed.identifier),
+                version = %crate::redaction::diagnostic_id(&installed.version),
+                "DDI Cryptex is installed but not mounted at /System/Developer; uninstalling before reinstalling"
+            );
+            client
+                .uninstall(&installed.identifier, Some(&installed.version))
+                .await?;
+        }
+        InstallAction::ReplaceInstalledAndInstall => {
+            let installed = installed.expect("installed cryptex");
+            client
+                .uninstall(&installed.identifier, Some(&installed.version))
+                .await?;
+            unmount_system_developer_if_mounted(device).await?;
+        }
+        InstallAction::UnmountAndInstall => {
+            unmount_system_developer_if_mounted(device).await?;
+        }
+        InstallAction::Install => {}
+        InstallAction::ConflictInstalled | InstallAction::ConflictPersonalizedMounted => {
+            unreachable!("conflicts returned before staging assets")
+        }
+    }
     let identifiers = client.read_personalization_identifiers().await?;
     let nonce = client
         .nonce(NonceDomain::Handle(assets.nonce_domain_handle()?))

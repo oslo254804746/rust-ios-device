@@ -63,6 +63,7 @@ impl PcapCmd {
         let mut record = Vec::new();
         write_global_header(&mut record)?;
         file.write_all(&record).await?;
+        file.flush().await?;
 
         let deadline = Instant::now() + Duration::from_secs(self.duration);
         let filter = PacketFilter {
@@ -75,6 +76,9 @@ impl PcapCmd {
             capture_metadata.filter_hit = Some(false);
         }
 
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
+        let mut signal_error = None;
         loop {
             if let Some(limit) = self.count {
                 if written >= limit {
@@ -87,7 +91,17 @@ impl PcapCmd {
             }
 
             let remaining = deadline.saturating_duration_since(now);
-            match next_capture_packet(&mut client, remaining).await? {
+            let next = tokio::select! {
+                biased;
+                signal = &mut ctrl_c => {
+                    if let Err(err) = signal {
+                        signal_error = Some(err);
+                    }
+                    break;
+                }
+                packet = next_capture_packet(&mut client, remaining) => packet?,
+            };
+            match next {
                 Some(packet) => {
                     if filter.matches(&packet)
                         && self
@@ -98,6 +112,7 @@ impl PcapCmd {
                         record.clear();
                         write_packet_record(&mut record, &packet)?;
                         file.write_all(&record).await?;
+                        file.flush().await?;
                         written += 1;
                         capture_metadata.record(&packet);
                     }
@@ -106,6 +121,9 @@ impl PcapCmd {
             }
         }
         file.flush().await?;
+        if let Some(err) = signal_error {
+            return Err(anyhow::Error::new(err).context("failed to wait for Ctrl+C"));
+        }
 
         if self.json {
             let summary =

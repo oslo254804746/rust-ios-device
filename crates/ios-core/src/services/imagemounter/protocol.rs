@@ -60,11 +60,42 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImageMounterClient<S> {
 
     /// Check if a developer image is already mounted.
     pub async fn is_image_mounted(&mut self) -> Result<bool, ImageMounterError> {
-        Ok(!self.lookup_image_signatures("Developer").await?.is_empty()
+        if !self.lookup_image_signatures("Developer").await?.is_empty()
             || !self
                 .lookup_image_signatures("Personalized")
                 .await?
-                .is_empty())
+                .is_empty()
+        {
+            return Ok(true);
+        }
+        let entries = match self.copy_devices().await {
+            Ok(entries) => entries,
+            Err(err) if is_copy_devices_unsupported(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        Ok(entries.iter().any(|entry| {
+            device_entry_matches_image_type(entry, "Developer")
+                || device_entry_matches_image_type(entry, "Personalized")
+        }))
+    }
+
+    /// Check whether an image of the given type is mounted, falling back to
+    /// `CopyDevices` when `LookupImage` returns no signatures.
+    pub async fn is_image_type_mounted(
+        &mut self,
+        image_type: &str,
+    ) -> Result<bool, ImageMounterError> {
+        if !self.lookup_image_signatures(image_type).await?.is_empty() {
+            return Ok(true);
+        }
+        let entries = match self.copy_devices().await {
+            Ok(entries) => entries,
+            Err(err) if is_copy_devices_unsupported(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        Ok(entries
+            .iter()
+            .any(|entry| device_entry_matches_image_type(entry, image_type)))
     }
 
     /// Return mounted image signatures for an image type.
@@ -437,6 +468,64 @@ fn parse_image_signatures(
     }
 }
 
+pub(crate) fn is_copy_devices_unsupported(err: &ImageMounterError) -> bool {
+    match err {
+        ImageMounterError::DeviceError(msg) => {
+            matches!(
+                msg.as_str(),
+                "UnknownCommand" | "InvalidCommand" | "CommandNotSupported" | "UnsupportedCommand"
+            ) || {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("unknown command")
+                    || lower.contains("invalid command")
+                    || lower.contains("not supported")
+            }
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn device_entry_matches_image_type(entry: &plist::Dictionary, image_type: &str) -> bool {
+    if entry.get("IsMounted").and_then(Value::as_boolean) == Some(false) {
+        return false;
+    }
+    let disk_image_type = entry.get("DiskImageType").and_then(Value::as_string);
+    let entry_image_type = entry.get("ImageType").and_then(Value::as_string);
+    let personalized_image_type = entry
+        .get("PersonalizedImageType")
+        .and_then(Value::as_string);
+    let mounted_path = entry
+        .get("MountedPath")
+        .or_else(|| entry.get("MountPath"))
+        .and_then(Value::as_string);
+    let has_signature = entry
+        .get("ImageSignature")
+        .and_then(Value::as_data)
+        .is_some_and(|sig| !sig.is_empty());
+
+    if disk_image_type == Some(image_type)
+        || entry_image_type == Some(image_type)
+        || personalized_image_type == Some(image_type)
+        || (image_type == "Personalized" && personalized_image_type == Some("DeveloperDiskImage"))
+    {
+        return true;
+    }
+
+    if matches!(image_type, "Personalized" | "Cryptex") && mounted_path == Some("/System/Developer")
+    {
+        return true;
+    }
+
+    let has_explicit_type = disk_image_type.is_some()
+        || entry_image_type.is_some()
+        || personalized_image_type.is_some();
+    if !has_explicit_type {
+        return has_signature;
+    }
+
+    false
+}
+
 fn check_error_checked(resp: &plist::Dictionary) -> Result<(), ImageMounterError> {
     if resp
         .get("Error")
@@ -719,6 +808,128 @@ mod tests {
 
         let mounted = client.is_image_mounted().await.unwrap();
         assert!(mounted);
+    }
+
+    #[tokio::test]
+    async fn is_image_mounted_falls_back_to_copy_devices_when_lookup_is_empty() {
+        let cases = [
+            plist::Dictionary::from_iter([(
+                "DiskImageType".to_string(),
+                Value::String("Personalized".into()),
+            )]),
+            plist::Dictionary::from_iter([(
+                "MountedPath".to_string(),
+                Value::String("/System/Developer".into()),
+            )]),
+            plist::Dictionary::from_iter([(
+                "MountPath".to_string(),
+                Value::String("/System/Developer".into()),
+            )]),
+            plist::Dictionary::from_iter([("ImageSignature".to_string(), Value::Data(vec![0xaa]))]),
+            plist::Dictionary::from_iter([(
+                "PersonalizedImageType".to_string(),
+                Value::String("DeveloperDiskImage".into()),
+            )]),
+        ];
+        for entry in cases {
+            let mut stream = MockStream::with_responses(vec![
+                Value::Dictionary(plist::Dictionary::new()),
+                Value::Dictionary(plist::Dictionary::new()),
+                Value::Dictionary(plist::Dictionary::from_iter([(
+                    "EntryList".to_string(),
+                    Value::Array(vec![Value::Dictionary(entry)]),
+                )])),
+            ]);
+            let mut client = ImageMounterClient::new(&mut stream);
+            assert!(client.is_image_mounted().await.unwrap());
+        }
+
+        let mut unmounted = MockStream::with_responses(vec![
+            Value::Dictionary(plist::Dictionary::new()),
+            Value::Dictionary(plist::Dictionary::new()),
+            Value::Dictionary(plist::Dictionary::from_iter([(
+                "EntryList".to_string(),
+                Value::Array(vec![Value::Dictionary(plist::Dictionary::from_iter([
+                    (
+                        "DiskImageType".to_string(),
+                        Value::String("Personalized".into()),
+                    ),
+                    ("IsMounted".to_string(), Value::Boolean(false)),
+                    ("ImageSignature".to_string(), Value::Data(vec![0xaa])),
+                ]))]),
+            )])),
+        ]);
+        assert!(!ImageMounterClient::new(&mut unmounted)
+            .is_image_mounted()
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn is_image_mounted_tolerates_unsupported_copy_devices() {
+        for err in ["UnknownCommand", "InvalidCommand", "Command not supported"] {
+            let mut stream = MockStream::with_responses(vec![
+                Value::Dictionary(plist::Dictionary::new()),
+                Value::Dictionary(plist::Dictionary::new()),
+                Value::Dictionary(plist::Dictionary::from_iter([(
+                    "Error".to_string(),
+                    Value::String(err.into()),
+                )])),
+            ]);
+            assert!(!ImageMounterClient::new(&mut stream)
+                .is_image_mounted()
+                .await
+                .unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn is_image_type_mounted_checks_type_and_propagates_other_errors() {
+        let mut cryptex = MockStream::with_responses(vec![
+            Value::Dictionary(plist::Dictionary::new()),
+            Value::Dictionary(plist::Dictionary::from_iter([(
+                "EntryList".to_string(),
+                Value::Array(vec![Value::Dictionary(plist::Dictionary::from_iter([
+                    (
+                        "DiskImageType".to_string(),
+                        Value::String("Developer".into()),
+                    ),
+                    ("ImageSignature".to_string(), Value::Data(vec![1, 2])),
+                ]))]),
+            )])),
+        ]);
+        assert!(!ImageMounterClient::new(&mut cryptex)
+            .is_image_type_mounted("Personalized")
+            .await
+            .unwrap());
+
+        let mut system_dev = MockStream::with_responses(vec![
+            Value::Dictionary(plist::Dictionary::new()),
+            Value::Dictionary(plist::Dictionary::from_iter([(
+                "EntryList".to_string(),
+                Value::Array(vec![Value::Dictionary(plist::Dictionary::from_iter([(
+                    "MountPath".to_string(),
+                    Value::String("/System/Developer".into()),
+                )]))]),
+            )])),
+        ]);
+        assert!(ImageMounterClient::new(&mut system_dev)
+            .is_image_type_mounted("Cryptex")
+            .await
+            .unwrap());
+
+        let mut failed = MockStream::with_responses(vec![
+            Value::Dictionary(plist::Dictionary::new()),
+            Value::Dictionary(plist::Dictionary::from_iter([(
+                "Error".to_string(),
+                Value::String("InternalError".into()),
+            )])),
+        ]);
+        let err = ImageMounterClient::new(&mut failed)
+            .is_image_type_mounted("Personalized")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ImageMounterError::DeviceError(ref msg) if msg == "InternalError"));
     }
 
     #[tokio::test]

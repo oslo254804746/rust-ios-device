@@ -62,6 +62,9 @@ pub const TOUCH_AUTH_SETTLE_SECONDS: f64 = 0.5;
 /// before the first report (preventing a latched Shift on iOS 27.2).
 pub const KEYBOARD_ATTACH_SETTLE: Duration = Duration::from_millis(300);
 pub const KEYBOARD_ATTACH_SETTLE_SECONDS: f64 = 0.3;
+/// Grace period kept after the last Indigo button event before dropping the
+/// XPC connection so `dtuhidd` does not lose the final one-way event.
+pub const INDIGO_CLOSE_GRACE: Duration = Duration::from_millis(150);
 pub const HID_BUTTON_STATE_DOWN: u64 = 1;
 pub const HID_BUTTON_STATE_UP: u64 = 2;
 pub const HID_BUTTON_STATE_CANCELED: u64 = 3;
@@ -533,6 +536,7 @@ pub struct IndigoHidServiceClient {
     client: XpcClient,
     envelope_mode: CoreDeviceEnvelopeMode,
     service_features: Option<Vec<String>>,
+    last_send: Option<tokio::time::Instant>,
 }
 
 pub type IndigoHIDService = IndigoHidServiceClient;
@@ -551,6 +555,7 @@ impl IndigoHidServiceClient {
             client,
             envelope_mode: CoreDeviceEnvelopeMode::Modern,
             service_features: Some(features.into_iter().map(Into::into).collect()),
+            last_send: None,
         }
     }
 
@@ -559,6 +564,7 @@ impl IndigoHidServiceClient {
             client,
             envelope_mode,
             service_features: None,
+            last_send: None,
         }
     }
 
@@ -591,6 +597,22 @@ impl IndigoHidServiceClient {
         // pmd3 deliberately uses send_request here: Indigo button events are
         // one-way and waiting for a synthetic reply can deadlock older daemons.
         self.client.send(request).await?;
+        self.last_send = Some(tokio::time::Instant::now());
+        Ok(())
+    }
+
+    /// Wait for any remaining [`INDIGO_CLOSE_GRACE`] interval after the last
+    /// button send before dropping the underlying XPC connection so `dtuhidd`
+    /// receives the final one-way event.
+    pub async fn close(self) -> Result<(), HidError> {
+        if let Some(last_send) = self.last_send {
+            if let Some(target) = last_send.checked_add(INDIGO_CLOSE_GRACE) {
+                if target > tokio::time::Instant::now() {
+                    tokio::time::sleep_until(target).await;
+                }
+            }
+        }
+        drop(self.client);
         Ok(())
     }
 }
