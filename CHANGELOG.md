@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.20] — 2026-12-21
+
 ### Added
 
 - **Foldable multi-display, Indigo HID, and viewer rotation/audio** (`ios-core`, `ios-cli`):
@@ -23,9 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `SharedDtxConnection::subscribe_channel_zero`, `SharedNotificationClient` (`memoryLevelNotification:` + `disable()`), and `ios apps kill --watch --bundle-id`.
   - Added `imagemounter::ddi_services` missing-DDI warning hints (preserving `XpcError::ServiceNotFound`), `accessibility-audit list-items` locked-screen focus-timeout hints, and `ios syslog sandbox` syscall ID resolution.
 - **Live callstacks, pure-Rust symbolicator, and IPS v2 parsing** (`ios-core`, `ios-cli`):
-  - Added `CoreProfileConfig::time_profiler`, `instruments::stackshot` kcdata/`RAW_VERSION2`/`RAW_VERSION3` parser, and `ios instruments callstacks-live`.
+  - Added `CoreProfileConfig::time_profiler`, `instruments::stackshot` kcdata/`RAW_VERSION2`/`RAW_VERSION3` parser, and `ios instruments callstacks-live` (including `-n/--count` and bounded stop cleanup).
   - Added pure-Rust `fetchsymbols::symbolicator` (64-bit Mach-O, `dyld_shared_cache`, HTTP `POST /symbolicate` client) and `ios symbols download` default cache directory with size-match skipping and `--force`.
-  - Added IPS JSON v2 stackshot (`bug_type 288`), kernel panic (`210`), and spindump parsing in `crashreport` and `ios crash view` / `parse`.
+  - Added IPS JSON v2 stackshot (`bug_type 288`), kernel panic (`210`), and JSON/text spindump & resource report (`bug_type 90`, `145` diskwrites, `202` CPU) parsing in `crashreport` and `ios crash view` / `parse`, passing extracted OS build versions to remote symbolication.
 - **AP TSS, firmware discovery, encrypted backup inspection, and AFC WebDAV** (`ios-core`, `ios-cli`):
   - Added `build_ap_tss_request` / `send_tss_request`, `ios restore tss`, `IpswPreflight::open_with_variant` / `--variant`, and `ios restore list-firmwares [--beta]`.
   - Added `--password` (`IOS_BACKUP_PASSWORD`) decryption into owner-only RAII temp directories for `ios backup info` / `list` and stale `/iTunesRestore/RestoreApplications.plist` cleanup on `--skip-apps`.
@@ -34,9 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **DDI/Cryptex, transport, viewer, WebInspector, backup/restore, and Instruments stability** (`ios-core`, `ios-cli`):
-  - Updated DDI Cryptex default build ID to `27B52` (`26.4+`), added `copy_devices()` mount fallback, auto-replace for installed-but-unmounted Cryptex, strict `(board_id, chip_id)` matching, `--replace`, and SHA-384 remount checks.
-  - Scoped macOS `remoted` handshake UUIDs, added `FIRST_REPLY_TIMEOUT`, HTTP/2 `PING` ACK, per-`(udid, host)` heartbeat singleflight with 15s `Marco` timeout, Pair-Setup TLV `TYPE_ERROR`, narrowed `tunnel serve` federation skip to connect/timeout errors, and disconnect exit on `tunnel start`.
-  - Fixed viewer `--hevc` idle keepalive, upfront iOS 27 `displayservice` check, `/status` + offline overlay, Windows WinGet FFmpeg auto-discovery, iOS 17–26 CoreDevice-to-DTX screenshot fallback latching and fast-fail, Indigo close grace period and button hold durations, WebInspector trailing blank frame gating (real TLS only) and 64 MiB CDP cap with `devtools://devtools` origin support.
+  - Updated DDI Cryptex default build ID to `27C47` (`26.4+`, immutable tag `ddi-27C47`), added Windows WinINET system proxy resolution for downloads, `copy_devices()` mount fallback, auto-replace for installed-but-unmounted Cryptex, strict `(board_id, chip_id)` matching, `--replace`, and SHA-384 remount checks.
+  - Scoped macOS `remoted` handshake UUIDs, added `FIRST_REPLY_TIMEOUT`, HTTP/2 `PING` ACK, per-`(udid, host)` heartbeat singleflight with 15s `Marco` timeout, Pair-Setup TLV `TYPE_ERROR`, narrowed `tunnel serve` federation skip to connect/timeout errors, disconnect exit on `tunnel start`, and `ConnectedDevice` tunnel keepalive plus RSD feature checks in `DeviceInfoClient` / `ios info` / `ios mobilegestalt`.
+  - Added userspace IPv6 UDP forwarding and RFC 8200 checksummed outbound RTCP egress in `UserspaceTunDevice` / `TunnelHandle` / `MediaStreamSession`, allowing `ios viewer --hevc` and Universal HID to fall back to userspace tunnels without interrupting active display streams.
+  - Fixed viewer `--hevc` idle keepalive, upfront iOS 27 `displayservice` check, `/status` + offline overlay, Windows WinGet FFmpeg auto-discovery, iOS 17–26 CoreDevice-to-DTX screenshot fallback latching and fast-fail, Indigo close grace period and button hold durations, WebInspector trailing blank frame gating (real TLS only), 64 MiB CDP cap with `devtools://devtools` origin support, bounded WebInspector startup handshake retry for iOS 18+/27.x cooldown gates (`webinspector::handshake`), and top-level `await` Promise settlement via `Runtime.awaitPromise`.
+  - Fixed CoreDevice `AppService` nested iOS 27 `ProcessTermination` parsing (Swift enum signals, `exitContext`, `status.terminatingSignal`) with `raw` JSON output preservation and raised ZipConduit ZIP32 `MAX_ENTRIES` ceiling to `65534`.
   - Fixed Backup2 `Last Backup Date` / incremental `Info.plist` preservation / atomic write / `MB_ERROR_INVALID_BACKUP`, Restore `RESTORE_BOOT_ARGS` / `restored` error handling, CoreProfileSession `"ur"` serialization / `kdebug` header skipping / `Ctrl-C` stop, `callstacks-live` stdout flushing per sample, PCAP per-packet flush / `Ctrl-C`, and AFC/crashreport unreadable-child handling.
 
 ## [0.1.19] — 2026-12-02
@@ -465,7 +469,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform CLI binary (`ios`)
 - Protocol documentation for AFC, DTX, lockdown, OPACK, XPC
 
-[Unreleased]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.19...HEAD
+[Unreleased]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.20...HEAD
+[0.1.20]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.19...v0.1.20
 [0.1.19]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.18...v0.1.19
 [0.1.18]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.17...v0.1.18
 [0.1.17]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.16...v0.1.17

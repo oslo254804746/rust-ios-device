@@ -41,14 +41,14 @@ top of it.
 
 ```toml
 [dependencies]
-ios-core = "0.1.19"
+ios-core = "0.1.20"
 ```
 
 The crate ships **no default service features**. Pick the services you need,
 or use a grouped flag:
 
 ```toml
-ios-core = { version = "0.1.19", features = ["afc", "syslog"] }
+ios-core = { version = "0.1.20", features = ["afc", "syslog"] }
 ```
 
 | Group        | Includes                                                                                              |
