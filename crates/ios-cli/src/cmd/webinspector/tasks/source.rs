@@ -1,15 +1,19 @@
 //! Real device admission or an owned synthetic service source, selected in Rust.
 use std::{future::Future, pin::Pin};
 
-use ios_core::device::{ConnectedDevice, ServiceStream};
+use ios_core::{
+    device::{ConnectedDevice, ServiceStream},
+    webinspector::WebInspectorClient,
+};
 
-use super::{connect_webinspector_with_timeout, control::Budget, Result};
+use super::{connect_and_start_webinspector_with_timeout, control::Budget, Result};
 
 pub(super) type SourceFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 pub(super) struct Connection {
     pub(super) device: Option<ConnectedDevice>,
-    pub(super) stream: ServiceStream,
+    pub(super) client: WebInspectorClient<ServiceStream>,
+    pub(super) started: bool,
     pub(super) uses_rsd: bool,
 }
 
@@ -27,11 +31,12 @@ impl Source for DeviceSource {
 
     fn connect<'a>(&'a self, udid: &'a str, budget: Budget) -> SourceFuture<'a, Connection> {
         Box::pin(async move {
-            let (device, stream, uses_rsd) =
-                connect_webinspector_with_timeout(udid, budget.remaining()?).await?;
+            let (device, client, uses_rsd) =
+                connect_and_start_webinspector_with_timeout(udid, budget.remaining()?).await?;
             Ok(Connection {
                 device: Some(device),
-                stream,
+                client,
+                started: true,
                 uses_rsd,
             })
         })

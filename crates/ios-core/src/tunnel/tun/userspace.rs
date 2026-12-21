@@ -268,6 +268,59 @@ struct ConnState {
 
 // ── Main struct ────────────────────────────────────────────────────────────────
 
+#[derive(Clone)]
+struct UdpEgress {
+    client_ip: std::net::Ipv6Addr,
+    mtu: ValidatedMtu,
+    bank: Option<Arc<Semaphore>>,
+    state: Arc<std::sync::Mutex<UdpEgressState>>,
+}
+
+struct UdpEgressState {
+    closed: bool,
+    sender: Option<packet_link::PacketSender>,
+}
+
+impl UdpEgress {
+    fn new(client_ip: std::net::Ipv6Addr, mtu: ValidatedMtu, bank: Option<Arc<Semaphore>>) -> Self {
+        Self {
+            client_ip,
+            mtu,
+            bank,
+            state: Arc::new(std::sync::Mutex::new(UdpEgressState {
+                closed: false,
+                sender: None,
+            })),
+        }
+    }
+
+    fn install(&self, sender: packet_link::PacketSender) {
+        let rejected = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.closed {
+                Some(sender)
+            } else {
+                state.sender.replace(sender)
+            }
+        };
+        drop(rejected);
+    }
+
+    fn close(&self) {
+        let removed = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.closed = true;
+            state.sender.take()
+        };
+        drop(removed);
+    }
+
+    fn sender(&self) -> Option<packet_link::PacketSender> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        (!state.closed).then(|| state.sender.clone()).flatten()
+    }
+}
+
 /// Userspace TUN device using smoltcp + local TCP proxy.
 pub struct UserspaceTunDevice {
     pub local_port: u16,
@@ -279,6 +332,7 @@ pub struct UserspaceTunDevice {
     backend: BackendControl,
     private: Option<PrivateConnector>,
     phases: Option<PhaseOutcomes>,
+    udp_egress: Option<UdpEgress>,
 }
 
 impl UserspaceTunDevice {
@@ -417,6 +471,11 @@ impl UserspaceTunDevice {
         let client_ipv6: Ipv6Address = client_address.parse().map_err(|_| {
             TunnelError::Protocol(format!("invalid client IPv6 address: {client_address}"))
         })?;
+        let client_ipv6_std: std::net::Ipv6Addr = client_address.parse().map_err(|_| {
+            TunnelError::Protocol(format!("invalid client IPv6 address: {client_address}"))
+        })?;
+        let reserve_for_kernel = private_policy.is_some_and(|(_, kernel)| kernel);
+        let forward_udp = !reserve_for_kernel;
 
         // One packet port owns the backend ends; the original transport
         // reader/writer keep the other ends through the complete runtime.
@@ -424,7 +483,7 @@ impl UserspaceTunDevice {
             packet_link::PreparedPacketLink::prepare(mtu, payload_capacity, byte_bank.as_ref())?;
         let (conn_req_tx, conn_req_rx) = mpsc::with_bank::<ConnRequest>(32, byte_bank.as_ref())?;
         let outcomes = Ledger::with_metadata(byte_bank.as_ref())?;
-        let phases = if private_policy.is_some_and(|(_, kernel)| kernel) {
+        let phases = if reserve_for_kernel {
             let phases = PhaseOutcomes::new(byte_bank.as_ref())?;
             phases
                 .bind(&outcomes, Phase::Original)
@@ -466,8 +525,25 @@ impl UserspaceTunDevice {
             stop: stop.clone(),
         };
         let future_bank = byte_bank.clone();
-        let (reader_future, writer_future) =
-            packet_link.workers(ios_reader, ios_writer, byte_bank, storage.clone());
+        let udp_bank = byte_bank.clone();
+        let (reader_future, writer_future) = packet_link.workers_with_udp(
+            ios_reader,
+            ios_writer,
+            byte_bank,
+            storage.clone(),
+            forward_udp,
+        );
+        // Keep the cloned egress PacketSender inside the launch closure until
+        // activation succeeds so an uncalled/dropped launch refunds 100% of
+        // channel bytes without waiting for runtime Drop.
+        let (udp_egress, launch_udp, udp_sender) = if forward_udp {
+            let slot = UdpEgress::new(client_ipv6_std, mtu, udp_bank);
+            let launch_slot = slot.clone();
+            let sender = packets.outgoing.clone();
+            (Some(slot), Some(launch_slot), Some(sender))
+        } else {
+            (None, None, None)
+        };
 
         let smoltcp_storage = storage.clone();
         let smoltcp_control = backend.clone();
@@ -536,6 +612,9 @@ impl UserspaceTunDevice {
         let prepared = launch::PreparedLaunch::new(reader, writer, smoltcp, listener, guard);
         let launch = move || {
             prepared.run()?;
+            if let (Some(slot), Some(sender)) = (launch_udp, udp_sender) {
+                slot.install(sender);
+            }
             tracing::info!("userspace TUN started on 127.0.0.1:{local_port}");
             Ok(())
         };
@@ -550,6 +629,7 @@ impl UserspaceTunDevice {
                 backend,
                 private,
                 phases,
+                udp_egress,
             },
             launch,
         ))
@@ -691,9 +771,59 @@ impl UserspaceTunDevice {
             .unwrap_or_else(|| std::io::Error::other(crate::OperationCancelled::new()).into())
     }
 
+    fn close_udp_egress(&self) {
+        if let Some(udp) = &self.udp_egress {
+            udp.close();
+        }
+    }
+
+    pub(crate) async fn send_udp(
+        &self,
+        dst_ip: std::net::Ipv6Addr,
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Result<(), TunnelError> {
+        let Some(udp) = &self.udp_egress else {
+            return Err(TunnelError::Protocol(
+                "userspace UDP egress is unavailable on this tunnel".into(),
+            ));
+        };
+        if !self.is_alive() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "userspace tunnel is not active",
+            )
+            .into());
+        }
+        let Some(sender) = udp.sender() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "userspace UDP egress is closed",
+            )
+            .into());
+        };
+        let pkt = packet_link::build_ipv6_udp_packet(
+            udp.client_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+            payload,
+            udp.mtu,
+            udp.bank.as_ref(),
+        )?;
+        sender.send(pkt).await.map_err(|_| {
+            TunnelError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "userspace packet writer closed",
+            ))
+        })
+    }
+
     /// Join only the private producers; the same transport pair stays alive.
     /// The caller's existing absolute deadline covers this whole transition.
     pub(super) async fn quiesce_backend(&self) -> Result<PortLease, TunnelError> {
+        self.close_udp_egress();
         self.launch.finished().await;
         self.outcomes.work_result()?;
         if self.outcomes.is_runtime_stopped() {
@@ -746,6 +876,7 @@ impl UserspaceTunDevice {
     }
 
     pub(crate) fn request_stop(&self) {
+        self.close_udp_egress();
         if let Some(private) = &self.private {
             private.seal();
         }
@@ -796,6 +927,7 @@ impl UserspaceTunDevice {
     /// Called only after all original/native/undo joins have completed. The
     /// exact packet mailbox and reserved descriptors die outside their guards.
     pub(crate) fn release_original(&self) {
+        self.close_udp_egress();
         drop(self.backend.close_port());
         if let Some(private) = &self.private {
             private.close();
@@ -811,6 +943,7 @@ impl UserspaceTunDevice {
 
 impl Drop for UserspaceTunDevice {
     fn drop(&mut self) {
+        self.close_udp_egress();
         for handle in self.task_handles.iter() {
             handle.abort();
         }
@@ -2382,5 +2515,170 @@ mod tests {
         listener_task.abort();
         let _ = listener_task.await;
         assert_proxy_client_closed(&mut client).await;
+    }
+
+    #[tokio::test]
+    async fn userspace_metered_udp_forwards_inbound_and_sends_valid_ipv6_outbound() {
+        const TOTAL: usize = 32 * 1024 * 1024;
+        let bank = Arc::new(Semaphore::new(TOTAL));
+        let (stream, mut peer) = tokio::io::duplex(64 * 1024);
+        let client_ip: std::net::Ipv6Addr = "fd00::2".parse().unwrap();
+        let device_ip: std::net::Ipv6Addr = "fd00::1".parse().unwrap();
+        let mtu = ValidatedMtu::new(1280).unwrap();
+        let runtime = UserspaceTunDevice::start_validated_with_bank(
+            "fd00::2",
+            "fd00::1",
+            mtu,
+            stream,
+            Some(Arc::clone(&bank)),
+        )
+        .await
+        .unwrap();
+
+        // Bind two independent loopback receivers simulating paired HEVC video + AAC-ELD audio.
+        let video_rx = tokio::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let audio_rx = tokio::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let video_port = video_rx.local_addr().unwrap().port();
+        let audio_port = audio_rx.local_addr().unwrap().port();
+
+        // Inject inbound IPv6 UDP packets from simulated iOS device through metered reader.
+        let inbound_video = packet_link::build_ipv6_udp_packet(
+            device_ip,
+            client_ip,
+            50000,
+            video_port,
+            b"hevc-rtp-au",
+            mtu,
+            None,
+        )
+        .unwrap();
+        let inbound_audio = packet_link::build_ipv6_udp_packet(
+            device_ip,
+            client_ip,
+            50001,
+            audio_port,
+            b"aac-eld-au",
+            mtu,
+            None,
+        )
+        .unwrap();
+        peer.write_all(&inbound_video).await.unwrap();
+        peer.write_all(&inbound_audio).await.unwrap();
+
+        let mut video_buf = [0u8; 64];
+        let mut audio_buf = [0u8; 64];
+        let vn = tokio::time::timeout(Duration::from_secs(2), video_rx.recv(&mut video_buf))
+            .await
+            .expect("metered userspace tunnel must forward inbound video UDP")
+            .unwrap();
+        let an = tokio::time::timeout(Duration::from_secs(2), audio_rx.recv(&mut audio_buf))
+            .await
+            .expect("metered userspace tunnel must forward inbound audio UDP")
+            .unwrap();
+        assert_eq!(&video_buf[..vn], b"hevc-rtp-au");
+        assert_eq!(&audio_buf[..an], b"aac-eld-au");
+
+        // Send outbound RTCP datagrams (even and odd payload lengths) back to simulated iOS.
+        let out_video = b"rtcp-rr-video"; // odd length (13 bytes)
+        let out_audio = b"rtcp-rr-audio!"; // even length (14 bytes)
+        runtime
+            .send_udp(device_ip, video_port, 50000, out_video)
+            .await
+            .unwrap();
+        runtime
+            .send_udp(device_ip, audio_port, 50001, out_audio)
+            .await
+            .unwrap();
+
+        for (expected_src_port, expected_dst_port, expected_payload) in [
+            (video_port, 50000u16, out_video.as_slice()),
+            (audio_port, 50001u16, out_audio.as_slice()),
+        ] {
+            let mut hdr = [0u8; IPV6_HEADER_LEN];
+            tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut hdr))
+                .await
+                .expect("outbound RTCP IPv6 header")
+                .unwrap();
+            assert_eq!(hdr[0] >> 4, 6);
+            assert_eq!(
+                hdr[6], 17,
+                "only UDP should egress (no bogus ICMPv6 Port Unreachable from smoltcp)"
+            );
+            let payload_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+            let mut raw = vec![0u8; IPV6_HEADER_LEN + payload_len];
+            raw[..IPV6_HEADER_LEN].copy_from_slice(&hdr);
+            peer.read_exact(&mut raw[IPV6_HEADER_LEN..]).await.unwrap();
+
+            let ip6 = smoltcp::wire::Ipv6Packet::new_checked(&raw).unwrap();
+            assert_eq!(
+                ip6.src_addr(),
+                smoltcp::wire::Ipv6Address::from_bytes(&client_ip.octets())
+            );
+            assert_eq!(
+                ip6.dst_addr(),
+                smoltcp::wire::Ipv6Address::from_bytes(&device_ip.octets())
+            );
+            let udp = smoltcp::wire::UdpPacket::new_checked(ip6.payload()).unwrap();
+            assert_eq!(udp.src_port(), expected_src_port);
+            assert_eq!(udp.dst_port(), expected_dst_port);
+            assert_eq!(udp.payload(), expected_payload);
+            assert_ne!(udp.checksum(), 0);
+            assert!(
+                udp.verify_checksum(&ip6.src_addr().into(), &ip6.dst_addr().into()),
+                "RFC 8200 IPv6 UDP checksum must verify"
+            );
+        }
+
+        runtime.shutdown(Duration::from_secs(2)).await.unwrap();
+        assert!(runtime
+            .send_udp(device_ip, video_port, 50000, b"after-stop")
+            .await
+            .is_err());
+        drop(runtime);
+        assert_eq!(
+            bank.available_permits(),
+            TOTAL,
+            "metered userspace UDP must release all byte-bank permits on shutdown"
+        );
+    }
+
+    #[test]
+    fn ipv6_udp_packet_builder_maps_zero_checksum_to_ffff_and_validates_bounds() {
+        let src: std::net::Ipv6Addr = "fd00::2".parse().unwrap();
+        let dst: std::net::Ipv6Addr = "fd00::1".parse().unwrap();
+        let mtu = ValidatedMtu::new(1280).unwrap();
+
+        assert!(packet_link::build_ipv6_udp_packet(src, dst, 0, 5000, b"x", mtu, None).is_err());
+        assert!(packet_link::build_ipv6_udp_packet(src, dst, 5000, 0, b"x", mtu, None).is_err());
+        assert!(
+            packet_link::build_ipv6_udp_packet(src, dst, 5000, 5001, &[0u8; 1240], mtu, None)
+                .is_err()
+        );
+
+        // Construct a 2-byte payload that forces the 16-bit one's-complement sum
+        // to 0xFFFF so !(sum) == 0x0000, verifying RFC 8200 §8.1 maps it to 0xFFFF.
+        let probe =
+            packet_link::build_ipv6_udp_packet(src, dst, 5000, 5001, &[0x00, 0x00], mtu, None)
+                .unwrap();
+        let base_cksum = u16::from_be_bytes([probe[46], probe[47]]);
+        // Adding base_cksum to the payload drives the folded sum to 0xFFFF.
+        let pkt = packet_link::build_ipv6_udp_packet(
+            src,
+            dst,
+            5000,
+            5001,
+            &base_cksum.to_be_bytes(),
+            mtu,
+            None,
+        )
+        .unwrap();
+        let ip6 = smoltcp::wire::Ipv6Packet::new_checked(&pkt[..]).unwrap();
+        let udp = smoltcp::wire::UdpPacket::new_checked(ip6.payload()).unwrap();
+        assert_eq!(udp.checksum(), 0xFFFF);
+        assert!(udp.verify_checksum(&ip6.src_addr().into(), &ip6.dst_addr().into()));
     }
 }

@@ -161,12 +161,31 @@ impl PreparedPacketLink {
         ))
     }
 
+    #[cfg(test)]
     pub(super) fn workers<R, W>(
+        self,
+        reader: R,
+        writer: W,
+        byte_bank: Option<Arc<Semaphore>>,
+        storage: RuntimeStorage,
+    ) -> (
+        impl Future<Output = Result<(), TunnelError>> + Send + 'static,
+        impl Future<Output = Result<(), TunnelError>> + Send + 'static,
+    )
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        self.workers_with_udp(reader, writer, byte_bank, storage, false)
+    }
+
+    pub(super) fn workers_with_udp<R, W>(
         self,
         mut reader: R,
         mut writer: W,
         byte_bank: Option<Arc<Semaphore>>,
         storage: RuntimeStorage,
+        forward_udp: bool,
     ) -> (
         impl Future<Output = Result<(), TunnelError>> + Send + 'static,
         impl Future<Output = Result<(), TunnelError>> + Send + 'static,
@@ -189,7 +208,7 @@ impl PreparedPacketLink {
         let reader_future = async move {
             let result = tokio::select! {
                 biased;
-                result = read_ios_packets_owned(&mut reader, payload_capacity, incoming, header, byte_bank) => result,
+                result = read_ios_packets_owned_with_udp(&mut reader, payload_capacity, incoming, header, byte_bank, forward_udp) => result,
                 _ = reader_stop.changed() => Ok(()),
             };
             if let Err(original) = result {
@@ -215,12 +234,27 @@ impl PreparedPacketLink {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn read_ios_packets_owned<R>(
+    reader: &mut R,
+    payload_capacity: usize,
+    tx: mpsc::Sender<OwnedBuffer>,
+    hdr: OwnedBuffer,
+    byte_bank: Option<Arc<Semaphore>>,
+) -> Result<(), TunnelError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    read_ios_packets_owned_with_udp(reader, payload_capacity, tx, hdr, byte_bank, false).await
+}
+
+pub(super) async fn read_ios_packets_owned_with_udp<R>(
     reader: &mut R,
     payload_capacity: usize,
     tx: mpsc::Sender<OwnedBuffer>,
     mut hdr: OwnedBuffer,
     byte_bank: Option<Arc<Semaphore>>,
+    forward_udp: bool,
 ) -> Result<(), TunnelError>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -250,8 +284,12 @@ where
         let mut pkt = OwnedBuffer::zeroed(packet_len, byte_bank.as_ref())?;
         pkt[..IPV6_HEADER_LEN].copy_from_slice(&hdr);
         reader.read_exact(&mut pkt[IPV6_HEADER_LEN..]).await?;
-        if byte_bank.is_none() {
-            forward_userspace_udp(&pkt);
+        // Forward IPv6 UDP datagrams directly to the host loopback receiver on
+        // pure userspace tunnels without injecting them into smoltcp (which
+        // only owns TCP sockets and would otherwise reply with ICMPv6 Port
+        // Unreachable for every inbound RTP/RTCP datagram).
+        if forward_udp && forward_userspace_udp(&pkt) {
+            continue;
         }
         if tx.send(pkt).await.is_err() {
             break;
@@ -328,14 +366,14 @@ pub(super) fn egress_bytes() -> usize {
     mpsc::required_bytes::<WriteItem>(IOS_PACKET_CHANNEL_CAPACITY) + Barrier::body_bytes()
 }
 
-fn forward_userspace_udp(pkt: &[u8]) {
+fn forward_userspace_udp(pkt: &[u8]) -> bool {
     if pkt.len() < IPV6_HEADER_LEN + 8 || (pkt[0] >> 4) != 6 || pkt[6] != 17 {
-        return;
+        return false;
     }
     let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
     let udp_len = u16::from_be_bytes([pkt[44], pkt[45]]) as usize;
     if dst_port == 0 || udp_len < 8 || IPV6_HEADER_LEN + udp_len > pkt.len() {
-        return;
+        return true;
     }
     static UDP_FORWARDER: std::sync::OnceLock<Option<std::net::UdpSocket>> =
         std::sync::OnceLock::new();
@@ -344,10 +382,95 @@ fn forward_userspace_udp(pkt: &[u8]) {
         let _ = sock.set_nonblocking(true);
         Some(sock)
     }) else {
-        return;
+        return true;
     };
     let target = std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, dst_port, 0, 0);
     let _ = sock.send_to(&pkt[IPV6_HEADER_LEN + 8..IPV6_HEADER_LEN + udp_len], target);
+    true
+}
+
+/// Build an IPv6 UDP packet (with mandatory RFC 8200 §8.1 checksum) for
+/// host-to-device userspace datagrams such as RTCP Receiver Reports and PLI.
+pub(super) fn build_ipv6_udp_packet(
+    src_ip: std::net::Ipv6Addr,
+    dst_ip: std::net::Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+    mtu: ValidatedMtu,
+    bank: Option<&Arc<Semaphore>>,
+) -> Result<OwnedBuffer, TunnelError> {
+    if src_port == 0 || dst_port == 0 {
+        return Err(TunnelError::Protocol(
+            "userspace UDP ports must be non-zero".into(),
+        ));
+    }
+    let udp_len = 8usize
+        .checked_add(payload.len())
+        .ok_or_else(|| TunnelError::Protocol("userspace UDP length overflow".into()))?;
+    let udp_len_u16 = u16::try_from(udp_len).map_err(|_| {
+        TunnelError::Protocol(format!("userspace UDP payload exceeds u16: {udp_len}"))
+    })?;
+    let packet_len = IPV6_HEADER_LEN
+        .checked_add(udp_len)
+        .ok_or_else(|| TunnelError::Protocol("userspace IPv6 packet length overflow".into()))?;
+    if packet_len > mtu.as_usize() {
+        return Err(TunnelError::Protocol(format!(
+            "userspace UDP packet length {} exceeds negotiated MTU {}",
+            packet_len,
+            mtu.as_u16()
+        )));
+    }
+    let mut pkt = OwnedBuffer::zeroed(packet_len, bank)?;
+    let src_octets = src_ip.octets();
+    let dst_octets = dst_ip.octets();
+    // IPv6 header: Version=6, Traffic Class=0, Flow Label=0
+    pkt[0..4].copy_from_slice(&0x6000_0000u32.to_be_bytes());
+    pkt[4..6].copy_from_slice(&udp_len_u16.to_be_bytes());
+    pkt[6] = 17; // Next Header = UDP
+    pkt[7] = 64; // Hop Limit
+    pkt[8..24].copy_from_slice(&src_octets);
+    pkt[24..40].copy_from_slice(&dst_octets);
+    // UDP header
+    pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+    pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[44..46].copy_from_slice(&udp_len_u16.to_be_bytes());
+    pkt[46..48].copy_from_slice(&[0, 0]);
+    pkt[48..].copy_from_slice(payload);
+
+    let checksum = ipv6_udp_checksum(&src_octets, &dst_octets, &pkt[IPV6_HEADER_LEN..]);
+    pkt[46..48].copy_from_slice(&checksum.to_be_bytes());
+    Ok(pkt)
+}
+
+fn ipv6_udp_checksum(src: &[u8; 16], dst: &[u8; 16], udp_segment: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for chunk in src.chunks_exact(2) {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    for chunk in dst.chunks_exact(2) {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    // RFC 8200 §8.1 pseudo-header: 32-bit upper-layer packet length + Next Header (17).
+    let len = udp_segment.len() as u32;
+    sum += (len >> 16) + (len & 0xFFFF);
+    sum += 17u32;
+
+    let mut chunks = udp_segment.chunks_exact(2);
+    for chunk in &mut chunks {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    if let [last] = chunks.remainder() {
+        sum += u16::from_be_bytes([*last, 0]) as u32;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    match !(sum as u16) {
+        // RFC 8200 §8.1: a computed UDP checksum of zero MUST be transmitted as 0xFFFF.
+        0 => 0xFFFF,
+        value => value,
+    }
 }
 
 #[cfg(test)]

@@ -43,8 +43,8 @@ pub struct ViewerCmd {
     /// Enable bounded bidirectional text clipboard sharing.
     #[arg(long)]
     pub share_clipboard: bool,
-    /// Experimental Display/RTP HEVC via FFmpeg; requires a kernel tunnel. Default: PNG screenshots.
-    #[arg(long)]
+    /// Experimental Display/RTP HEVC via FFmpeg (kernel or userspace tunnel). Default: PNG screenshots.
+    #[arg(long, global = true)]
     pub hevc: bool,
     /// Pin capture and touch binding to a specific CoreDevice displayId (defaults to the active panel).
     #[arg(long, global = true)]
@@ -149,9 +149,16 @@ fn owner_principal(
         .map_err(|_| anyhow!("viewer Connect device/port scope rejected"))?;
     Ok(principal)
 }
+#[derive(Clone, Copy)]
+struct DeviceWorkerOptions {
+    share_clipboard: bool,
+    hevc: bool,
+    tun_mode: Option<ios_core::TunMode>,
+}
+
 async fn spawn_device_worker(
     udid: String,
-    share_clipboard: bool,
+    options: DeviceWorkerOptions,
     requests: mpsc::Receiver<DeviceRequest>,
     frames: watch::Receiver<Option<media::DecodedFrame>>,
     display_target: watch::Receiver<media::DisplayTarget>,
@@ -168,7 +175,7 @@ async fn spawn_device_worker(
             let result = handle.block_on(async move {
                 let worker = Box::pin(device_worker(
                     udid,
-                    share_clipboard,
+                    options,
                     requests,
                     frames,
                     display_target,
@@ -192,15 +199,17 @@ async fn spawn_device_worker(
 
 async fn device_worker(
     udid: String,
-    share_clipboard: bool,
+    options: DeviceWorkerOptions,
     mut requests: mpsc::Receiver<DeviceRequest>,
     mut frames: watch::Receiver<Option<media::DecodedFrame>>,
     display_target: watch::Receiver<media::DisplayTarget>,
     mut stop: watch::Receiver<bool>,
     native: crate::cmd::tunnel::NativeScope,
 ) -> Result<()> {
-    let mut device =
-        DeviceInput::new(udid.clone(), share_clipboard, native).with_display_target(display_target);
+    let mut device = DeviceInput::new(udid.clone(), options.share_clipboard, native)
+        .with_display_target(display_target)
+        .with_hevc_stream(options.hevc)
+        .with_tun_mode(options.tun_mode);
     let operation = async {
         loop {
             let request = tokio::select! {
@@ -255,59 +264,122 @@ async fn join_owned(task: &mut JoinHandle<Result<()>>) -> Result<()> {
         }
     }
 }
-async fn preflight_hevc_display(udid: &str) -> Result<()> {
+pub(super) fn should_fallback_to_userspace(error: &anyhow::Error) -> bool {
+    !matches!(
+        crate::output::operation_error_class(error.as_ref()),
+        ios_core::ErrorClass::DeviceNotFound
+            | ios_core::ErrorClass::Cancelled
+            | ios_core::ErrorClass::InvalidInput
+            | ios_core::ErrorClass::ResourceLimit
+    )
+}
+
+pub(super) async fn connect_display_tunnel(
+    native: &crate::cmd::tunnel::NativeScope,
+    udid: &str,
+    preferred_mode: Option<ios_core::TunMode>,
+    timeout: Duration,
+) -> Result<(crate::cmd::tunnel::NativeConnection, ios_core::TunMode)> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    if preferred_mode == Some(ios_core::TunMode::Userspace) {
+        let device =
+            tokio::time::timeout_at(deadline, native.connect(udid, ios_core::TunMode::Userspace))
+                .await
+                .context("Display userspace tunnel connection deadline")??;
+        return Ok((device, ios_core::TunMode::Userspace));
+    }
+    match tokio::time::timeout_at(deadline, native.connect(udid, ios_core::TunMode::Kernel)).await {
+        Ok(Ok(device)) => Ok((device, ios_core::TunMode::Kernel)),
+        Ok(Err(kernel_err)) if should_fallback_to_userspace(&kernel_err) => {
+            tracing::debug!(
+                error_class = %crate::output::operation_error_class(kernel_err.as_ref()),
+                "kernel tunnel unavailable for display stream; falling back to userspace tunnel"
+            );
+            if let Err(cleanup) = native.collect(CLEANUP_TIMEOUT).await {
+                return finish(Err(kernel_err), Err(cleanup));
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(kernel_err)
+                    .context("Display tunnel connection deadline before userspace fallback");
+            }
+            let device = tokio::time::timeout(
+                remaining,
+                native.connect(udid, ios_core::TunMode::Userspace),
+            )
+            .await
+            .context("Display userspace tunnel fallback deadline")?
+            .with_context(|| {
+                format!(
+                    "failed to establish display tunnel over kernel ({}) or userspace",
+                    crate::output::operation_error_class(kernel_err.as_ref())
+                )
+            })?;
+            Ok((device, ios_core::TunMode::Userspace))
+        }
+        Ok(Err(kernel_err)) => Err(kernel_err),
+        Err(elapsed) => {
+            Err(anyhow::Error::new(elapsed).context("Display tunnel connection deadline"))
+        }
+    }
+}
+
+pub(super) async fn verify_display_service_available(
+    device: &ios_core::ConnectedDevice,
+) -> Result<()> {
+    if let Some(rsd) = device.rsd() {
+        if !rsd.services.contains_key(ios_core::display::SERVICE_NAME) {
+            anyhow::bail!(
+                "RSD service {} is unavailable on this device",
+                ios_core::display::SERVICE_NAME
+            );
+        }
+        return Ok(());
+    }
+    if let Some(catalogue) = device.current_rsd_catalogue() {
+        if catalogue
+            .service_port(ios_core::display::SERVICE_NAME)
+            .is_none()
+        {
+            anyhow::bail!(
+                "RSD service {} is unavailable on this device",
+                ios_core::display::SERVICE_NAME
+            );
+        }
+        return Ok(());
+    }
+    let (_xpc, metadata) = tokio::time::timeout(
+        OPERATION_TIMEOUT,
+        device.connect_xpc_service_with_metadata(ios_core::display::SERVICE_NAME),
+    )
+    .await
+    .context("HEVC displayservice preflight deadline")?
+    .with_context(|| {
+        format!(
+            "RSD service {} is unavailable on this device",
+            ios_core::display::SERVICE_NAME
+        )
+    })?;
+    if metadata.resolved_service_name.ends_with(".shim.remote") {
+        anyhow::bail!(
+            "RSD service {} resolved to shim {}; RemoteXPC display streaming is unsupported",
+            ios_core::display::SERVICE_NAME,
+            metadata.resolved_service_name
+        );
+    }
+    Ok(())
+}
+
+async fn preflight_hevc_display(udid: &str) -> Result<ios_core::TunMode> {
     let version = crate::cmd::connect::probe_product_version(udid).await?;
     ios_core::display::ensure_display_stream_supported_version(&version.to_string())?;
     let native = crate::cmd::tunnel::NativeScope::new()?;
     let check = async {
-        let device = tokio::time::timeout(
-            OPERATION_TIMEOUT,
-            native.connect(udid, ios_core::TunMode::Kernel),
-        )
-        .await
-        .context("HEVC display preflight connection deadline")?
-        .context("HEVC viewer requires a kernel tunnel")?;
-        if let Some(rsd) = device.rsd() {
-            if !rsd.services.contains_key(ios_core::display::SERVICE_NAME) {
-                anyhow::bail!(
-                    "RSD service {} is unavailable on this device",
-                    ios_core::display::SERVICE_NAME
-                );
-            }
-            return Ok(());
-        }
-        if let Some(catalogue) = device.current_rsd_catalogue() {
-            if catalogue
-                .service_port(ios_core::display::SERVICE_NAME)
-                .is_none()
-            {
-                anyhow::bail!(
-                    "RSD service {} is unavailable on this device",
-                    ios_core::display::SERVICE_NAME
-                );
-            }
-            return Ok(());
-        }
-        let (_xpc, metadata) = tokio::time::timeout(
-            OPERATION_TIMEOUT,
-            device.connect_xpc_service_with_metadata(ios_core::display::SERVICE_NAME),
-        )
-        .await
-        .context("HEVC displayservice preflight deadline")?
-        .with_context(|| {
-            format!(
-                "RSD service {} is unavailable on this device",
-                ios_core::display::SERVICE_NAME
-            )
-        })?;
-        if metadata.resolved_service_name.ends_with(".shim.remote") {
-            anyhow::bail!(
-                "RSD service {} resolved to shim {}; RemoteXPC display streaming is unsupported",
-                ios_core::display::SERVICE_NAME,
-                metadata.resolved_service_name
-            );
-        }
-        Ok(())
+        let (device, tun_mode) = connect_display_tunnel(&native, udid, None, OPERATION_TIMEOUT)
+            .await
+            .context("HEVC display preflight connection failed")?;
+        verify_display_service_available(&device).await?;
+        Ok(tun_mode)
     }
     .await;
     finish(
@@ -329,11 +401,14 @@ async fn run_web_server(
     reconnect_attempts: u32,
     reconnect_delay: Duration,
 ) -> Result<()> {
-    if hevc {
-        preflight_hevc_display(&udid).await?;
-    } else if audio {
-        tracing::warn!("viewer --audio requires --hevc; continuing with screenshots only");
-    }
+    let hevc_tun_mode = if hevc {
+        Some(preflight_hevc_display(&udid).await?)
+    } else {
+        if audio {
+            tracing::warn!("viewer --audio requires --hevc; continuing with screenshots only");
+        }
+        None
+    };
     let listener = TcpListener::bind((loopback_address(host)?, port)).await?;
     let bound = listener.local_addr()?;
     let state = WebViewerState::new(access, udid.clone(), bound.port(), share_clipboard);
@@ -358,7 +433,11 @@ async fn run_web_server(
     *state.backend.write().await = Some(requests);
     let mut device = tokio::spawn(spawn_device_worker(
         udid.clone(),
-        share_clipboard,
+        DeviceWorkerOptions {
+            share_clipboard,
+            hevc,
+            tun_mode: hevc_tun_mode,
+        },
         receiver,
         frame_rx.clone(),
         display_target_rx,
@@ -377,6 +456,7 @@ async fn run_web_server(
             display_id,
             display_target: Some(display_target_tx),
             audio_tx,
+            tun_mode: hevc_tun_mode,
         },
     ));
     let state_frames = state.clone();
@@ -532,9 +612,11 @@ async fn run_vnc_server(
             "RFB password must contain 1..8 bytes; the protocol truncates longer passwords"
         );
     }
-    if hevc {
-        preflight_hevc_display(&udid).await?;
-    }
+    let hevc_tun_mode = if hevc {
+        Some(preflight_hevc_display(&udid).await?)
+    } else {
+        None
+    };
     let listener = TcpListener::bind((loopback_address(host)?, port)).await?;
     let bound = listener.local_addr()?;
     let principal = owner_principal(&access, token.as_deref(), &udid, bound.port())?;
@@ -549,7 +631,11 @@ async fn run_vnc_server(
     let state = VncServerState::new(0, 0, password, principal.clone(), share_clipboard, requests);
     let mut device = tokio::spawn(spawn_device_worker(
         udid.clone(),
-        share_clipboard,
+        DeviceWorkerOptions {
+            share_clipboard,
+            hevc,
+            tun_mode: hevc_tun_mode,
+        },
         receiver,
         frame_rx.clone(),
         display_target_rx,
@@ -568,6 +654,7 @@ async fn run_vnc_server(
             display_id,
             display_target: Some(display_target_tx),
             audio_tx: None,
+            tun_mode: hevc_tun_mode,
         },
     ));
     let mut sessions = JoinSet::new();

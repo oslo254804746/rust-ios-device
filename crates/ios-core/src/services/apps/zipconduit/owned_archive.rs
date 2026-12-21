@@ -9,7 +9,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 const CHUNK: usize = 64 * 1024;
 const MAX_ARCHIVE: u64 = u32::MAX as u64;
-const MAX_ENTRIES: usize = 16_384;
+/// ZIP32 non-ZIP64 entry ceiling (`u16::MAX` / `0xFFFF` is the ZIP64 sentinel).
+const MAX_ENTRIES: usize = u16::MAX as usize - 1;
 const MAX_DIRECTORY: u64 = 16 * 1024 * 1024;
 const MAX_OPEN_READ: u64 = 32 * 1024 * 1024;
 const MAX_ENTRY: u64 = 1024 * 1024 * 1024;
@@ -530,5 +531,126 @@ mod tests {
         drop(archive);
         drop(file);
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn synthetic_zip32_entries(count: usize, file_count: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(count * 84 + 22);
+        let mut cd = Vec::with_capacity(count * 54);
+        for i in 0..count {
+            let is_file = i < file_count;
+            let name = if is_file {
+                format!("f/{i:05}")
+            } else {
+                format!("d/{i:05}/")
+            };
+            let name_bytes = name.as_bytes();
+            let payload: &[u8] = if is_file { b"ok" } else { b"" };
+            let crc = crc32fast::hash(payload);
+            let local_offset = out.len() as u32;
+
+            // Local file header (30 bytes + name + payload)
+            out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method = Stored
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0x21u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(payload);
+
+            // Central directory header (46 bytes + name)
+            cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+            cd.extend_from_slice(&0u16.to_le_bytes()); // method = Stored
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            cd.extend_from_slice(&0x21u16.to_le_bytes()); // mod date
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk number
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+
+        // End of central directory (22 bytes)
+        let eocd_count = count.min(u16::MAX as usize) as u16;
+        out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk
+        out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+        out.extend_from_slice(&eocd_count.to_le_bytes());
+        out.extend_from_slice(&eocd_count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out
+    }
+
+    #[tokio::test]
+    async fn admits_large_zip32_archive_over_16384_entries() {
+        let bytes = synthetic_zip32_entries(25_000, 10);
+        let path = std::env::temp_dir().join(format!("zip-25k-{}.ipa", uuid::Uuid::new_v4()));
+        std::fs::write(&path, &bytes).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let prepared = PreparedArchive::open(&path, deadline).await.unwrap();
+        assert_eq!(prepared.record_count(), 25_002);
+        assert_eq!(prepared.total_size(), 20);
+        drop(prepared);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn admits_exact_zip32_ceiling_and_rejects_zip64_sentinel() {
+        let bytes = synthetic_zip32_entries(MAX_ENTRIES, 0);
+        assert_eq!(MAX_ENTRIES, 65_534);
+        let path = std::env::temp_dir().join(format!("zip-65534-{}.ipa", uuid::Uuid::new_v4()));
+        std::fs::write(&path, &bytes).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut file = GuardedFile {
+            file: std::fs::File::open(&path).unwrap(),
+            deadline,
+        };
+        let (snapshot, originals, _) = snapshot_directory(&mut file, bytes.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(originals.len(), MAX_ENTRIES);
+        let archive = zip::ZipArchive::new(snapshot).unwrap();
+        assert_eq!(archive.len(), MAX_ENTRIES);
+        drop(archive);
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
+
+        // Mutate EOCD entry count to the ZIP64 sentinel (65,535 / 0xFFFF).
+        let mut zip64_bytes = super::super::extraction_contract_tests::stored_zip();
+        let eocd = zip64_bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .unwrap();
+        zip64_bytes[eocd + 8..eocd + 10].copy_from_slice(&u16::MAX.to_le_bytes());
+        zip64_bytes[eocd + 10..eocd + 12].copy_from_slice(&u16::MAX.to_le_bytes());
+        let zip64_path =
+            std::env::temp_dir().join(format!("zip-65535-{}.ipa", uuid::Uuid::new_v4()));
+        std::fs::write(&zip64_path, &zip64_bytes).unwrap();
+        let err = PreparedArchive::open(&zip64_path, deadline)
+            .await
+            .err()
+            .expect("ZIP64 sentinel entry count must be rejected");
+        assert_eq!(crate::classify_error(&err), crate::ErrorClass::InvalidInput);
+        assert!(err.to_string().contains("ZIP64"));
+        std::fs::remove_file(zip64_path).unwrap();
     }
 }

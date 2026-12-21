@@ -89,6 +89,52 @@ enum ParenKind {
     Other,
 }
 
+/// Result of rewriting console input for JavaScriptCore evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewrittenConsoleExpression {
+    /// Rewritten JavaScript source ready for `Runtime.evaluate`.
+    pub expression: String,
+    /// Whether `expression` evaluates to a wrapper Promise that must be
+    /// settled via `Runtime.awaitPromise`.
+    pub awaited: bool,
+}
+
+/// Rewrite console input for JavaScriptCore evaluation, reporting whether
+/// top-level `await` was wrapped into an async IIFE whose returned Promise
+/// must be settled via `Runtime.awaitPromise`.
+pub fn rewrite_console_input(input: &str) -> RewrittenConsoleExpression {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return RewrittenConsoleExpression {
+            expression: input.to_string(),
+            awaited: false,
+        };
+    }
+    if is_object_literal_candidate(trimmed) {
+        let wrapped = format!("({trimmed})");
+        if has_top_level_await(&wrapped) {
+            return RewrittenConsoleExpression {
+                expression: wrap_top_level_await(&wrapped),
+                awaited: true,
+            };
+        }
+        return RewrittenConsoleExpression {
+            expression: wrapped,
+            awaited: false,
+        };
+    }
+    if has_top_level_await(trimmed) {
+        return RewrittenConsoleExpression {
+            expression: wrap_top_level_await(trimmed),
+            awaited: true,
+        };
+    }
+    RewrittenConsoleExpression {
+        expression: rewrite_lexical_declarations(input),
+        awaited: false,
+    }
+}
+
 /// Rewrite console input for JavaScriptCore evaluation:
 /// 1. Wrap bare object literal candidates (`{a: 1}`) as `({a: 1})`.
 /// 2. Wrap top-level `await` into `(async () => { ... return (<last_expr>); })()`,
@@ -101,17 +147,7 @@ enum ParenKind {
 /// [`declaration_probe_expression`] + [`declaration_statements`] so names like
 /// `let name = "x"` stay lexical rather than writing `window.name`.
 pub fn rewrite_console_expression(input: &str) -> String {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return input.to_string();
-    }
-    if is_object_literal_candidate(trimmed) {
-        return format!("({trimmed})");
-    }
-    if has_top_level_await(trimmed) {
-        return wrap_top_level_await(trimmed);
-    }
-    rewrite_lexical_declarations(input)
+    rewrite_console_input(input).expression
 }
 
 /// Return `true` when `input` looks like a bare JavaScript object literal
@@ -1461,6 +1497,34 @@ mod tests {
 
         let nested_fn = rewrite_console_expression("async function f() { return await g(); }");
         assert_eq!(nested_fn, "async function f() { return await g(); }");
+
+        let awaited = rewrite_console_input("await Promise.resolve(\"ok-27.3\")");
+        assert!(awaited.awaited);
+        assert!(awaited.expression.contains("(async () => {"));
+        assert!(awaited
+            .expression
+            .contains("return (\nawait Promise.resolve(\"ok-27.3\")\n)"));
+
+        let awaited_obj = rewrite_console_input("{a: await Promise.resolve(1)}");
+        assert!(awaited_obj.awaited);
+        assert!(awaited_obj
+            .expression
+            .contains("({a: await Promise.resolve(1)})"));
+
+        let plain_obj = rewrite_console_input("{a: 1}");
+        assert!(!plain_obj.awaited);
+        assert_eq!(plain_obj.expression, "({a: 1})");
+
+        let sync_expr = rewrite_console_input("1 + 2");
+        assert!(!sync_expr.awaited);
+        assert_eq!(sync_expr.expression, "1 + 2");
+
+        let nested_input = rewrite_console_input("async function f() { return await g(); }");
+        assert!(!nested_input.awaited);
+        assert_eq!(
+            nested_input.expression,
+            "async function f() { return await g(); }"
+        );
     }
 
     #[test]

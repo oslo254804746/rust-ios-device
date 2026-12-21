@@ -1419,3 +1419,319 @@ fn review_regression_clipboard_echo_uses_pixels_across_rfb_reencoding() {
         ClipboardSource::Host
     ));
 }
+
+#[test]
+fn viewer_hevc_cli_parses_global_flags_and_help_allows_userspace_tunnel() {
+    use clap::{CommandFactory, Parser};
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        viewer: super::ViewerCmd,
+    }
+
+    let mut help = Vec::new();
+    TestCli::command().write_long_help(&mut help).unwrap();
+    let help = String::from_utf8(help).unwrap();
+    assert!(
+        !help.contains("requires a kernel tunnel"),
+        "stale kernel-only help text remained in --hevc documentation: {help}"
+    );
+    assert!(
+        help.contains("userspace"),
+        "help should mention userspace tunnel: {help}"
+    );
+
+    for argv in [
+        &["viewer", "--hevc", "web"][..],
+        &["viewer", "web", "--hevc"][..],
+        &["viewer", "--hevc", "--audio", "web"][..],
+        &["viewer", "web", "--hevc", "--audio"][..],
+    ] {
+        let parsed = TestCli::try_parse_from(argv)
+            .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        assert!(parsed.viewer.hevc, "expected hevc=true for {argv:?}");
+        assert_eq!(
+            parsed.viewer.audio,
+            argv.contains(&"--audio"),
+            "unexpected audio flag for {argv:?}"
+        );
+        assert!(matches!(parsed.viewer.sub, Some(super::ViewerSub::Web)));
+    }
+
+    for argv in [
+        &["viewer", "--hevc", "vnc"][..],
+        &["viewer", "vnc", "--hevc"][..],
+    ] {
+        let parsed = TestCli::try_parse_from(argv)
+            .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        assert!(parsed.viewer.hevc, "expected hevc=true for {argv:?}");
+        assert!(matches!(parsed.viewer.sub, Some(super::ViewerSub::Vnc)));
+    }
+}
+
+#[test]
+fn hevc_tunnel_fallback_policy_matches_error_classes() {
+    let tunnel_err = anyhow::Error::new(ios_core::CoreError::Tunnel(
+        ios_core::TunnelError::TunDevice("wintun requires administrator privileges".into()),
+    ));
+    assert!(super::should_fallback_to_userspace(&tunnel_err));
+
+    let perm_err = anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "access denied creating kernel TUN",
+    ));
+    assert!(super::should_fallback_to_userspace(&perm_err));
+
+    let unsupported_err = anyhow::Error::new(ios_core::CoreError::Unsupported(
+        "kernel TUN support requires ios-core feature 'tunnel-kernel'".into(),
+    ));
+    assert!(super::should_fallback_to_userspace(&unsupported_err));
+
+    let not_found = anyhow::Error::new(ios_core::CoreError::DeviceNotFound("missing".into()));
+    assert!(!super::should_fallback_to_userspace(&not_found));
+
+    let cancelled = anyhow::Error::new(ios_core::OperationCancelled::new());
+    assert!(!super::should_fallback_to_userspace(&cancelled));
+
+    let invalid = crate::output::input_decision("bad input");
+    assert!(!super::should_fallback_to_userspace(&invalid));
+
+    let resource = crate::output::resource_decision("capacity exhausted");
+    assert!(!super::should_fallback_to_userspace(&resource));
+}
+
+fn rsd_h2_frame(kind: u8, flag: u8, stream: u32, body: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(9 + body.len());
+    output.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    output.extend_from_slice(&[kind, flag]);
+    output.extend_from_slice(&stream.to_be_bytes());
+    output.extend_from_slice(body);
+    output
+}
+
+async fn read_rsd_h2_frame(stream: &mut TcpStream) -> Option<(u8, u8, u32, Vec<u8>)> {
+    let mut header = [0u8; 9];
+    stream.read_exact(&mut header).await.ok()?;
+    let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+    if len > 1024 * 1024 {
+        return None;
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).await.ok()?;
+    Some((
+        header[3],
+        header[4],
+        u32::from_be_bytes(header[5..9].try_into().unwrap()),
+        body,
+    ))
+}
+
+async fn spawn_mock_rsd_listener(
+    udid: &str,
+    include_display_service: bool,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let udid = udid.to_owned();
+    let task = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut preface = [0u8; 24];
+        if stream.read_exact(&mut preface).await.is_err() {
+            return;
+        }
+        // Client initial SETTINGS (4) and WINDOW_UPDATE (8).
+        if read_rsd_h2_frame(&mut stream).await.is_none()
+            || read_rsd_h2_frame(&mut stream).await.is_none()
+        {
+            return;
+        }
+        // Empty server SETTINGS frame on stream 0.
+        if stream.write_all(&rsd_h2_frame(4, 0, 0, &[])).await.is_err() {
+            return;
+        }
+        // RemoteXPC active bootstrap (5 frames), SETTINGS ACK, and host Handshake.
+        for _ in 0..7 {
+            if read_rsd_h2_frame(&mut stream).await.is_none() {
+                return;
+            }
+        }
+        let mut services = indexmap::IndexMap::new();
+        if include_display_service {
+            let mut desc = indexmap::IndexMap::new();
+            desc.insert("Port".into(), ios_core::XpcValue::Uint64(50000));
+            services.insert(
+                ios_core::display::SERVICE_NAME.into(),
+                ios_core::XpcValue::Dictionary(desc),
+            );
+        }
+        let mut props = indexmap::IndexMap::new();
+        props.insert("UniqueDeviceID".into(), ios_core::XpcValue::String(udid));
+        let mut body = indexmap::IndexMap::new();
+        body.insert(
+            "MessageType".into(),
+            ios_core::XpcValue::String("Handshake".into()),
+        );
+        body.insert("Properties".into(), ios_core::XpcValue::Dictionary(props));
+        body.insert("Services".into(), ios_core::XpcValue::Dictionary(services));
+        let payload = ios_core::encode_xpc_message(&ios_core::XpcMessage {
+            flags: ios_core::xpc_message_flags::ALWAYS_SET | ios_core::xpc_message_flags::DATA,
+            msg_id: 0,
+            body: Some(ios_core::XpcValue::Dictionary(body)),
+        })
+        .unwrap();
+        let _ = stream.write_all(&rsd_h2_frame(0, 0, 1, &payload)).await;
+        let _ = stream.flush().await;
+        let mut drain = [0u8; 64];
+        while let Ok(n) = stream.read(&mut drain).await {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    (port, task)
+}
+
+#[tokio::test]
+async fn preflight_verify_display_service_supports_userspace_tunnel_and_cleans_up_scope() {
+    let udid = "viewer-hevc-userspace-preflight";
+
+    // 1. Device advertising displayservice over a userspace NativeScope passes preflight
+    //    and forwards paired video + audio UDP + outbound RTCP through the same tunnel.
+    let (rsd_port, rsd_task) = spawn_mock_rsd_listener(udid, true).await;
+    let tunnel_listener = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let tunnel_port = tunnel_listener.local_addr().unwrap().port();
+    let peer_accept = tokio::spawn(async move { tunnel_listener.accept().await.unwrap().0 });
+
+    let native = crate::cmd::tunnel::NativeScope::new().unwrap();
+    let device = native
+        .connect_loopback_fixture(udid, rsd_port, tunnel_port)
+        .await
+        .unwrap();
+    let mut tunnel_peer = peer_accept.await.unwrap();
+
+    super::verify_display_service_available(&device)
+        .await
+        .expect("userspace RSD advertising displayservice must pass preflight");
+
+    let tunnel_handle = device
+        .tunnel_handle()
+        .expect("loopback fixture attaches a userspace tunnel handle")
+        .clone();
+    // Verify paired video + audio receivers can bind distinct [::1] ports and
+    // exchange inbound RTP + outbound RTCP over the NativeScope userspace tunnel.
+    let video_rx = tokio::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let audio_rx = tokio::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let video_port = video_rx.local_addr().unwrap().port();
+    let audio_port = audio_rx.local_addr().unwrap().port();
+    assert_ne!(video_port, audio_port);
+
+    let send_inbound = |dst_port: u16, payload: &[u8]| {
+        let udp_len = (8 + payload.len()) as u16;
+        let mut pkt = vec![0u8; 40 + usize::from(udp_len)];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&udp_len.to_be_bytes());
+        pkt[6] = 17;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&"fd00::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        pkt[24..40].copy_from_slice(&"fd00::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        pkt[40..42].copy_from_slice(&51000u16.to_be_bytes());
+        pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+        pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
+        pkt[48..].copy_from_slice(payload);
+        pkt
+    };
+    tunnel_peer
+        .write_all(&send_inbound(video_port, b"video-hevc-rtp"))
+        .await
+        .unwrap();
+    tunnel_peer
+        .write_all(&send_inbound(audio_port, b"audio-aac-eld-rtp"))
+        .await
+        .unwrap();
+
+    let mut vbuf = [0u8; 64];
+    let mut abuf = [0u8; 64];
+    let vn = tokio::time::timeout(Duration::from_secs(2), video_rx.recv(&mut vbuf))
+        .await
+        .expect("video UDP forwarded")
+        .unwrap();
+    let an = tokio::time::timeout(Duration::from_secs(2), audio_rx.recv(&mut abuf))
+        .await
+        .expect("audio UDP forwarded")
+        .unwrap();
+    assert_eq!(&vbuf[..vn], b"video-hevc-rtp");
+    assert_eq!(&abuf[..an], b"audio-aac-eld-rtp");
+
+    let pli = ios_core::display::build_rtcp_pli(0x1111_2222, 0x3333_4444);
+    assert!(tunnel_handle
+        .send_userspace_udp("fd00::1".parse().unwrap(), video_port, 51000, &pli)
+        .await
+        .unwrap());
+    let mut hdr = [0u8; 40];
+    tokio::time::timeout(Duration::from_secs(2), tunnel_peer.read_exact(&mut hdr))
+        .await
+        .expect("outbound RTCP PLI header")
+        .unwrap();
+    assert_eq!(hdr[6], 17);
+    let plen = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+    let mut body = vec![0u8; plen];
+    tunnel_peer.read_exact(&mut body).await.unwrap();
+    assert_eq!(u16::from_be_bytes([body[0], body[1]]), video_port);
+    assert_eq!(u16::from_be_bytes([body[2], body[3]]), 51000);
+    assert_ne!(u16::from_be_bytes([body[6], body[7]]), 0);
+    assert_eq!(&body[8..], &pli[..]);
+
+    // Verify DeviceInput configures cleanly for HEVC userspace mode without
+    // claiming a duplicate media stream on close.
+    let mut input = super::device::DeviceInput::new(udid.to_owned(), false, native.clone())
+        .with_hevc_stream(true)
+        .with_tun_mode(Some(ios_core::TunMode::Userspace));
+    input.close().await.unwrap();
+
+    drop((tunnel_handle, device));
+    native
+        .close(Duration::from_secs(3))
+        .await
+        .expect("userspace NativeScope must close cleanly");
+    assert_eq!(native.occupied_owners(), 0);
+    rsd_task.abort();
+    let _ = rsd_task.await;
+
+    // 2. Device missing displayservice in RSD is rejected cleanly during preflight.
+    let (rsd_port_missing, rsd_task_missing) = spawn_mock_rsd_listener(udid, false).await;
+    let tunnel_listener2 = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let tunnel_port2 = tunnel_listener2.local_addr().unwrap().port();
+    let peer_accept2 = tokio::spawn(async move { tunnel_listener2.accept().await.unwrap().0 });
+    let native2 = crate::cmd::tunnel::NativeScope::new().unwrap();
+    let device2 = native2
+        .connect_loopback_fixture(udid, rsd_port_missing, tunnel_port2)
+        .await
+        .unwrap();
+    let _peer2 = peer_accept2.await.unwrap();
+
+    let err = super::verify_display_service_available(&device2)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(ios_core::display::SERVICE_NAME),
+        "unexpected preflight error: {err}"
+    );
+    drop(device2);
+    native2.close(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(native2.occupied_owners(), 0);
+    rsd_task_missing.abort();
+    let _ = rsd_task_missing.await;
+}

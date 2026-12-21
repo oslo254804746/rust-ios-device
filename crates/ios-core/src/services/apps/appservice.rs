@@ -155,7 +155,7 @@ pub struct AppIcon {
 }
 
 /// Process termination event returned by CoreDevice monitoring.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ProcessTermination {
     /// Terminated process identifier.
     pub pid: Option<u64>,
@@ -165,6 +165,10 @@ pub struct ProcessTermination {
     pub signal: Option<i64>,
     /// Human-readable reason when CoreDevice provides one.
     pub reason: Option<String>,
+    /// Raw CoreDevice output payload, preserved when present so callers never
+    /// lose device keys on newer or nested iOS responses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<serde_json::Value>,
 }
 
 pub use crate::services::coredevice::CoreDeviceEnvelopeMode;
@@ -923,6 +927,20 @@ fn parse_app_icons(response: &XpcMessage) -> Result<Vec<AppIcon>, AppServiceErro
     Ok(items.iter().filter_map(parse_app_icon).collect())
 }
 
+const TERMINATION_NESTED_KEYS: &[&str] = &[
+    "termination",
+    "terminationCondition",
+    "terminationStatus",
+    "exitContext",
+    "processToken",
+    "process",
+    "status",
+    "result",
+];
+
+const MAX_TERMINATION_DEPTH: usize = 8;
+const MAX_RAW_JSON_DEPTH: usize = 32;
+
 fn parse_process_termination(response: &XpcMessage) -> Result<ProcessTermination, AppServiceError> {
     let payload = output_ref(response)?;
     let dict = payload.as_dict().ok_or_else(|| {
@@ -931,12 +949,255 @@ fn parse_process_termination(response: &XpcMessage) -> Result<ProcessTermination
         ))
     })?;
 
+    let signal = find_termination_signal(dict, MAX_TERMINATION_DEPTH);
+    let exit_status = find_explicit_exit_status(dict, MAX_TERMINATION_DEPTH).or_else(|| {
+        if signal.is_none() {
+            find_fallback_exit_code(dict, MAX_TERMINATION_DEPTH)
+        } else {
+            None
+        }
+    });
+
     Ok(ProcessTermination {
-        pid: parse_pid(Some(payload)),
-        exit_status: integer_field(dict, &["exitStatus", "exitCode", "status"]),
-        signal: integer_field(dict, &["signal", "terminationSignal"]),
-        reason: string_field(dict, &["reason", "terminationReason", "message"]),
+        pid: parse_termination_pid(payload, MAX_TERMINATION_DEPTH),
+        exit_status,
+        signal,
+        reason: find_termination_reason(dict, MAX_TERMINATION_DEPTH),
+        raw: Some(xpc_value_to_json(payload, MAX_RAW_JSON_DEPTH)),
     })
+}
+
+fn parse_termination_pid(value: &XpcValue, depth: usize) -> Option<u64> {
+    if depth == 0 {
+        return None;
+    }
+    if let Some(pid) = parse_pid(Some(value)) {
+        return Some(pid);
+    }
+    let dict = value.as_dict()?;
+    for key in ["processIdentifier", "pid"] {
+        if let Some(pid) = dict.get(key).and_then(u64_or_wrapped) {
+            return Some(pid);
+        }
+    }
+    for key in TERMINATION_NESTED_KEYS {
+        if let Some(pid) = dict
+            .get(*key)
+            .and_then(|nested| parse_termination_pid(nested, depth - 1))
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+fn find_termination_signal(dict: &IndexMap<String, XpcValue>, depth: usize) -> Option<i64> {
+    if depth == 0 {
+        return None;
+    }
+    for key in [
+        "signal",
+        "terminatingSignal",
+        "terminationSignal",
+        "signalNumber",
+        "signaled",
+        "uncaughtSignal",
+    ] {
+        if let Some(sig) = dict.get(key).and_then(|value| {
+            int_or_wrapped(
+                value,
+                &[
+                    "_0",
+                    "value",
+                    "rawValue",
+                    "signal",
+                    "terminatingSignal",
+                    "terminationSignal",
+                    "signalNumber",
+                ],
+            )
+        }) {
+            return Some(sig);
+        }
+    }
+    for key in TERMINATION_NESTED_KEYS {
+        if let Some(sig) = dict
+            .get(*key)
+            .and_then(XpcValue::as_dict)
+            .and_then(|sub| find_termination_signal(sub, depth - 1))
+        {
+            return Some(sig);
+        }
+    }
+    None
+}
+
+fn find_explicit_exit_status(dict: &IndexMap<String, XpcValue>, depth: usize) -> Option<i64> {
+    if depth == 0 {
+        return None;
+    }
+    for key in ["exitStatus", "exitCode", "exited", "exit"] {
+        if let Some(code) = dict.get(key).and_then(|value| {
+            int_or_wrapped(
+                value,
+                &[
+                    "_0",
+                    "value",
+                    "rawValue",
+                    "exitStatus",
+                    "exitCode",
+                    "code",
+                    "status",
+                ],
+            )
+        }) {
+            return Some(code);
+        }
+    }
+    if let Some(code) = dict
+        .get("status")
+        .and_then(|value| int_or_wrapped(value, &["_0", "value", "rawValue"]))
+    {
+        return Some(code);
+    }
+    for key in TERMINATION_NESTED_KEYS {
+        if let Some(code) = dict
+            .get(*key)
+            .and_then(XpcValue::as_dict)
+            .and_then(|sub| find_explicit_exit_status(sub, depth - 1))
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn find_fallback_exit_code(dict: &IndexMap<String, XpcValue>, depth: usize) -> Option<i64> {
+    if depth == 0 {
+        return None;
+    }
+    if let Some(code) = dict
+        .get("code")
+        .and_then(|value| int_or_wrapped(value, &["_0", "value", "rawValue"]))
+    {
+        return Some(code);
+    }
+    for key in TERMINATION_NESTED_KEYS {
+        if let Some(code) = dict
+            .get(*key)
+            .and_then(XpcValue::as_dict)
+            .and_then(|sub| find_fallback_exit_code(sub, depth - 1))
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn find_termination_reason(dict: &IndexMap<String, XpcValue>, depth: usize) -> Option<String> {
+    if depth == 0 {
+        return None;
+    }
+    for key in [
+        "reason",
+        "terminationReason",
+        "localizedDescription",
+        "description",
+        "message",
+    ] {
+        if let Some(reason) = dict.get(key).and_then(|value| {
+            string_or_wrapped(
+                value,
+                &[
+                    "_0",
+                    "localizedDescription",
+                    "description",
+                    "message",
+                    "reason",
+                    "rawValue",
+                ],
+            )
+        }) {
+            return Some(reason);
+        }
+    }
+    for key in TERMINATION_NESTED_KEYS {
+        if let Some(reason) = dict
+            .get(*key)
+            .and_then(XpcValue::as_dict)
+            .and_then(|sub| find_termination_reason(sub, depth - 1))
+        {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn u64_or_wrapped(value: &XpcValue) -> Option<u64> {
+    if let Some(n) = as_u64(value) {
+        return Some(n);
+    }
+    let dict = value.as_dict()?;
+    ["_0", "value", "rawValue"]
+        .iter()
+        .find_map(|key| dict.get(*key).and_then(as_u64))
+}
+
+fn int_or_wrapped(value: &XpcValue, inner_keys: &[&str]) -> Option<i64> {
+    if let Some(n) = as_i64(value) {
+        return Some(n);
+    }
+    let dict = value.as_dict()?;
+    inner_keys
+        .iter()
+        .find_map(|key| dict.get(*key).and_then(as_i64))
+}
+
+fn string_or_wrapped(value: &XpcValue, inner_keys: &[&str]) -> Option<String> {
+    if let Some(s) = value.as_str() {
+        return Some(s.to_owned());
+    }
+    let dict = value.as_dict()?;
+    inner_keys
+        .iter()
+        .find_map(|key| dict.get(*key).and_then(XpcValue::as_str).map(str::to_owned))
+}
+
+fn xpc_value_to_json(value: &XpcValue, depth: usize) -> serde_json::Value {
+    if depth == 0 {
+        return serde_json::Value::Null;
+    }
+    match value {
+        XpcValue::Null => serde_json::Value::Null,
+        XpcValue::Bool(v) => serde_json::Value::Bool(*v),
+        XpcValue::Int64(v) => serde_json::Value::from(*v),
+        XpcValue::Uint64(v) => serde_json::Value::from(*v),
+        XpcValue::Double(v) => serde_json::Number::from_f64(*v)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        XpcValue::Date(v) => serde_json::Value::from(*v),
+        XpcValue::Data(bytes) => serde_json::Value::String(hex::encode(bytes)),
+        XpcValue::String(v) => serde_json::Value::String(v.clone()),
+        XpcValue::Uuid(bytes) => {
+            serde_json::Value::String(uuid::Uuid::from_bytes(*bytes).to_string())
+        }
+        XpcValue::Array(values) => serde_json::Value::Array(
+            values
+                .iter()
+                .map(|item| xpc_value_to_json(item, depth - 1))
+                .collect(),
+        ),
+        XpcValue::Dictionary(values) => serde_json::Value::Object(
+            values
+                .iter()
+                .map(|(k, v)| (k.clone(), xpc_value_to_json(v, depth - 1)))
+                .collect(),
+        ),
+        XpcValue::FileTransfer { msg_id, data } => serde_json::json!({
+            "msg_id": msg_id,
+            "data": xpc_value_to_json(data, depth - 1),
+        }),
+    }
 }
 
 fn parse_output_value(response: XpcMessage) -> Result<XpcValue, AppServiceError> {
@@ -1109,10 +1370,6 @@ fn string_field(dict: &IndexMap<String, XpcValue>, keys: &[&str]) -> Option<Stri
 
 fn bool_field(dict: &IndexMap<String, XpcValue>, keys: &[&str]) -> Option<bool> {
     keys.iter().find_map(|key| dict.get(*key).and_then(as_bool))
-}
-
-fn integer_field(dict: &IndexMap<String, XpcValue>, keys: &[&str]) -> Option<i64> {
-    keys.iter().find_map(|key| dict.get(*key).and_then(as_i64))
 }
 
 fn double_field(dict: &IndexMap<String, XpcValue>, keys: &[&str]) -> Option<f64> {
@@ -1685,5 +1942,212 @@ mod tests {
         assert_eq!(termination.pid, Some(1234));
         assert_eq!(termination.exit_status, Some(0));
         assert_eq!(termination.reason.as_deref(), Some("exited"));
+        assert_eq!(
+            termination.raw.as_ref().and_then(|v| v.get("exitStatus")),
+            Some(&serde_json::json!(0))
+        );
+    }
+
+    #[test]
+    fn parse_process_termination_reads_nested_termination_and_swift_enum_signal() {
+        let response = XpcMessage {
+            flags: 0,
+            msg_id: 1,
+            body: Some(XpcValue::Dictionary(IndexMap::from([(
+                "CoreDevice.output".to_string(),
+                XpcValue::Dictionary(IndexMap::from([(
+                    "termination".to_string(),
+                    XpcValue::Dictionary(IndexMap::from([
+                        (
+                            "processToken".to_string(),
+                            XpcValue::Dictionary(IndexMap::from([(
+                                "processIdentifier".to_string(),
+                                XpcValue::Int64(5678),
+                            )])),
+                        ),
+                        (
+                            "terminationCondition".to_string(),
+                            XpcValue::Dictionary(IndexMap::from([(
+                                "signal".to_string(),
+                                XpcValue::Dictionary(IndexMap::from([(
+                                    "_0".to_string(),
+                                    XpcValue::Int64(9),
+                                )])),
+                            )])),
+                        ),
+                        (
+                            "terminationReason".to_string(),
+                            XpcValue::Dictionary(IndexMap::from([(
+                                "_0".to_string(),
+                                XpcValue::String("killed".to_string()),
+                            )])),
+                        ),
+                    ])),
+                )])),
+            )]))),
+        };
+
+        let termination = parse_process_termination(&response).unwrap();
+
+        assert_eq!(termination.pid, Some(5678));
+        assert_eq!(termination.exit_status, None);
+        assert_eq!(termination.signal, Some(9));
+        assert_eq!(termination.reason.as_deref(), Some("killed"));
+        assert!(termination.raw.is_some());
+    }
+
+    #[test]
+    fn parse_process_termination_reads_nested_exit_context_and_status_dict() {
+        let normal_exit = XpcMessage {
+            flags: 0,
+            msg_id: 1,
+            body: Some(XpcValue::Dictionary(IndexMap::from([(
+                "CoreDevice.output".to_string(),
+                XpcValue::Dictionary(IndexMap::from([(
+                    "exitContext".to_string(),
+                    XpcValue::Dictionary(IndexMap::from([
+                        (
+                            "status".to_string(),
+                            XpcValue::Dictionary(IndexMap::from([(
+                                "exited".to_string(),
+                                XpcValue::Dictionary(IndexMap::from([(
+                                    "_0".to_string(),
+                                    XpcValue::Int64(42),
+                                )])),
+                            )])),
+                        ),
+                        (
+                            "description".to_string(),
+                            XpcValue::String("Normal exit".to_string()),
+                        ),
+                    ])),
+                )])),
+            )]))),
+        };
+
+        let parsed = parse_process_termination(&normal_exit).unwrap();
+        assert_eq!(parsed.exit_status, Some(42));
+        assert_eq!(parsed.signal, None);
+        assert_eq!(parsed.reason.as_deref(), Some("Normal exit"));
+
+        let signal_with_domain_code = XpcMessage {
+            flags: 0,
+            msg_id: 2,
+            body: Some(XpcValue::Dictionary(IndexMap::from([(
+                "CoreDevice.output".to_string(),
+                XpcValue::Dictionary(IndexMap::from([(
+                    "exitContext".to_string(),
+                    XpcValue::Dictionary(IndexMap::from([
+                        (
+                            "status".to_string(),
+                            XpcValue::Dictionary(IndexMap::from([(
+                                "uncaughtSignal".to_string(),
+                                XpcValue::Dictionary(IndexMap::from([(
+                                    "_0".to_string(),
+                                    XpcValue::Int64(11),
+                                )])),
+                            )])),
+                        ),
+                        ("code".to_string(), XpcValue::Int64(11)),
+                    ])),
+                )])),
+            )]))),
+        };
+
+        let parsed = parse_process_termination(&signal_with_domain_code).unwrap();
+        assert_eq!(parsed.signal, Some(11));
+        assert_eq!(parsed.exit_status, None);
+
+        let fallback_code_only = XpcMessage {
+            flags: 0,
+            msg_id: 3,
+            body: Some(XpcValue::Dictionary(IndexMap::from([(
+                "CoreDevice.output".to_string(),
+                XpcValue::Dictionary(IndexMap::from([(
+                    "exitContext".to_string(),
+                    XpcValue::Dictionary(IndexMap::from([(
+                        "code".to_string(),
+                        XpcValue::Int64(7),
+                    )])),
+                )])),
+            )]))),
+        };
+
+        let parsed = parse_process_termination(&fallback_code_only).unwrap();
+        assert_eq!(parsed.exit_status, Some(7));
+        assert_eq!(parsed.signal, None);
+    }
+
+    #[test]
+    fn parse_process_termination_preserves_raw_when_structured_fields_are_null() {
+        let response = XpcMessage {
+            flags: 0,
+            msg_id: 1,
+            body: Some(XpcValue::Dictionary(IndexMap::from([(
+                "CoreDevice.output".to_string(),
+                XpcValue::Dictionary(IndexMap::from([(
+                    "ios27CustomTermination".to_string(),
+                    XpcValue::Dictionary(IndexMap::from([(
+                        "jetsam".to_string(),
+                        XpcValue::Bool(true),
+                    )])),
+                )])),
+            )]))),
+        };
+
+        let termination = parse_process_termination(&response).unwrap();
+        assert_eq!(termination.pid, None);
+        assert_eq!(termination.exit_status, None);
+        assert_eq!(termination.signal, None);
+        assert_eq!(termination.reason, None);
+        assert_eq!(
+            termination.raw,
+            Some(serde_json::json!({
+                "ios27CustomTermination": { "jetsam": true }
+            }))
+        );
+
+        let without_raw = ProcessTermination {
+            pid: Some(1),
+            exit_status: Some(0),
+            signal: None,
+            reason: None,
+            raw: None,
+        };
+        let serialized = serde_json::to_value(&without_raw).unwrap();
+        assert!(serialized.get("raw").is_none());
+    }
+
+    #[test]
+    fn parse_process_termination_reads_ios27_status_terminating_signal() {
+        let response = XpcMessage {
+            flags: 0,
+            msg_id: 1,
+            body: Some(XpcValue::Dictionary(IndexMap::from([(
+                "CoreDevice.output".to_string(),
+                XpcValue::Dictionary(IndexMap::from([(
+                    "status".to_string(),
+                    XpcValue::Dictionary(IndexMap::from([
+                        ("terminatingSignal".to_string(), XpcValue::Int64(9)),
+                        ("wasCoreDumpCreated".to_string(), XpcValue::Bool(false)),
+                    ])),
+                )])),
+            )]))),
+        };
+
+        let termination = parse_process_termination(&response).unwrap();
+        assert_eq!(termination.pid, None);
+        assert_eq!(termination.exit_status, None);
+        assert_eq!(termination.signal, Some(9));
+        assert_eq!(termination.reason, None);
+        assert_eq!(
+            termination.raw,
+            Some(serde_json::json!({
+                "status": {
+                    "terminatingSignal": 9,
+                    "wasCoreDumpCreated": false,
+                }
+            }))
+        );
     }
 }

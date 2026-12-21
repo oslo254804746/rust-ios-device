@@ -742,8 +742,14 @@ async fn cancelled_routine_reconnects_on_next_call() {
 }
 
 #[test]
-fn cryptex_ddi_build_id_is_27b52() {
-    assert_eq!(LATEST_CRYPTEX_DDI_BUILD_ID, "27B52");
+fn cryptex_ddi_build_id_is_27c47_and_uses_immutable_tag() {
+    assert_eq!(LATEST_CRYPTEX_DDI_BUILD_ID, "27C47");
+    let url = assets::repository_url();
+    assert_eq!(
+        url,
+        "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/ddi-27C47/PersonalizedImages/Xcode_iOS_DDI_Cryptex"
+    );
+    assert!(!url.contains("/main/"));
 }
 
 #[test]

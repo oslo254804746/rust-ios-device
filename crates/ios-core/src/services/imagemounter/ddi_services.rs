@@ -7,7 +7,7 @@ use crate::error::CoreError;
 /// Known DeveloperDiskImage build identifiers, oldest first.
 pub const DDI_BUILDS: &[&str] = &[
     "15A5160n", "15A240d", "15F31c", "16A242d", "16B40", "16E5121h", "17A324", "17B5045g",
-    "17E5179g", "27A5194q", "27A5228h", "27B52",
+    "17E5179g", "27A5194q", "27A5228h", "27B52", "27C47",
 ];
 
 /// Metadata for an RSD service exposed by a mounted DeveloperDiskImage.
@@ -172,7 +172,12 @@ mod tests {
     #[test]
     fn ddi_builds_include_latest_personalized_and_cryptex_builds() {
         assert!(DDI_BUILDS.contains(&super::super::download::LATEST_PERSONALIZED_DDI_BUILD_ID));
-        assert_eq!(DDI_BUILDS.last().copied(), Some("27B52"));
+        #[cfg(feature = "cryptex")]
+        assert_eq!(
+            DDI_BUILDS.last().copied(),
+            Some(crate::services::cryptex::LATEST_CRYPTEX_DDI_BUILD_ID)
+        );
+        assert_eq!(DDI_BUILDS.last().copied(), Some("27C47"));
     }
 
     #[test]

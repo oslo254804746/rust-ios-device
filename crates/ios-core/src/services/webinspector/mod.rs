@@ -15,6 +15,15 @@ pub use model::{
 mod client;
 pub use client::WebInspectorClient;
 
+mod handshake;
+#[cfg(feature = "notificationproxy")]
+pub use handshake::wait_for_disabled_notification;
+pub use handshake::{
+    connect_and_start_with_retry, is_retryable_handshake_error, HandshakeRetryConfig,
+    HandshakeRetryError, HANDSHAKE_RETRY_INTERVAL, HANDSHAKE_RETRY_TIMEOUT,
+    WEBINSPECTORD_DISABLED_NOTIFICATION,
+};
+
 mod inspector;
 pub use inspector::{InspectorSession, InspectorSessionEvent};
 mod automation;

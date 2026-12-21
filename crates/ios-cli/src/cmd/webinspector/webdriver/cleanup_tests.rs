@@ -24,15 +24,13 @@ impl InspectorSource for Source {
         Box::pin(async move {
             assert_eq!(udid, "owned-cdp-device");
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(InspectorConnection {
-                device: None,
-                stream: self
-                    .stream
+            Ok(InspectorConnection::from_stream(
+                self.stream
                     .lock()
                     .unwrap()
                     .take()
                     .expect("one owned stream"),
-            })
+            ))
         })
     }
 }

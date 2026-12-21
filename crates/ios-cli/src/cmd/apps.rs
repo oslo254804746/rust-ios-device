@@ -1728,12 +1728,18 @@ fn sha256_hex(data: &[u8]) -> String {
 fn process_termination_to_json(
     termination: &ios_core::apps::appservice::ProcessTermination,
 ) -> serde_json::Value {
-    serde_json::json!({
-        "pid": termination.pid,
-        "exit_status": termination.exit_status,
-        "signal": termination.signal,
-        "reason": termination.reason,
-    })
+    let mut map = serde_json::Map::new();
+    map.insert("pid".to_string(), serde_json::json!(termination.pid));
+    map.insert(
+        "exit_status".to_string(),
+        serde_json::json!(termination.exit_status),
+    );
+    map.insert("signal".to_string(), serde_json::json!(termination.signal));
+    map.insert("reason".to_string(), serde_json::json!(termination.reason));
+    if let Some(raw) = &termination.raw {
+        map.insert("raw".to_string(), raw.clone());
+    }
+    serde_json::Value::Object(map)
 }
 
 fn filter_running_processes(
@@ -2440,12 +2446,28 @@ mod tests {
             exit_status: Some(0),
             signal: Some(9),
             reason: Some("killed".to_string()),
+            raw: None,
         });
 
         assert_eq!(json["pid"], 1234);
         assert_eq!(json["exit_status"], 0);
         assert_eq!(json["signal"], 9);
         assert_eq!(json["reason"], "killed");
+        assert!(json.get("raw").is_none());
+    }
+
+    #[test]
+    fn process_termination_json_preserves_raw_coredevice_output_when_present() {
+        let json = process_termination_to_json(&ios_core::apps::appservice::ProcessTermination {
+            pid: None,
+            exit_status: None,
+            signal: None,
+            reason: None,
+            raw: Some(serde_json::json!({"exitContext": {"custom": 1}})),
+        });
+
+        assert!(json["pid"].is_null());
+        assert_eq!(json["raw"]["exitContext"]["custom"], 1);
     }
 
     #[test]

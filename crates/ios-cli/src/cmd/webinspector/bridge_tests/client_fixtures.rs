@@ -194,10 +194,7 @@ impl InspectorSource for JsSource {
                 self.runtime_seen.clone(),
                 self.evidence.clone(),
             )));
-            Ok(InspectorConnection {
-                device: None,
-                stream: Box::new(stream),
-            })
+            Ok(InspectorConnection::from_stream(Box::new(stream)))
         })
     }
 }

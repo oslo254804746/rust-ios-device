@@ -8,7 +8,7 @@ use super::{
 };
 use ios_core::device::ServiceStream;
 
-use super::session_owner::{cap, cleanup, Session, CLEANUP_BUDGET};
+use super::session_owner::{cap, cleanup, evaluate_shell_expression, Session, CLEANUP_BUDGET};
 use super::source::{Connection, DeviceSource, Source};
 
 pub(super) enum Command<'a> {
@@ -95,7 +95,8 @@ async fn run(
         .await?;
     let Connection {
         device,
-        stream,
+        mut client,
+        started,
         uses_rsd,
     } = budget
         .drive(
@@ -103,8 +104,7 @@ async fn run(
             signal.as_mut(),
         )
         .await?;
-    let mut client = WebInspectorClient::new(stream);
-    if device.is_some() {
+    if device.is_some() && !started {
         client.set_send_trailing_blank_frame(true);
     }
     let mut session = Session::None;
@@ -112,6 +112,7 @@ async fn run(
         .drive(
             Box::pin(execute(
                 &mut client,
+                started,
                 &mut session,
                 &command,
                 budget,
@@ -148,6 +149,7 @@ async fn line(
 #[allow(clippy::too_many_arguments)]
 async fn execute(
     client: &mut WebInspectorClient<ServiceStream>,
+    started: bool,
     owner: &mut Session,
     command: &Command<'_>,
     budget: Budget,
@@ -155,8 +157,10 @@ async fn execute(
     uses_rsd: bool,
     emit: &mut impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    let remaining = cap(client, budget)?;
-    client.start_preserving_errors(remaining).await?;
+    if !started {
+        let remaining = cap(client, budget)?;
+        client.start_preserving_errors(remaining).await?;
+    }
     match command {
         Command::Tabs => {
             cap(client, budget)?;
@@ -226,16 +230,8 @@ async fn execute(
             let remaining = cap(client, budget)?;
             session.attach(client, true, remaining).await?;
             *attached = true;
-            let remaining = cap(client, budget)?;
-            let prepared = super::super::shell::prepare_shell_expression(expression, *no_rewrite);
-            let response = session
-                .send_command_and_wait(
-                    client,
-                    "Runtime.evaluate",
-                    runtime_evaluate_params(&prepared),
-                    remaining,
-                )
-                .await?;
+            let response =
+                evaluate_shell_expression(client, session, expression, *no_rewrite, budget).await?;
             if let Some(error) = runtime_evaluation_error(&response) {
                 return Err(anyhow!("webinspector evaluate error: {error}"));
             }

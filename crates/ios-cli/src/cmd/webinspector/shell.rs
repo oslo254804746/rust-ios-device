@@ -49,13 +49,28 @@ pub(super) async fn read_bounded_shell_line<R: AsyncBufRead + Unpin>(
     Ok(line.len())
 }
 
+/// Prepared shell expression plus whether top-level `await` rewriting wrapped
+/// it into a Promise that must be settled with `Runtime.awaitPromise`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PreparedExpression {
+    pub(super) expression: String,
+    pub(super) awaited: bool,
+}
+
 /// Prepare a shell expression for evaluation using the lexical console rewriter
 /// unless `no_rewrite` is set.
-pub(super) fn prepare_shell_expression(expression: &str, no_rewrite: bool) -> String {
+pub(super) fn prepare_shell_expression(expression: &str, no_rewrite: bool) -> PreparedExpression {
     if no_rewrite {
-        expression.to_string()
+        PreparedExpression {
+            expression: expression.to_string(),
+            awaited: false,
+        }
     } else {
-        ios_core::webinspector::cdp_repl::rewrite_console_expression(expression)
+        let rewritten = ios_core::webinspector::cdp_repl::rewrite_console_input(expression);
+        PreparedExpression {
+            expression: rewritten.expression,
+            awaited: rewritten.awaited,
+        }
     }
 }
 
@@ -116,8 +131,31 @@ mod tests {
     }
 
     #[test]
-    fn prepare_shell_expression_respects_no_rewrite_flag() {
-        assert_eq!(prepare_shell_expression("1 + 1", true), "1 + 1");
-        assert_eq!(prepare_shell_expression("1 + 1", false), "1 + 1");
+    fn prepare_shell_expression_respects_no_rewrite_flag_and_tracks_top_level_await() {
+        assert_eq!(
+            prepare_shell_expression("1 + 1", true),
+            PreparedExpression {
+                expression: "1 + 1".into(),
+                awaited: false,
+            }
+        );
+        assert_eq!(
+            prepare_shell_expression("1 + 1", false),
+            PreparedExpression {
+                expression: "1 + 1".into(),
+                awaited: false,
+            }
+        );
+
+        let awaited = prepare_shell_expression(r#"await Promise.resolve("ok-27.3")"#, false);
+        assert!(awaited.awaited);
+        assert!(awaited.expression.contains("(async () => {"));
+        assert!(awaited
+            .expression
+            .contains(r#"await Promise.resolve("ok-27.3")"#));
+
+        let raw_await = prepare_shell_expression(r#"await Promise.resolve("ok-27.3")"#, true);
+        assert!(!raw_await.awaited);
+        assert_eq!(raw_await.expression, r#"await Promise.resolve("ok-27.3")"#);
     }
 }

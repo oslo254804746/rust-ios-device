@@ -74,6 +74,7 @@ pub struct ProduceOptions {
     pub display_id: Option<u64>,
     pub display_target: Option<watch::Sender<DisplayTarget>>,
     pub audio_tx: Option<tokio::sync::broadcast::Sender<Vec<u8>>>,
+    pub tun_mode: Option<ios_core::TunMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1466,13 +1467,24 @@ async fn produce_hevc(
     mut stop: watch::Receiver<bool>,
     native: &crate::cmd::tunnel::NativeScope,
     opts: &ProduceOptions,
+    active_tun_mode: &mut Option<ios_core::TunMode>,
     override_target: Option<DisplayTarget>,
 ) -> Result<HevcLoopExit> {
-    // The user explicitly selects this kernel/UDP path with --hevc.
-    let device = tokio::select! {
+    let (device, resolved_mode) = tokio::select! {
+        biased;
         _ = stop.changed() => return Ok(HevcLoopExit::Done),
-        result = tokio::time::timeout(std::time::Duration::from_secs(10), native.connect(udid, ios_core::TunMode::Kernel)) => result.context("Display connection deadline")??,
+        result = super::connect_display_tunnel(
+            native,
+            udid,
+            *active_tun_mode,
+            std::time::Duration::from_secs(10),
+        ) => result?,
     };
+    *active_tun_mode = Some(resolved_mode);
+    let userspace_tunnel = device
+        .tunnel_handle()
+        .filter(|tunnel| tunnel.userspace_port.is_some())
+        .cloned();
     let display_service_present = has_service(&device, ios_core::deviceinfo::SERVICE_NAME);
     let initial_target = match override_target {
         Some(target) => target,
@@ -1511,6 +1523,7 @@ async fn produce_hevc(
                     sender_ip,
                     receiver_ip,
                     client_session_id: Some(shared_session_id),
+                    userspace_tunnel: userspace_tunnel.clone(),
                     ..Default::default()
                 },
             )
@@ -1536,6 +1549,7 @@ async fn produce_hevc(
                         .await;
                     }
                 }
+                drop(userspace_tunnel);
                 drop(device);
                 return super::finish(
                     Ok(HevcLoopExit::Done),
@@ -1581,6 +1595,7 @@ async fn produce_hevc(
                 receiver_ip,
                 display_id: initial_target.display_id,
                 client_session_id: Some(shared_session_id),
+                userspace_tunnel: userspace_tunnel.clone(),
                 ..Default::default()
             },
         )
@@ -1596,6 +1611,7 @@ async fn produce_hevc(
         Ok(Some(session)) => session,
         result => {
             let mut primary = result.map(|_| HevcLoopExit::Done);
+            let mut stopped_all = false;
             if let Some(mut display) = starting_display.take() {
                 if display.request_may_have_executed() {
                     let cleanup = tokio::time::timeout(
@@ -1605,12 +1621,16 @@ async fn produce_hevc(
                     .await
                     .map_err(anyhow::Error::new)
                     .and_then(|value| value.map(|_| ()).map_err(Into::into));
+                    stopped_all = cleanup.is_ok();
                     primary = super::finish(primary, cleanup);
                 }
-            } else if let Some(mut audio) = audio_session.take() {
-                let _ = audio.stop(std::time::Duration::from_secs(3)).await;
             }
-            drop(audio_session);
+            if let Some(mut audio) = audio_session.take() {
+                if !stopped_all {
+                    let _ = audio.stop(std::time::Duration::from_secs(3)).await;
+                }
+            }
+            drop(userspace_tunnel);
             drop(device);
             return super::finish(
                 primary,
@@ -1621,7 +1641,9 @@ async fn produce_hevc(
     let mut child = match transport::spawn_decoder() {
         Ok(child) => child,
         Err(error) => {
-            let result = super::finish(
+            drop(audio_session);
+            drop(userspace_tunnel);
+            return super::finish(
                 Err(error),
                 session
                     .stop_strict(std::time::Duration::from_secs(3), true, &[])
@@ -1629,8 +1651,6 @@ async fn produce_hevc(
                     .map(|_| ())
                     .map_err(Into::into),
             );
-            drop(audio_session);
-            return result;
         }
     };
     let (audio_stop_tx, audio_stop_rx) = watch::channel(false);
@@ -1798,6 +1818,8 @@ async fn produce_hevc(
     } else {
         None
     };
+    drop(stopped_audio_session);
+    drop(userspace_tunnel);
     let result = super::finish(
         result,
         session
@@ -1806,7 +1828,7 @@ async fn produce_hevc(
             .map(|_| ())
             .map_err(Into::into),
     );
-    drop((stopped_audio_session, session, device));
+    drop((session, device));
     super::finish(result, native.collect(super::device::CLEANUP_TIMEOUT).await)
 }
 
@@ -1847,6 +1869,7 @@ pub async fn produce_with_options(
     if hevc {
         let mut attempt = 0u32;
         let mut override_target = None;
+        let mut active_tun_mode = opts.tun_mode;
         loop {
             let result = produce_hevc(
                 &udid,
@@ -1854,6 +1877,7 @@ pub async fn produce_with_options(
                 stop.clone(),
                 &native,
                 &opts,
+                &mut active_tun_mode,
                 override_target.take(),
             )
             .await;
@@ -1891,7 +1915,7 @@ pub async fn produce_with_options(
                     tokio::select! {
                         biased;
                         _ = stop.changed() => return Ok(()),
-                        probe = probe_rsd_reachable(&udid, &native) => probe?,
+                        probe = probe_rsd_reachable(&udid, &native, active_tun_mode) => probe?,
                     }
                 }
                 Err(error) => return Err(error),
@@ -2008,9 +2032,19 @@ impl std::fmt::Display for MediaDecodeFailure {
     }
 }
 impl std::error::Error for MediaDecodeFailure {}
-async fn probe_rsd_reachable(udid: &str, native: &crate::cmd::tunnel::NativeScope) -> Result<()> {
-    let probe = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        let device = native.connect(udid, ios_core::TunMode::Kernel).await?;
+async fn probe_rsd_reachable(
+    udid: &str,
+    native: &crate::cmd::tunnel::NativeScope,
+    preferred_mode: Option<ios_core::TunMode>,
+) -> Result<()> {
+    let probe = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (device, _mode) = super::connect_display_tunnel(
+            native,
+            udid,
+            preferred_mode,
+            std::time::Duration::from_secs(5),
+        )
+        .await?;
         if let (Some(addr), Some(port)) = (device.server_address(), device.rsd_port()) {
             if device.userspace_port().is_none() {
                 let ip: std::net::IpAddr = addr.parse().context("parse RSD address")?;

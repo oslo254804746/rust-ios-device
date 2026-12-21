@@ -152,12 +152,14 @@ impl Source for FixtureSource {
             tokio::time::sleep(self.connect_delay).await;
             Ok(Connection {
                 device: None,
-                stream: self
-                    .stream
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .expect("single owned connection"),
+                client: ios_core::webinspector::WebInspectorClient::new(
+                    self.stream
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("single owned connection"),
+                ),
+                started: false,
                 uses_rsd: self.uses_rsd,
             })
         })
@@ -300,6 +302,11 @@ pub(in crate::cmd::webinspector) struct PeerPolicy {
     pub(in crate::cmd::webinspector) eval_stall: Option<Arc<tokio::sync::Notify>>,
     pub(in crate::cmd::webinspector) setup_stall: Option<Arc<tokio::sync::Notify>>,
     pub(in crate::cmd::webinspector) expressions: Vec<String>,
+    pub(in crate::cmd::webinspector) eval_return_by_value: Vec<bool>,
+    pub(in crate::cmd::webinspector) eval_results: Vec<JsonValue>,
+    pub(in crate::cmd::webinspector) await_promise_id: Option<String>,
+    pub(in crate::cmd::webinspector) await_promise_result: Option<JsonValue>,
+    pub(in crate::cmd::webinspector) await_promise_stall: Option<Arc<tokio::sync::Notify>>,
     pub(in crate::cmd::webinspector) eval_delay: Duration,
     pub(in crate::cmd::webinspector) eval_disconnect: bool,
     pub(in crate::cmd::webinspector) eval_invalid: bool,
@@ -468,9 +475,17 @@ pub(in crate::cmd::webinspector) async fn peer(
                             .get(index)
                             .map(String::as_str)
                             .unwrap_or("6*7");
+                        let return_by_value = policy
+                            .eval_return_by_value
+                            .get(index)
+                            .copied()
+                            .unwrap_or(true);
                         assert_eq!(
                             command["params"],
-                            super::super::workflows::runtime_evaluate_params(expression)
+                            super::super::workflows::runtime_evaluate_params_with_return_by_value(
+                                expression,
+                                return_by_value,
+                            )
                         );
                         if policy.eval_disconnect {
                             return Ok(trace);
@@ -494,10 +509,36 @@ pub(in crate::cmd::webinspector) async fn peer(
                         }
                         if policy.eval_error {
                             json!({"exceptionDetails":{"text":"owned completed business failure"}})
+                        } else if let Some(custom) = policy.eval_results.get(index) {
+                            tokio::time::sleep(policy.eval_delay).await;
+                            custom.clone()
                         } else {
                             tokio::time::sleep(policy.eval_delay).await;
                             json!({"result":{"type":"number","value":42}})
                         }
+                    }
+                    "Runtime.awaitPromise" => {
+                        let expected_id = policy
+                            .await_promise_id
+                            .as_deref()
+                            .expect("unexpected Runtime.awaitPromise without await_promise_id");
+                        assert_eq!(
+                            command["params"],
+                            super::super::workflows::runtime_await_promise_params(expected_id)
+                        );
+                        if let Some(notify) = &policy.await_promise_stall {
+                            notify.notify_one();
+                            assert!(
+                                read_frame(&mut stream).await?.is_none(),
+                                "invalid client must not issue teardown or retry"
+                            );
+                            return Ok(trace);
+                        }
+                        tokio::time::sleep(policy.eval_delay).await;
+                        policy
+                            .await_promise_result
+                            .clone()
+                            .expect("policy.await_promise_result required for Runtime.awaitPromise")
                     }
                     "Automation.createBrowsingContext" => {
                         if let Some(notify) = &policy.create_stall {

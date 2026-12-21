@@ -119,7 +119,7 @@ impl MediaKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MediaStreamOptions {
     /// Concrete host-side tunnel address on which the UDP receiver is bound
     /// and which is advertised to the device. Do not use loopback or an
@@ -137,6 +137,35 @@ pub struct MediaStreamOptions {
     pub tiles_per_frame: u64,
     pub max_access_unit_bytes: usize,
     pub max_access_unit_packets: usize,
+    /// Optional active tunnel handle used to route outbound RTCP (Receiver
+    /// Reports / PLI) through a userspace tunnel when no kernel TUN exists.
+    pub userspace_tunnel: Option<Arc<crate::tunnel::TunnelHandle>>,
+}
+
+impl std::fmt::Debug for MediaStreamOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaStreamOptions")
+            .field("receiver_ip", &self.receiver_ip)
+            .field("sender_ip", &self.sender_ip)
+            .field("receiver_port", &self.receiver_port)
+            .field("timeout", &self.timeout)
+            .field("display_id", &self.display_id)
+            .field("client_session_id", &self.client_session_id)
+            .field("allow_rtcp_feedback", &self.allow_rtcp_feedback)
+            .field("ltrp_enabled", &self.ltrp_enabled)
+            .field("fec_enabled", &self.fec_enabled)
+            .field("tiles_per_frame", &self.tiles_per_frame)
+            .field("max_access_unit_bytes", &self.max_access_unit_bytes)
+            .field("max_access_unit_packets", &self.max_access_unit_packets)
+            .field(
+                "userspace_tunnel",
+                &self
+                    .userspace_tunnel
+                    .as_ref()
+                    .map(|t| t.userspace_port.is_some()),
+            )
+            .finish()
+    }
 }
 
 impl Default for MediaStreamOptions {
@@ -158,6 +187,7 @@ impl Default for MediaStreamOptions {
             tiles_per_frame: 1,
             max_access_unit_bytes: DEFAULT_MAX_ACCESS_UNIT_BYTES,
             max_access_unit_packets: DEFAULT_MAX_ACCESS_UNIT_PACKETS,
+            userspace_tunnel: None,
         }
     }
 }
@@ -499,6 +529,7 @@ fn media_in_use(response: &crate::XpcMessage) -> bool {
 pub struct MediaStreamSession {
     service: Option<DisplayServiceClient>,
     socket: Arc<UdpSocket>,
+    userspace_tunnel: Option<Arc<crate::tunnel::TunnelHandle>>,
     kind: MediaKind,
     id: uuid::Uuid,
     assembler: RtpAssembler,
@@ -509,6 +540,30 @@ pub struct MediaStreamSession {
     highest_sequence_seen: Arc<AtomicBool>,
     rtcp_task: Option<JoinHandle<()>>,
     drain_task: Option<JoinHandle<()>>,
+}
+
+async fn send_rtcp_datagram(
+    socket: &UdpSocket,
+    userspace_tunnel: Option<&crate::tunnel::TunnelHandle>,
+    destination: SocketAddr,
+    packet: &[u8],
+) -> Result<(), std::io::Error> {
+    if let (Some(tunnel), SocketAddr::V6(dest_v6)) = (userspace_tunnel, destination) {
+        if tunnel.userspace_port.is_some() {
+            let src_port = socket.local_addr()?.port();
+            match tunnel
+                .send_userspace_udp(*dest_v6.ip(), src_port, dest_v6.port(), packet)
+                .await
+            {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(crate::tunnel::TunnelError::Io(err)) => return Err(err),
+                Err(err) => return Err(std::io::Error::other(err)),
+            }
+        }
+    }
+    socket.send_to(packet, destination).await?;
+    Ok(())
 }
 
 impl MediaStreamSession {
@@ -590,16 +645,30 @@ impl MediaStreamSession {
             )
         })?;
         validate_media_endpoint(ip, "receiver_ip")?;
-        let socket = match UdpSocket::bind(SocketAddr::new(ip, options.receiver_port)).await {
-            Ok(sock) => Arc::new(sock),
-            Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => Arc::new(
+        let prefer_loopback = options
+            .userspace_tunnel
+            .as_ref()
+            .is_some_and(|tunnel| tunnel.userspace_port.is_some());
+        let socket = if prefer_loopback {
+            Arc::new(
                 UdpSocket::bind(SocketAddr::new(
                     IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
                     options.receiver_port,
                 ))
                 .await?,
-            ),
-            Err(err) => return Err(err.into()),
+            )
+        } else {
+            match UdpSocket::bind(SocketAddr::new(ip, options.receiver_port)).await {
+                Ok(sock) => Arc::new(sock),
+                Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => Arc::new(
+                    UdpSocket::bind(SocketAddr::new(
+                        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                        options.receiver_port,
+                    ))
+                    .await?,
+                ),
+                Err(err) => return Err(err.into()),
+            }
         };
         Self::negotiate_session(service, kind, options, socket).await
     }
@@ -634,6 +703,7 @@ impl MediaStreamSession {
                 })
         });
         let sender = sender.transpose()?;
+        let userspace_tunnel = options.userspace_tunnel.clone();
         let highest_sequence = Arc::new(AtomicU32::new(0));
         let highest_sequence_seen = Arc::new(AtomicBool::new(false));
         let rtcp_task = match (
@@ -644,6 +714,7 @@ impl MediaStreamSession {
         ) {
             (Some(destination), Some(_port), Some(local_ssrc), Some(remote_ssrc)) => {
                 let socket = Arc::clone(&socket);
+                let rtcp_tunnel = userspace_tunnel.clone();
                 let highest_sequence = Arc::clone(&highest_sequence);
                 let highest_sequence_seen = Arc::clone(&highest_sequence_seen);
                 Some(tokio::spawn(async move {
@@ -658,7 +729,10 @@ impl MediaStreamSession {
                         };
                         let packet =
                             build_rtcp_receiver_report(local_ssrc, remote_ssrc, highest_sequence);
-                        if socket.send_to(&packet, destination).await.is_err() {
+                        if send_rtcp_datagram(&socket, rtcp_tunnel.as_deref(), destination, &packet)
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -669,6 +743,7 @@ impl MediaStreamSession {
         Ok(Self {
             service: service.take(),
             socket,
+            userspace_tunnel,
             kind,
             id: start.client_session_id,
             assembler: RtpAssembler::new(
@@ -842,6 +917,7 @@ impl MediaStreamSession {
             Ok(())
         };
         self.service.take();
+        self.userspace_tunnel.take();
         finish_media_stop(primary, cleanup)
     }
 
@@ -885,6 +961,7 @@ impl MediaStreamSession {
         match (primary, cleanup) {
             (Ok(response), Ok(())) => {
                 self.service.take();
+                self.userspace_tunnel.take();
                 Ok(response)
             }
             (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
@@ -913,7 +990,13 @@ impl MediaStreamSession {
             remote_ssrc,
             self.highest_sequence.load(Ordering::Relaxed),
         );
-        self.socket.send_to(&packet, destination).await?;
+        send_rtcp_datagram(
+            &self.socket,
+            self.userspace_tunnel.as_deref(),
+            destination,
+            &packet,
+        )
+        .await?;
         Ok(())
     }
     /// Send a 12-byte RFC 4585 RTCP Picture Loss Indication (PLI) asking the
@@ -925,7 +1008,13 @@ impl MediaStreamSession {
             return Ok(());
         };
         let packet = build_rtcp_pli(local_ssrc, remote_ssrc);
-        self.socket.send_to(&packet, destination).await?;
+        send_rtcp_datagram(
+            &self.socket,
+            self.userspace_tunnel.as_deref(),
+            destination,
+            &packet,
+        )
+        .await?;
         Ok(())
     }
     /// Pixel decoding/VNC is intentionally not part of this API; callers consume raw units.
@@ -984,6 +1073,7 @@ impl Drop for MediaStreamSession {
             task.abort();
         }
         self.service.take();
+        self.userspace_tunnel.take();
     }
 }
 
@@ -1779,6 +1869,7 @@ mod tests {
             let media = MediaStreamSession {
                 service: Some(DisplayServiceClient::new(client)),
                 socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                userspace_tunnel: None,
                 kind: MediaKind::Video,
                 id: uuid::Uuid::new_v4(),
                 assembler: RtpAssembler::new(MediaKind::Video, 1024, 10),
@@ -2055,6 +2146,7 @@ mod tests {
         let mut session = MediaStreamSession {
             service: Some(DisplayServiceClient::new(client)),
             socket: socket.clone(),
+            userspace_tunnel: None,
             kind: MediaKind::Video,
             id: uuid::Uuid::new_v4(),
             assembler: RtpAssembler::new(MediaKind::Video, 1024, 10),
@@ -2217,6 +2309,7 @@ mod tests {
         let mut session = MediaStreamSession {
             service: Some(DisplayServiceClient::new(client)),
             socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            userspace_tunnel: None,
             kind: MediaKind::Video,
             id: uuid::Uuid::new_v4(),
             assembler: RtpAssembler::new(MediaKind::Video, 1024, 10),
@@ -2519,6 +2612,7 @@ mod tests {
         let session = MediaStreamSession {
             service: Some(DisplayServiceClient::new(client)),
             socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            userspace_tunnel: None,
             kind: MediaKind::Video,
             id: uuid::Uuid::new_v4(),
             assembler: RtpAssembler::new(MediaKind::Video, 1024, 10),
@@ -2536,6 +2630,7 @@ mod tests {
         let session_ready = MediaStreamSession {
             service: Some(DisplayServiceClient::new(client2)),
             socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            userspace_tunnel: None,
             kind: MediaKind::Video,
             id: uuid::Uuid::new_v4(),
             assembler: RtpAssembler::new(MediaKind::Video, 1024, 10),
@@ -2616,6 +2711,7 @@ mod tests {
         let mut session = MediaStreamSession {
             service: Some(DisplayServiceClient::new(client)),
             socket: receiver,
+            userspace_tunnel: None,
             kind: MediaKind::Video,
             id: uuid::Uuid::new_v4(),
             assembler: RtpAssembler::new(MediaKind::Video, 1024, 10),
@@ -2645,5 +2741,104 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, DisplayError::Timeout));
+    }
+
+    #[cfg(feature = "tunnel-userspace")]
+    #[tokio::test]
+    async fn userspace_media_session_routes_rtcp_rr_and_pli_and_receives_rtp() {
+        let (stream, mut peer) = tokio::io::duplex(64 * 1024);
+        let runtime = crate::tunnel::tun::userspace::UserspaceTunDevice::start(
+            "fd00::2", "fd00::1", 1280, stream,
+        )
+        .await
+        .unwrap();
+        let tunnel = Arc::new(crate::tunnel::TunnelHandle::new_userspace(
+            "display-userspace-udp".into(),
+            crate::tunnel::TunnelInfo {
+                server_address: "fd00::1".into(),
+                server_rsd_port: 58783,
+                client_address: "fd00::2".into(),
+                client_mtu: 1280,
+            },
+            runtime,
+        ));
+
+        let (client, _xpc_peer, _open) = crate::test_native::connected_xpc_pair().await;
+        let socket = Arc::new(UdpSocket::bind("[::1]:0").await.unwrap());
+        let local_port = socket.local_addr().unwrap().port();
+        let mut session = MediaStreamSession {
+            service: Some(DisplayServiceClient::new(client)),
+            socket,
+            userspace_tunnel: Some(Arc::clone(&tunnel)),
+            kind: MediaKind::Video,
+            id: uuid::Uuid::new_v4(),
+            assembler: RtpAssembler::new(MediaKind::Video, 4096, 16),
+            sender: Some("[fd00::1]:51234".parse().unwrap()),
+            local_ssrc: Some(0x1122_3344),
+            remote_ssrc: Some(0x5566_7788),
+            highest_sequence: Arc::new(AtomicU32::new(42)),
+            highest_sequence_seen: Arc::new(AtomicBool::new(true)),
+            rtcp_task: None,
+            drain_task: None,
+        };
+
+        // 1. Outbound RTCP Receiver Report and PLI go through the userspace tunnel.
+        session.send_receiver_report().await.unwrap();
+        session.send_pli().await.unwrap();
+
+        let expected_rr = build_rtcp_receiver_report(0x1122_3344, 0x5566_7788, 42);
+        let expected_pli = build_rtcp_pli(0x1122_3344, 0x5566_7788);
+        for expected in [&expected_rr[..], &expected_pli[..]] {
+            let mut hdr = [0u8; 40];
+            tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut hdr))
+                .await
+                .expect("userspace RTCP IPv6 header")
+                .unwrap();
+            assert_eq!(hdr[0] >> 4, 6);
+            assert_eq!(hdr[6], 17);
+            let payload_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+            let mut pkt = vec![0u8; 40 + payload_len];
+            pkt[..40].copy_from_slice(&hdr);
+            peer.read_exact(&mut pkt[40..]).await.unwrap();
+            assert_eq!(
+                &pkt[8..24],
+                &"fd00::2".parse::<std::net::Ipv6Addr>().unwrap().octets()
+            );
+            assert_eq!(
+                &pkt[24..40],
+                &"fd00::1".parse::<std::net::Ipv6Addr>().unwrap().octets()
+            );
+            assert_eq!(u16::from_be_bytes([pkt[40], pkt[41]]), local_port);
+            assert_eq!(u16::from_be_bytes([pkt[42], pkt[43]]), 51234);
+            assert_eq!(&pkt[48..], expected);
+        }
+
+        // 2. Inbound IPv6 UDP RTP packet from device arrives at [::1]:local_port and assembles.
+        let rtp = pkt(7, 90_000, true, &[0x26, 0x01, 0xde, 0xad]);
+        let udp_len = (8 + rtp.len()) as u16;
+        let mut inbound = vec![0u8; 40 + usize::from(udp_len)];
+        inbound[0] = 0x60;
+        inbound[4..6].copy_from_slice(&udp_len.to_be_bytes());
+        inbound[6] = 17;
+        inbound[7] = 64;
+        inbound[8..24].copy_from_slice(&"fd00::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        inbound[24..40].copy_from_slice(&"fd00::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        inbound[40..42].copy_from_slice(&51234u16.to_be_bytes());
+        inbound[42..44].copy_from_slice(&local_port.to_be_bytes());
+        inbound[44..46].copy_from_slice(&udp_len.to_be_bytes());
+        inbound[48..].copy_from_slice(&rtp);
+        peer.write_all(&inbound).await.unwrap();
+
+        let au = session
+            .recv_access_unit(Duration::from_secs(2))
+            .await
+            .unwrap()
+            .expect("assembled video access unit");
+        assert_eq!(au.timestamp, 90_000);
+        assert_eq!(&au.data[..], &[0, 0, 0, 1, 0x26, 0x01, 0xde, 0xad]);
+
+        drop(session);
+        assert_eq!(Arc::strong_count(&tunnel), 1);
+        tunnel.shutdown(Duration::from_secs(2)).await.unwrap();
     }
 }

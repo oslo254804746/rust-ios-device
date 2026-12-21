@@ -16,7 +16,7 @@ pub struct WebInspectorCmd {
 #[derive(clap::Subcommand)]
 pub(super) enum WebInspectorSub {
     OpenedTabs {
-        #[arg(short = 't', long, default_value = "3.0")]
+        #[arg(short = 't', long, default_value = "20.0")]
         timeout: f64,
     },
     Eval {
@@ -33,7 +33,7 @@ pub(super) enum WebInspectorSub {
             help = "Disable lexical console REPL expression rewriting"
         )]
         no_rewrite: bool,
-        #[arg(short = 't', long, default_value = "3.0")]
+        #[arg(short = 't', long, default_value = "20.0")]
         timeout: f64,
     },
     /// Launch an app through Remote Automation and optionally navigate it.
@@ -42,7 +42,7 @@ pub(super) enum WebInspectorSub {
         url: Option<String>,
         #[arg(long, default_value = SAFARI_BUNDLE_ID)]
         bundle_id: String,
-        #[arg(short = 't', long, default_value = "5.0")]
+        #[arg(short = 't', long, default_value = "20.0")]
         timeout: f64,
     },
     /// Evaluate JavaScript line-by-line in an inspectable page.
@@ -68,7 +68,7 @@ pub(super) enum WebInspectorSub {
             help = "Disable lexical console REPL expression rewriting"
         )]
         no_rewrite: bool,
-        #[arg(short = 't', long, default_value = "5.0")]
+        #[arg(short = 't', long, default_value = "20.0")]
         timeout: f64,
     },
     Cdp {
@@ -82,7 +82,7 @@ pub(super) enum WebInspectorSub {
             help = "Disable lexical console REPL expression rewriting for replMode evaluations"
         )]
         no_console_rewrite: bool,
-        #[arg(short = 't', long, default_value = "3.0")]
+        #[arg(short = 't', long, default_value = "20.0")]
         timeout: f64,
         #[command(flatten)]
         access: ServerAccessArgs,
@@ -94,7 +94,7 @@ pub(super) enum WebInspectorSub {
         host: String,
         #[arg(long, default_value_t = 4444)]
         port: u16,
-        #[arg(short = 't', long, default_value = "3.0")]
+        #[arg(short = 't', long, default_value = "20.0")]
         timeout: f64,
         #[command(flatten)]
         access: ServerAccessArgs,
@@ -344,5 +344,32 @@ mod tests {
             "5"
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn default_timeouts_accommodate_webinspectord_cooldown_gate() {
+        let cases: &[(&[&str], f64)] = &[
+            (&["webinspector", "opened-tabs"], 20.0),
+            (&["webinspector", "eval", "1+1", "--page-id", "7"], 20.0),
+            (&["webinspector", "launch"], 20.0),
+            (&["webinspector", "js-shell"], 20.0),
+            (&["webinspector", "cdp"], 20.0),
+            (&["webinspector", "selenium"], 20.0),
+        ];
+        for (argv, expected) in cases {
+            let parsed = TestCli::try_parse_from(*argv).expect("subcommand should parse");
+            let timeout = match parsed.command {
+                WebInspectorSub::OpenedTabs { timeout }
+                | WebInspectorSub::Eval { timeout, .. }
+                | WebInspectorSub::Launch { timeout, .. }
+                | WebInspectorSub::JsShell { timeout, .. }
+                | WebInspectorSub::Cdp { timeout, .. }
+                | WebInspectorSub::Selenium { timeout, .. } => timeout,
+            };
+            assert_eq!(
+                timeout, *expected,
+                "unexpected default timeout for {argv:?}"
+            );
+        }
     }
 }

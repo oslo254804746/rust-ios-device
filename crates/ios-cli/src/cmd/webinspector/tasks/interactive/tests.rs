@@ -1235,3 +1235,237 @@ async fn lifecycle_shell_input_restoration_failure_preserves_primary_and_is_obse
         assert_eq!(trace.unwrap().teardowns, 1);
     }
 }
+
+#[tokio::test]
+async fn lifecycle_shell_settles_top_level_await_and_mixes_sync_expressions() {
+    let raw = r#"await Promise.resolve("ok-27.3")"#;
+    let prepared = super::super::super::shell::prepare_shell_expression(raw, false);
+    assert!(prepared.awaited);
+
+    for json in [false, true] {
+        let (source, stream) = fixture(FlushFault::None);
+        let config = options(json);
+        let mut output = Vec::new();
+        let input = format!("{raw}\n6*7\n.exit\n");
+        let (result, trace) = bounded(async {
+            tokio::join!(
+                run(
+                    &source,
+                    Some("owned-explicit".into()),
+                    &config,
+                    false,
+                    |item| record(&mut output, item),
+                    pending_signal(),
+                    || Ok(input.as_bytes()),
+                    |_| Ok(()),
+                    CLEANUP_BUDGET
+                ),
+                peer(
+                    stream,
+                    PeerPolicy {
+                        expressions: vec![prepared.expression.clone(), "6*7".into()],
+                        eval_return_by_value: vec![false, true],
+                        eval_results: vec![
+                            json!({
+                                "result": {
+                                    "type": "object",
+                                    "subtype": "promise",
+                                    "objectId": "shell-promise-1"
+                                },
+                                "wasThrown": false
+                            }),
+                            json!({"result": {"type": "number", "value": 42}}),
+                        ],
+                        await_promise_id: Some("shell-promise-1".into()),
+                        await_promise_result: Some(json!({
+                            "result": {"type": "string", "value": "ok-27.3"},
+                            "wasThrown": false
+                        })),
+                        ..Default::default()
+                    }
+                )
+            )
+        })
+        .await;
+        result.unwrap();
+        let trace = trace.unwrap();
+        assert_eq!(
+            trace.methods,
+            [
+                "Runtime.evaluate",
+                "Runtime.awaitPromise",
+                "Runtime.evaluate"
+            ]
+        );
+        assert_eq!(trace.teardowns, 1);
+        assert!(source.dropped.load(Ordering::SeqCst));
+        if json {
+            assert_eq!(output.len(), 3);
+            assert_eq!(
+                serde_json::from_str::<Value>(out(&output[1])).unwrap(),
+                json!({
+                    "kind": "result",
+                    "expression": raw,
+                    "result": {
+                        "id": 2,
+                        "result": {"result": {"type": "string", "value": "ok-27.3"}, "wasThrown": false}
+                    }
+                })
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(out(&output[2])).unwrap(),
+                json!({
+                    "kind": "result",
+                    "expression": "6*7",
+                    "result": {
+                        "id": 3,
+                        "result": {"result": {"type": "number", "value": 42}}
+                    }
+                })
+            );
+        } else {
+            assert_eq!(
+                output[1..],
+                [Output::Out("ok-27.3".into()), Output::Out("42".into())]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_shell_rejected_top_level_await_respects_continue_on_error() {
+    let raw = r#"await Promise.reject("rejected-27.3")"#;
+    let prepared = super::super::super::shell::prepare_shell_expression(raw, false);
+    assert!(prepared.awaited);
+
+    for json in [false, true] {
+        for keep_going in [false, true] {
+            let (source, stream) = fixture(FlushFault::None);
+            let mut config = options(json);
+            config.continue_on_error = keep_going;
+            let mut output = Vec::new();
+            let input = format!("{raw}\n6*7\n.exit\n");
+            let (result, trace) = bounded(async {
+                tokio::join!(
+                    run(
+                        &source,
+                        Some("owned-explicit".into()),
+                        &config,
+                        false,
+                        |item| record(&mut output, item),
+                        pending_signal(),
+                        || Ok(input.as_bytes()),
+                        |_| Ok(()),
+                        CLEANUP_BUDGET
+                    ),
+                    peer(
+                        stream,
+                        PeerPolicy {
+                            expressions: vec![prepared.expression.clone(), "6*7".into()],
+                            eval_return_by_value: vec![false, true],
+                            eval_results: vec![
+                                json!({
+                                    "result": {
+                                        "type": "object",
+                                        "subtype": "promise",
+                                        "objectId": "shell-promise-reject"
+                                    },
+                                    "wasThrown": false
+                                }),
+                                json!({"result": {"type": "number", "value": 42}}),
+                            ],
+                            await_promise_id: Some("shell-promise-reject".into()),
+                            await_promise_result: Some(json!({
+                                "result": {"type": "string", "value": "rejected-27.3"},
+                                "wasThrown": true
+                            })),
+                            ..Default::default()
+                        }
+                    )
+                )
+            })
+            .await;
+            let trace = trace.unwrap();
+            assert_eq!(trace.teardowns, 1);
+            assert!(source.dropped.load(Ordering::SeqCst));
+            if keep_going {
+                result.unwrap();
+                assert_eq!(
+                    trace.methods,
+                    [
+                        "Runtime.evaluate",
+                        "Runtime.awaitPromise",
+                        "Runtime.evaluate"
+                    ]
+                );
+                assert_eq!(output.len(), 3);
+                if json {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(out(&output[1])).unwrap(),
+                        json!({"kind": "error", "expression": raw, "error": "rejected-27.3"})
+                    );
+                    assert_eq!(
+                        serde_json::from_str::<Value>(out(&output[2])).unwrap()["result"]["result"]
+                            ["result"]["value"],
+                        42
+                    );
+                } else {
+                    assert_eq!(
+                        output[1..],
+                        [
+                            Output::Error("rejected-27.3".into()),
+                            Output::Out("42".into())
+                        ]
+                    );
+                }
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "webinspector evaluate error: rejected-27.3"
+                );
+                assert_eq!(trace.methods, ["Runtime.evaluate", "Runtime.awaitPromise"]);
+                assert_eq!(output.len(), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_shell_no_rewrite_sends_raw_await_without_await_promise() {
+    let raw = r#"await Promise.resolve("raw")"#;
+    let (source, stream) = fixture(FlushFault::None);
+    let mut config = options(false);
+    config.no_rewrite = true;
+    let mut output = Vec::new();
+    let input = format!("{raw}\n.exit\n");
+    let (result, trace) = bounded(async {
+        tokio::join!(
+            run(
+                &source,
+                Some("owned-explicit".into()),
+                &config,
+                false,
+                |item| record(&mut output, item),
+                pending_signal(),
+                || Ok(input.as_bytes()),
+                |_| Ok(()),
+                CLEANUP_BUDGET
+            ),
+            peer(
+                stream,
+                PeerPolicy {
+                    expressions: vec![raw.to_string()],
+                    eval_return_by_value: vec![true],
+                    ..Default::default()
+                }
+            )
+        )
+    })
+    .await;
+    result.unwrap();
+    let trace = trace.unwrap();
+    assert_eq!(trace.methods, ["Runtime.evaluate"]);
+    assert_eq!(trace.teardowns, 1);
+    assert_eq!(output[1..], [Output::Out("42".into())]);
+    assert!(source.dropped.load(Ordering::SeqCst));
+}

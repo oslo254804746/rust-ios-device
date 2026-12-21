@@ -532,16 +532,14 @@ async fn build_selenium_runtime(server: &ServerState) -> Result<SeleniumRuntime>
     budget
         .drive(
             Box::pin(async {
-                let InspectorConnection { device, stream } = server
+                let mut connection = server
                     .source
                     .connect(&server.udid, budget.remaining()?)
                     .await?;
-                let mut client = WebInspectorClient::new(stream);
-                if device.is_some() {
-                    client.set_send_trailing_blank_frame(true);
-                }
-                let remaining = budget.cap(&mut client)?;
-                client.start_preserving_errors(remaining).await?;
+                connection.start_if_needed(budget).await?;
+                let InspectorConnection {
+                    device, mut client, ..
+                } = connection;
                 budget.cap(&mut client)?;
                 client
                     .open_application_pages(super::PAGE_DISCOVERY_IDLE)

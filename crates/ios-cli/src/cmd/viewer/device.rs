@@ -39,6 +39,8 @@ pub struct DeviceInput {
     touch_service_id: u64,
     bound_unique_id: Option<String>,
     touch_service_resolved: bool,
+    hevc_stream_active: bool,
+    tun_mode: Option<ios_core::TunMode>,
     pub rotation_degrees: u16,
     pub dimensions: (u16, u16),
     pub share_clipboard: bool,
@@ -71,6 +73,8 @@ impl DeviceInput {
             touch_service_id: DEFAULT_TOUCHSCREEN_SERVICE_ID,
             bound_unique_id: None,
             touch_service_resolved: false,
+            hevc_stream_active: false,
+            tun_mode: None,
             rotation_degrees: 0,
             dimensions: (0, 0),
             share_clipboard,
@@ -81,6 +85,16 @@ impl DeviceInput {
         let initial = display_target.borrow().clone();
         self.rotation_degrees = initial.rotation_degrees;
         self.display_target = Some(display_target);
+        self
+    }
+
+    pub fn with_hevc_stream(mut self, active: bool) -> Self {
+        self.hevc_stream_active = active;
+        self
+    }
+
+    pub fn with_tun_mode(mut self, mode: Option<ios_core::TunMode>) -> Self {
+        self.tun_mode = mode;
         self
     }
 
@@ -138,20 +152,43 @@ impl DeviceInput {
             return Ok(());
         }
         let (display_id, _unique_id) = self.sync_display_target();
-        let device = match self
-            .native
-            .connect(&self.udid, ios_core::TunMode::Kernel)
+        if self.hevc_stream_active {
+            // The HEVC producer already maintains the active displayservice
+            // video stream required to authorize Universal HID. Starting a
+            // second video stream here would trigger dtremotedisplayd's
+            // duplicate-stream replacement and interrupt the viewer's stream.
+            let preferred = Some(self.tun_mode.unwrap_or(ios_core::TunMode::Userspace));
+            let (device, mode) = super::connect_display_tunnel(
+                &self.native,
+                &self.udid,
+                preferred,
+                OPERATION_TIMEOUT,
+            )
             .await
-        {
-            Ok(device) => device,
-            Err(kernel_err) => self
-                .native
-                .connect(&self.udid, ios_core::TunMode::Userspace)
-                .await
-                .with_context(|| {
-                    format!("viewer HID tunnel setup failed (kernel error: {kernel_err:#})")
-                })?,
-        };
+            .context("viewer HID tunnel setup failed")?;
+            self.tun_mode = Some(mode);
+            let (xpc, metadata) = device
+                .connect_xpc_service_with_metadata(ios_core::hid::UNIVERSAL_SERVICE_NAME)
+                .await?;
+            self.device = Some(device);
+            self.universal = Some(UniversalHidServiceClient::from_resolved_metadata(
+                xpc, &metadata,
+            )?);
+            return Ok(());
+        }
+        let (device, mode) = super::connect_display_tunnel(
+            &self.native,
+            &self.udid,
+            self.tun_mode,
+            OPERATION_TIMEOUT,
+        )
+        .await
+        .context("viewer HID tunnel setup failed")?;
+        self.tun_mode = Some(mode);
+        let userspace_tunnel = device
+            .tunnel_handle()
+            .filter(|tunnel| tunnel.userspace_port.is_some())
+            .cloned();
         let sender_ip = device
             .server_address()
             .context("missing tunnel device address")?
@@ -174,6 +211,7 @@ impl DeviceInput {
                     sender_ip,
                     receiver_ip,
                     display_id,
+                    userspace_tunnel,
                     ..MediaStreamOptions::default()
                 },
             )

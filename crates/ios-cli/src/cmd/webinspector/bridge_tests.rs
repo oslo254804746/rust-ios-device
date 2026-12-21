@@ -67,10 +67,7 @@ impl InspectorSource for SyntheticSource {
                     .unwrap()
                     .push(tokio::spawn(fake_service(peer, self.page_id.unwrap_or(1))));
             }
-            Ok(InspectorConnection {
-                device: None,
-                stream: Box::new(stream),
-            })
+            Ok(InspectorConnection::from_stream(Box::new(stream)))
         })
     }
 }

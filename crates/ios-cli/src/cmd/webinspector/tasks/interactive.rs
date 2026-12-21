@@ -27,7 +27,7 @@ use super::super::{
 use super::{
     control::{self, Budget},
     input::Input,
-    session_owner::{cap, cleanup, Session, CLEANUP_BUDGET},
+    session_owner::{cap, cleanup, evaluate_shell_expression, Session, CLEANUP_BUDGET},
     source::{Connection, DeviceSource, Source},
 };
 
@@ -154,13 +154,13 @@ async fn run_owned<R: AsyncRead + Unpin, F: Future<Output = std::io::Result<()>>
         .await?;
     let Connection {
         device,
-        stream,
+        mut client,
+        started,
         uses_rsd,
     } = setup
         .drive(source.connect(&udid, setup), signal.as_mut())
         .await?;
-    let mut client = WebInspectorClient::new(stream);
-    if device.is_some() {
+    if device.is_some() && !started {
         client.set_send_trailing_blank_frame(true);
     }
     let mut owner = Session::None;
@@ -168,6 +168,7 @@ async fn run_owned<R: AsyncRead + Unpin, F: Future<Output = std::io::Result<()>>
         .drive(
             Box::pin(initialize(
                 &mut client,
+                started,
                 &mut owner,
                 options,
                 setup,
@@ -222,14 +223,17 @@ async fn emit_budgeted(
 
 async fn initialize(
     client: &mut WebInspectorClient<ServiceStream>,
+    started: bool,
     owner: &mut Session,
     options: &Options<'_>,
     budget: Budget,
     uses_rsd: bool,
     emit: &mut impl FnMut(Emission<'_>) -> Result<()>,
 ) -> Result<()> {
-    let remaining = cap(client, budget)?;
-    client.start_preserving_errors(remaining).await?;
+    if !started {
+        let remaining = cap(client, budget)?;
+        client.start_preserving_errors(remaining).await?;
+    }
     let bundle = if options.open_safari {
         options.bundle_id.or(Some(SAFARI_BUNDLE_ID))
     } else {
@@ -378,18 +382,10 @@ async fn evaluate(
     else {
         return Err(anyhow!("webinspector shell session is not attached"));
     };
-    let remaining = cap(client, budget)?;
     // Only a completed response may continue. Wire/codec/deadline/I/O failures
     // propagate even when --continue-on-error is true, preserving their source.
-    let rewritten = super::super::shell::prepare_shell_expression(expression, options.no_rewrite);
-    let response = session
-        .send_command_and_wait(
-            client,
-            "Runtime.evaluate",
-            runtime_evaluate_params(&rewritten),
-            remaining,
-        )
-        .await?;
+    let response =
+        evaluate_shell_expression(client, session, expression, options.no_rewrite, budget).await?;
     if let Some(error) = runtime_evaluation_error(&response) {
         if !options.continue_on_error {
             return Err(anyhow!("webinspector evaluate error: {error}"));

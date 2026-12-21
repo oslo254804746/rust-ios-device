@@ -662,7 +662,9 @@ pub fn parse_report_bytes(path: &str, data: &[u8]) -> Result<ParsedCrashReport, 
 }
 
 /// Parse an IPS JSON v2 report (`bug_type` `288` stackshot, `210` kernel panic,
-/// spindump, or `309` crash report) into a typed multi-process view.
+/// spindump, or `309` crash report) or a plain-text Apple spindump / resource
+/// exception `.ips` report (`bug_type` `145` disk writes, `202`/`206` CPU usage,
+/// `142` wakeups, `90`, etc.) into a typed multi-process view.
 pub fn parse_ips_report_bytes(
     path: &str,
     data: &[u8],
@@ -677,20 +679,43 @@ pub fn parse_ips_report_bytes(
     let (header_text, body_text) = text
         .split_once('\n')
         .ok_or_else(|| CrashReportError::Protocol(".ips report is missing its JSON body".into()))?;
-    let header: serde_json::Value = serde_json::from_str(header_text.trim())
-        .map_err(|error| report_parse_error("decode IPS report header JSON", error))?;
+    let header: serde_json::Value = match serde_json::from_str(header_text.trim()) {
+        Ok(header) => header,
+        Err(header_err) => {
+            if text.trim_start().starts_with("Date/Time:") && is_strong_text_spindump(text) {
+                return parse_text_spindump_ips(
+                    path,
+                    serde_json::Value::Object(serde_json::Map::new()),
+                    text,
+                );
+            }
+            return Err(report_parse_error(
+                "decode IPS report header JSON",
+                header_err,
+            ));
+        }
+    };
+    if !header.is_object() {
+        return Err(CrashReportError::Protocol(
+            ".ips header and body must be JSON objects".into(),
+        ));
+    }
+
+    let header_bug_type = first_string(&[&header], &["bug_type"]);
     let body: serde_json::Value = match serde_json::from_str(body_text.trim()) {
         Ok(body) => body,
         Err(orig_err) => {
             if let Some(repaired) = repair_embedded_panic_newline(body_text) {
                 serde_json::from_str(repaired.trim())
                     .map_err(|error| report_parse_error("decode IPS report body JSON", error))?
+            } else if is_text_spindump_body(header_bug_type.as_deref(), body_text) {
+                return parse_text_spindump_ips(path, header, body_text);
             } else {
                 return Err(report_parse_error("decode IPS report body JSON", orig_err));
             }
         }
     };
-    if !header.is_object() || !body.is_object() {
+    if !body.is_object() {
         return Err(CrashReportError::Protocol(
             ".ips header and body must be JSON objects".into(),
         ));
@@ -768,13 +793,39 @@ fn repair_embedded_panic_newline(body_text: &str) -> Option<String> {
     Some(repaired)
 }
 
+fn is_spindump_bug_type(bug_type: Option<&str>) -> bool {
+    matches!(
+        bug_type,
+        Some(
+            "11" | "12"
+                | "17"
+                | "22"
+                | "25"
+                | "45"
+                | "90"
+                | "142"
+                | "145"
+                | "185"
+                | "202"
+                | "206"
+                | "207"
+                | "222"
+                | "223"
+                | "228"
+                | "239"
+                | "243"
+                | "302"
+                | "310"
+                | "328"
+        )
+    )
+}
+
 fn classify_ips_kind(bug_type: Option<&str>, body: &serde_json::Value) -> IpsReportKind {
     match bug_type {
         Some("288" | "186" | "188" | "509") => IpsReportKind::Stackshot,
         Some("210" | "110" | "151" | "10") => IpsReportKind::KernelPanic,
-        Some("11" | "45" | "207" | "222" | "223" | "228" | "310" | "328") => {
-            IpsReportKind::Spindump
-        }
+        bt if is_spindump_bug_type(bt) => IpsReportKind::Spindump,
         Some("309" | "109" | "327" | "385") => IpsReportKind::Crash,
         _ if body.get("panicString").is_some() => IpsReportKind::KernelPanic,
         _ if body.get("callTree").is_some() || body.get("spindump").is_some() => {
@@ -784,6 +835,966 @@ fn classify_ips_kind(bug_type: Option<&str>, body: &serde_json::Value) -> IpsRep
         Some(other) => IpsReportKind::Other(other.to_string()),
         None => IpsReportKind::Other("unknown".to_string()),
     }
+}
+
+fn strip_spindump_binary_section(text: &str) -> &str {
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == "Spindump binary format" {
+            return &text[..offset];
+        }
+        offset += line.len();
+    }
+    text
+}
+
+fn is_heaviest_stack_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed == "Heaviest stack for the target process:"
+        || (trimmed.starts_with("Heaviest stack") && trimmed.ends_with(':'))
+}
+
+fn is_strong_text_spindump(text: &str) -> bool {
+    let text = strip_spindump_binary_section(text);
+    let mut has_process_header = false;
+    let mut has_duration_or_steps = false;
+    let mut has_spindump_frame = false;
+    for line in text.lines().take(MAX_CRASH_REPORT_LINES) {
+        if line.starts_with("Powerstats for:")
+            || is_heaviest_stack_header(line)
+            || line.starts_with("Event:")
+            || line.starts_with("Data Source:")
+            || parse_spindump_thread_header(line).is_some()
+        {
+            return true;
+        }
+        if parse_spindump_process_header(line).is_some() {
+            has_process_header = true;
+        } else if line.starts_with("Duration:") || line.starts_with("Steps:") {
+            has_duration_or_steps = true;
+        } else if let Some(parsed_line) = parse_spindump_stack_line(line) {
+            if parsed_line.text.contains(" [0x") || parsed_line.text.contains(" [0X") {
+                has_spindump_frame = true;
+            }
+        }
+        if has_process_header && (has_duration_or_steps || has_spindump_frame) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_spindump_header_field(text: &str) -> bool {
+    for line in text.lines().take(64) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("Date/Time:")
+            || trimmed.starts_with("Command:")
+            || trimmed.starts_with("Event:")
+            || trimmed.starts_with("OS Version:")
+            || trimmed.starts_with("Hardware model:")
+            || trimmed.starts_with("Hardware Model:")
+            || trimmed.starts_with("Duration:")
+            || trimmed.starts_with("Powerstats for:")
+            || trimmed.starts_with("Process:")
+            || trimmed.starts_with("Incident Identifier:")
+            || is_heaviest_stack_header(line)
+            || trimmed == "Binary Images:"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_text_spindump_body(bug_type: Option<&str>, body_text: &str) -> bool {
+    let trimmed = body_text.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return false;
+    }
+    let text = strip_spindump_binary_section(body_text);
+    is_strong_text_spindump(text)
+        || (is_spindump_bug_type(bug_type) && has_spindump_header_field(text))
+}
+
+struct SpindumpImageEntry {
+    start: u64,
+    end: Option<u64>,
+    global_index: usize,
+    image: CrashImage,
+}
+
+struct SpindumpThreadHeader {
+    tids: Vec<u64>,
+    name: Option<String>,
+    queue: Option<String>,
+    details: Vec<String>,
+}
+
+struct ParsedSpindumpStackLine<'a> {
+    starred: bool,
+    text: &'a str,
+}
+
+struct RawSpindumpFrame {
+    frame: IpsFrame,
+    state: Option<String>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct SpindumpImageKey {
+    uuid: Option<String>,
+    base: u64,
+    path: Option<String>,
+}
+
+fn parse_text_spindump_ips(
+    path: &str,
+    header: serde_json::Value,
+    body_text: &str,
+) -> Result<ParsedIpsReport, CrashReportError> {
+    let text_body = strip_spindump_binary_section(body_text);
+    let mut all_lines = Vec::new();
+    for (line_number, line) in text_body.lines().enumerate() {
+        if line_number >= MAX_CRASH_REPORT_LINES {
+            return Err(CrashReportError::Protocol(
+                "spindump report has too many lines".into(),
+            ));
+        }
+        if line.len() > MAX_CRASH_REPORT_LINE_BYTES {
+            return Err(CrashReportError::Protocol(
+                "spindump report line is too long".into(),
+            ));
+        }
+        all_lines.push(line);
+    }
+
+    let mut sections: Vec<Vec<&str>> = vec![Vec::new()];
+    for line in all_lines {
+        if parse_spindump_process_header(line).is_some() {
+            sections.push(Vec::new());
+        }
+        if let Some(current) = sections.last_mut() {
+            current.push(line);
+        }
+    }
+
+    let section0 = &sections[0];
+    let heaviest_pos = section0
+        .iter()
+        .position(|line| is_heaviest_stack_header(line));
+    let section0_images_pos = section0
+        .iter()
+        .position(|line| line.trim() == "Binary Images:");
+    let fields_end = heaviest_pos
+        .into_iter()
+        .chain(section0_images_pos)
+        .min()
+        .unwrap_or(section0.len());
+    let top_fields = parse_spindump_fields(&section0[..fields_end]);
+
+    let mut heaviest_raw_frames = Vec::new();
+    if let Some(pos) = heaviest_pos {
+        let stop_at = section0_images_pos
+            .filter(|&img_pos| img_pos > pos)
+            .unwrap_or(section0.len());
+        for &line in &section0[pos + 1..stop_at] {
+            if let Some(stack_line) = parse_spindump_stack_line(line) {
+                heaviest_raw_frames.push(parse_spindump_frame_text(
+                    stack_line.text,
+                    stack_line.starred,
+                ));
+            } else if !heaviest_raw_frames.is_empty() && line.trim().is_empty() {
+                break;
+            }
+        }
+    }
+
+    let mut all_images: Vec<CrashImage> = Vec::new();
+    let mut image_index_map: HashMap<SpindumpImageKey, usize> = HashMap::new();
+
+    let mut register_images = |lines: &[&str]| -> Vec<SpindumpImageEntry> {
+        let mut entries = Vec::new();
+        for &line in lines {
+            let Some((start, end, img)) = parse_spindump_binary_image_line(line) else {
+                continue;
+            };
+            let key = SpindumpImageKey {
+                uuid: img.uuid.clone(),
+                base: start,
+                path: img.path.clone(),
+            };
+            let global_index = *image_index_map.entry(key).or_insert_with(|| {
+                let idx = all_images.len();
+                all_images.push(img.clone());
+                idx
+            });
+            entries.push(SpindumpImageEntry {
+                start,
+                end,
+                global_index,
+                image: img,
+            });
+        }
+        entries
+    };
+
+    let section0_images = section0_images_pos
+        .map(|pos| register_images(&section0[pos + 1..]))
+        .unwrap_or_default();
+
+    let mut processes: Vec<IpsProcess> = Vec::new();
+    let mut process_image_tables: Vec<Vec<SpindumpImageEntry>> = Vec::new();
+
+    for proc_lines in &sections[1..] {
+        let Some((proc_name, proc_pid)) = proc_lines
+            .first()
+            .and_then(|line| parse_spindump_process_header(line))
+        else {
+            continue;
+        };
+        let images_pos = proc_lines
+            .iter()
+            .position(|line| line.trim() == "Binary Images:")
+            .unwrap_or(proc_lines.len());
+        let thread_starts: Vec<usize> = proc_lines[..images_pos]
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(idx, line)| parse_spindump_thread_header(line).map(|_| idx))
+            .collect();
+        let stack_start = proc_lines[..images_pos]
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(idx, line)| parse_spindump_stack_line(line).map(|_| idx))
+            .unwrap_or(images_pos);
+        let proc_fields_end = thread_starts
+            .first()
+            .copied()
+            .unwrap_or(images_pos)
+            .min(stack_start);
+        let proc_fields = parse_spindump_fields(&proc_lines[1..proc_fields_end]);
+        let proc_img_entries = if images_pos < proc_lines.len() {
+            register_images(&proc_lines[images_pos + 1..])
+        } else {
+            Vec::new()
+        };
+
+        let mut threads = Vec::new();
+        if !thread_starts.is_empty() {
+            for (idx, &start) in thread_starts.iter().enumerate() {
+                let end = thread_starts.get(idx + 1).copied().unwrap_or(images_pos);
+                let Some(th) = parse_spindump_thread_header(proc_lines[start]) else {
+                    continue;
+                };
+                let raw_frames = parse_spindump_frames_slice(&proc_lines[start + 1..end]);
+                let (frames, mut states, mut running) =
+                    finalize_spindump_frames(raw_frames, &proc_img_entries);
+                for detail in th.details {
+                    if detail.to_ascii_lowercase().contains("running") {
+                        running = true;
+                    }
+                    if !states.contains(&detail) {
+                        states.push(detail);
+                    }
+                }
+                threads.push(IpsThread {
+                    id: th.tids.first().copied(),
+                    name: th.name,
+                    queue: th.queue,
+                    triggered: false,
+                    state: states,
+                    running,
+                    frames,
+                });
+            }
+        } else if stack_start < images_pos {
+            let raw_frames = parse_spindump_frames_slice(&proc_lines[stack_start..images_pos]);
+            let (frames, states, running) = finalize_spindump_frames(raw_frames, &proc_img_entries);
+            if !frames.is_empty() {
+                let name = spindump_field(&proc_fields, "Num samples")
+                    .map(|samples| format!("samples: {samples}"))
+                    .or_else(|| Some("call tree".to_string()));
+                threads.push(IpsThread {
+                    id: None,
+                    name,
+                    queue: None,
+                    triggered: false,
+                    state: states,
+                    running,
+                    frames,
+                });
+            }
+        }
+
+        let resident_memory_bytes =
+            spindump_field(&proc_fields, "Footprint").and_then(|val| parse_footprint_bytes(&val));
+        let proc_crash_images = proc_img_entries
+            .iter()
+            .map(|entry| entry.image.clone())
+            .collect();
+        process_image_tables.push(proc_img_entries);
+        processes.push(IpsProcess {
+            pid: proc_pid,
+            name: proc_name,
+            resident_memory_bytes,
+            times_throttled: None,
+            threads,
+            images: proc_crash_images,
+        });
+    }
+
+    let command = spindump_field(&top_fields, "Command")
+        .or_else(|| first_string(&[&header], &["name", "app_name", "procName", "processName"]));
+    let target_pid = spindump_field(&top_fields, "PID")
+        .and_then(|val| val.parse::<u64>().ok())
+        .or_else(|| first_u64(&[&header], &["pid", "processId"]));
+
+    if !heaviest_raw_frames.is_empty() {
+        let target_idx = target_pid
+            .and_then(|pid| processes.iter().position(|p| p.pid == Some(pid)))
+            .or_else(|| {
+                command.as_deref().and_then(|cmd| {
+                    processes
+                        .iter()
+                        .position(|p| p.name.eq_ignore_ascii_case(cmd))
+                })
+            })
+            .or_else(|| (!processes.is_empty()).then_some(0));
+
+        if let Some(idx) = target_idx {
+            let table = if !process_image_tables[idx].is_empty() {
+                &process_image_tables[idx]
+            } else {
+                &section0_images
+            };
+            let (frames, states, running) = finalize_spindump_frames(heaviest_raw_frames, table);
+            processes[idx].threads.insert(
+                0,
+                IpsThread {
+                    id: None,
+                    name: Some("heaviest stack".to_string()),
+                    queue: None,
+                    triggered: true,
+                    state: states,
+                    running,
+                    frames,
+                },
+            );
+        } else {
+            let (frames, states, running) =
+                finalize_spindump_frames(heaviest_raw_frames, &section0_images);
+            processes.push(IpsProcess {
+                pid: target_pid,
+                name: command.clone().unwrap_or_else(|| "unknown".to_string()),
+                resident_memory_bytes: None,
+                times_throttled: None,
+                threads: vec![IpsThread {
+                    id: None,
+                    name: Some("heaviest stack".to_string()),
+                    queue: None,
+                    triggered: true,
+                    state: states,
+                    running,
+                    frames,
+                }],
+                images: section0_images.into_iter().map(|e| e.image).collect(),
+            });
+        }
+    } else if processes.is_empty() && (command.is_some() || target_pid.is_some()) {
+        processes.push(IpsProcess {
+            pid: target_pid,
+            name: command.clone().unwrap_or_else(|| "unknown".to_string()),
+            resident_memory_bytes: None,
+            times_throttled: None,
+            threads: Vec::new(),
+            images: section0_images.into_iter().map(|e| e.image).collect(),
+        });
+    }
+
+    let bug_type = first_string(&[&header], &["bug_type"]);
+    let incident_id = first_string(&[&header], &["incident_id", "incidentId"])
+        .or_else(|| spindump_field(&top_fields, "Incident Identifier"));
+    let timestamp = first_string(&[&header], &["timestamp", "date", "captureTime"])
+        .or_else(|| spindump_field(&top_fields, "Date/Time"))
+        .or_else(|| spindump_field(&top_fields, "End time"));
+    let os_version = spindump_field(&top_fields, "OS Version")
+        .or_else(|| first_string(&[&header], &["os_version", "osVersion"]));
+    let product_type = spindump_field(&top_fields, "Hardware model")
+        .or_else(|| spindump_field(&top_fields, "Hardware Model"))
+        .or_else(|| first_string(&[&header], &["modelCode", "productType", "machine"]));
+    let exception = spindump_field(&top_fields, "Event")
+        .or_else(|| spindump_field(&top_fields, "Exception Type"));
+    let termination = spindump_field(&top_fields, "Termination Reason").or_else(|| {
+        spindump_field(&top_fields, "Action taken").filter(|val| !val.eq_ignore_ascii_case("none"))
+    });
+
+    let mut fields_json = serde_json::Map::new();
+    for (k, v) in &top_fields {
+        fields_json.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+
+    Ok(ParsedIpsReport {
+        path: path.to_string(),
+        bug_type,
+        kind: IpsReportKind::Spindump,
+        incident_id,
+        timestamp,
+        os_version,
+        product_type,
+        exception,
+        termination,
+        triggered_thread: None,
+        images: all_images,
+        processes,
+        panic: None,
+        raw: serde_json::json!({
+            "header": header,
+            "fields": fields_json,
+            "text": body_text,
+        }),
+    })
+}
+
+fn parse_spindump_fields(lines: &[&str]) -> Vec<(String, String)> {
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for &line in lines {
+        let Some(first) = line.chars().next() else {
+            continue;
+        };
+        if first.is_whitespace() || first == ':' {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || fields.iter().any(|(k, _)| k == key) {
+            continue;
+        }
+        fields.push((key.to_string(), value.trim().to_string()));
+    }
+    fields
+}
+
+fn spindump_field(fields: &[(String, String)], key: &str) -> Option<String> {
+    fields
+        .iter()
+        .find(|(k, _)| k == key)
+        .and_then(|(_, v)| nonempty(v))
+}
+
+fn parse_spindump_process_header(line: &str) -> Option<(String, Option<u64>)> {
+    let rest = line
+        .strip_prefix("Powerstats for:")
+        .or_else(|| line.strip_prefix("Process:"))?;
+    let mut rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(prefix) = strip_trailing_unique_pid(rest) {
+        rest = prefix.trim_end();
+    }
+    let (name, pid) = if let Some(stripped) = rest.strip_suffix(']') {
+        if let Some((before, pid_str)) = stripped.rsplit_once(" [") {
+            if let Ok(pid) = pid_str.parse::<u64>() {
+                (before.trim(), Some(pid))
+            } else {
+                (rest, None)
+            }
+        } else {
+            (rest, None)
+        }
+    } else {
+        (rest, None)
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), pid))
+}
+
+fn strip_trailing_unique_pid(s: &str) -> Option<&str> {
+    let stripped = s.strip_suffix(']')?;
+    let (before, tail) = stripped.rsplit_once(" [unique pid ")?;
+    if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+        Some(before)
+    } else {
+        None
+    }
+}
+
+fn parse_spindump_thread_header(line: &str) -> Option<SpindumpThreadHeader> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 4 {
+        return None;
+    }
+    let rest = line[leading_spaces..].strip_prefix("Thread ")?;
+    let (ids_part, tail) = match rest.find(char::is_whitespace) {
+        Some(pos) => (&rest[..pos], rest[pos..].trim()),
+        None => (rest, ""),
+    };
+    if !(ids_part.starts_with("0x") || ids_part.starts_with("0X")) {
+        return None;
+    }
+    let mut tids = Vec::new();
+    for token in ids_part.split(',') {
+        tids.push(parse_prefixed_hex_u64(token)?);
+    }
+    if tids.is_empty() {
+        return None;
+    }
+
+    let mut name = None;
+    let mut queue = None;
+    let mut details = Vec::new();
+    if !tail.is_empty() {
+        for raw_segment in tail.split("    ") {
+            let segment = raw_segment.trim();
+            if segment.is_empty() {
+                continue;
+            }
+            if let Some(inner) = segment
+                .strip_prefix("Thread name \"")
+                .and_then(|s| s.strip_suffix('"'))
+            {
+                name = nonempty(inner);
+            } else if let Some(after_q) = segment.strip_prefix("DispatchQueue \"") {
+                if let Some((qname, _)) = after_q.split_once('"') {
+                    queue = nonempty(qname);
+                } else {
+                    details.push(segment.to_string());
+                }
+            } else {
+                details.push(segment.to_string());
+            }
+        }
+    }
+
+    Some(SpindumpThreadHeader {
+        tids,
+        name,
+        queue,
+        details,
+    })
+}
+
+fn parse_spindump_stack_line(line: &str) -> Option<ParsedSpindumpStackLine<'_>> {
+    let spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if spaces == 0 {
+        return None;
+    }
+    let rest = &line[spaces..];
+    let (starred, rest) = if let Some(after_star) = rest.strip_prefix('*') {
+        (true, after_star)
+    } else {
+        (false, rest)
+    };
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 {
+        return None;
+    }
+    let after_digits = &rest[digit_len..];
+    let ws_len = after_digits
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    if ws_len == 0 {
+        return None;
+    }
+    let text = after_digits[ws_len..].trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(ParsedSpindumpStackLine { starred, text })
+}
+
+fn parse_spindump_frames_slice(lines: &[&str]) -> Vec<RawSpindumpFrame> {
+    let mut out = Vec::new();
+    for &line in lines {
+        if let Some(stack_line) = parse_spindump_stack_line(line) {
+            out.push(parse_spindump_frame_text(
+                stack_line.text,
+                stack_line.starred,
+            ));
+        } else if let Some(numbered) = parse_numbered_backtrace_frame(line) {
+            out.push(RawSpindumpFrame {
+                frame: numbered,
+                state: None,
+            });
+        }
+    }
+    out
+}
+
+fn parse_spindump_frame_text(text: &str, starred: bool) -> RawSpindumpFrame {
+    if let Some((addr_bracket_start, address, state)) = extract_spindump_address_and_state(text) {
+        let before = text[..addr_bracket_start].trim_end();
+        let (sym_part, image_raw, image_offset) = split_spindump_symbol_and_image(before);
+        let (symbol, symbol_location) = parse_spindump_symbol_part(sym_part);
+
+        let mut image_uuid = None;
+        let mut image_name = None;
+        if let Some(raw_img) = image_raw {
+            if let Some(uuid) = raw_img
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .filter(|s| is_uuid_like(s))
+            {
+                image_uuid = Some(uuid.to_string());
+                image_name = Some(uuid.to_string());
+            } else {
+                image_name = nonempty(raw_img);
+            }
+        }
+        let image_base = image_offset.and_then(|off| address.checked_sub(off));
+        return RawSpindumpFrame {
+            frame: IpsFrame {
+                image_index: None,
+                image_name,
+                image_uuid,
+                image_offset,
+                image_base,
+                symbol,
+                symbol_location,
+                address: Some(address),
+                is_kernel: starred,
+            },
+            state,
+        };
+    }
+
+    let is_kernel = starred || text.eq_ignore_ascii_case("<Kernel mode>");
+    RawSpindumpFrame {
+        frame: IpsFrame {
+            image_index: None,
+            image_name: None,
+            image_uuid: None,
+            image_offset: None,
+            image_base: None,
+            symbol: Some(text.to_string()),
+            symbol_location: None,
+            address: None,
+            is_kernel,
+        },
+        state: None,
+    }
+}
+
+fn extract_spindump_address_and_state(text: &str) -> Option<(usize, u64, Option<String>)> {
+    let bytes = text.as_bytes();
+    let mut pos = bytes.len();
+    while pos >= 4 {
+        pos -= 1;
+        if bytes[pos] != b'[' {
+            continue;
+        }
+        if bytes.get(pos + 1) != Some(&b'0') || !matches!(bytes.get(pos + 2), Some(b'x' | b'X')) {
+            continue;
+        }
+        let rest = &text[pos + 1..];
+        let Some(close_rel) = rest.find(']') else {
+            continue;
+        };
+        let addr_str = &rest[..close_rel];
+        let Some(address) = parse_prefixed_hex_u64(addr_str) else {
+            continue;
+        };
+        let after = rest[close_rel + 1..].trim();
+        let state = if after.is_empty() {
+            None
+        } else if let Some(inner) = after.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            nonempty(inner.trim())
+        } else {
+            continue;
+        };
+        return Some((pos, address, state));
+    }
+    None
+}
+
+fn split_spindump_symbol_and_image(before: &str) -> (&str, Option<&str>, Option<u64>) {
+    let Some(without_close) = before.strip_suffix(')') else {
+        return (before.trim(), None, None);
+    };
+    let Some((left, inside)) = without_close.rsplit_once(" (") else {
+        return (before.trim(), None, None);
+    };
+    if let Some((img, off_str)) = inside.rsplit_once(" + ") {
+        if let Some(off) = parse_decimal_or_hex_u64(off_str.trim()) {
+            return (left.trim(), Some(img.trim()), Some(off));
+        }
+    }
+    (left.trim(), Some(inside.trim()), None)
+}
+
+fn parse_spindump_symbol_part(sym_part: &str) -> (Option<String>, Option<u64>) {
+    let trimmed = sym_part.trim();
+    if trimmed.is_empty() || trimmed == "???" {
+        return (None, None);
+    }
+    if let Some((sym, off_str)) = trimmed.rsplit_once(" + ") {
+        if let Some(off) = parse_decimal_or_hex_u64(off_str.trim()) {
+            let sym = sym.trim();
+            if sym == "???" || sym.is_empty() {
+                return (None, None);
+            }
+            return (Some(sym.to_string()), Some(off));
+        }
+    }
+    (Some(trimmed.to_string()), None)
+}
+
+fn parse_numbered_backtrace_frame(line: &str) -> Option<IpsFrame> {
+    let trimmed = line.trim();
+    let mut parts = trimmed.split_whitespace();
+    let index_tok = parts.next()?;
+    if !index_tok.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let image = parts.next()?;
+    let addr_tok = parts.next()?;
+    let address = parse_prefixed_hex_u64(addr_tok)?;
+    let remainder: Vec<&str> = parts.collect();
+    let (symbol, symbol_location, image_base, image_offset) =
+        if remainder.len() >= 3 && remainder[remainder.len() - 2] == "+" {
+            let off = parse_decimal_or_hex_u64(remainder[remainder.len() - 1]);
+            let left = remainder[..remainder.len() - 2].join(" ");
+            if let Some(base) = parse_prefixed_hex_u64(&left) {
+                (None, None, Some(base), off)
+            } else {
+                (nonempty(&left), off, None, None)
+            }
+        } else {
+            let sym = remainder.join(" ");
+            (nonempty(&sym), None, None, None)
+        };
+    Some(IpsFrame {
+        image_index: None,
+        image_name: Some(image.to_string()),
+        image_uuid: None,
+        image_offset,
+        image_base,
+        symbol,
+        symbol_location,
+        address: Some(address),
+        is_kernel: false,
+    })
+}
+
+fn finalize_spindump_frames(
+    raw_frames: Vec<RawSpindumpFrame>,
+    proc_images: &[SpindumpImageEntry],
+) -> (Vec<IpsFrame>, Vec<String>, bool) {
+    let mut frames = Vec::with_capacity(raw_frames.len());
+    let mut states = Vec::new();
+    let mut running = false;
+
+    for raw in raw_frames {
+        let mut frame = raw.frame;
+        if let Some(state) = raw.state {
+            let lower = state.to_ascii_lowercase();
+            if lower.contains("running") || lower.contains("on cpu") || lower.contains("on_cpu") {
+                running = true;
+            }
+            if !states.contains(&state) {
+                states.push(state);
+            }
+        }
+        resolve_spindump_frame_image(&mut frame, proc_images);
+        frames.push(frame);
+    }
+
+    (frames, states, running)
+}
+
+fn resolve_spindump_frame_image(frame: &mut IpsFrame, proc_images: &[SpindumpImageEntry]) {
+    let matched = frame
+        .address
+        .and_then(|addr| find_spindump_image_by_address(proc_images, addr))
+        .or_else(|| {
+            frame.image_uuid.as_deref().and_then(|uuid| {
+                proc_images.iter().find(|entry| {
+                    entry
+                        .image
+                        .uuid
+                        .as_deref()
+                        .is_some_and(|u| u.eq_ignore_ascii_case(uuid))
+                })
+            })
+        })
+        .or_else(|| {
+            frame.image_name.as_deref().and_then(|name| {
+                proc_images
+                    .iter()
+                    .find(|entry| entry.image.name.as_deref().is_some_and(|n| n == name))
+            })
+        });
+
+    if let Some(entry) = matched {
+        frame.image_index = Some(entry.global_index);
+        if frame.image_uuid.is_none() {
+            frame.image_uuid = entry.image.uuid.clone();
+        }
+        if frame.image_base.is_none() {
+            frame.image_base = Some(entry.start);
+        }
+        if frame.image_offset.is_none() {
+            if let Some(addr) = frame.address {
+                frame.image_offset = addr.checked_sub(entry.start);
+            }
+        }
+        let name_is_uuid = frame.image_name.as_deref().is_some_and(is_uuid_like);
+        if (frame.image_name.is_none() || name_is_uuid) && entry.image.name.is_some() {
+            frame.image_name = entry.image.name.clone();
+        }
+    }
+}
+
+fn find_spindump_image_by_address(
+    proc_images: &[SpindumpImageEntry],
+    address: u64,
+) -> Option<&SpindumpImageEntry> {
+    let mut best: Option<&SpindumpImageEntry> = None;
+    for entry in proc_images {
+        let is_closer = match best {
+            None => true,
+            Some(prev) => entry.start > prev.start,
+        };
+        if entry.start <= address && is_closer {
+            best = Some(entry);
+        }
+    }
+    if let Some(entry) = best {
+        if let Some(end) = entry.end {
+            if address > end {
+                return None;
+            }
+        }
+    }
+    best
+}
+
+fn parse_spindump_binary_image_line(line: &str) -> Option<(u64, Option<u64>, CrashImage)> {
+    let trimmed = line.trim();
+    let (start_part, rest) = trimmed.split_once(" - ")?;
+    let start = parse_prefixed_hex_u64(start_part.trim())?;
+    let rest = rest.trim_start();
+    let (end_part, after_end) = rest.split_once(char::is_whitespace)?;
+    let end = if end_part == "???" {
+        None
+    } else {
+        Some(parse_prefixed_hex_u64(end_part)?)
+    };
+    let after_end = after_end.trim_start();
+    let (lt, gt) = find_uuid_angle_brackets(after_end)?;
+    let label = after_end[..lt].trim();
+    let uuid = after_end[lt + 1..gt].trim().to_string();
+    let path = nonempty(after_end[gt + 1..].trim());
+    let name = path
+        .as_deref()
+        .map(|p| path_basename(p).to_string())
+        .filter(|n| !n.is_empty())
+        .or_else(|| nonempty(label.trim_start_matches('+')))
+        .or_else(|| Some(uuid.clone()));
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("base".to_string(), serde_json::Value::from(start));
+    if let Some(e) = end {
+        obj.insert("end".to_string(), serde_json::Value::from(e));
+    }
+    obj.insert("uuid".to_string(), serde_json::Value::String(uuid.clone()));
+    if let Some(p) = &path {
+        obj.insert("path".to_string(), serde_json::Value::String(p.clone()));
+    }
+    if !label.is_empty() {
+        obj.insert(
+            "identifier".to_string(),
+            serde_json::Value::String(label.to_string()),
+        );
+    }
+
+    Some((
+        start,
+        end,
+        CrashImage {
+            name,
+            path,
+            uuid: Some(uuid),
+            raw: serde_json::Value::Object(obj),
+        },
+    ))
+}
+
+fn find_uuid_angle_brackets(s: &str) -> Option<(usize, usize)> {
+    let mut search_from = 0usize;
+    while let Some(rel_lt) = s[search_from..].find('<') {
+        let lt = search_from + rel_lt;
+        if let Some(rel_gt) = s[lt + 1..].find('>') {
+            let gt = lt + 1 + rel_gt;
+            if is_uuid_like(s[lt + 1..gt].trim()) {
+                return Some((lt, gt));
+            }
+            search_from = gt + 1;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn is_uuid_like(s: &str) -> bool {
+    match s.len() {
+        32 => s.bytes().all(|b| b.is_ascii_hexdigit()),
+        36 => s.bytes().enumerate().all(|(idx, b)| {
+            if matches!(idx, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        }),
+        _ => false,
+    }
+}
+
+fn parse_prefixed_hex_u64(raw: &str) -> Option<u64> {
+    let hex = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))?;
+    if hex.is_empty() {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+fn parse_decimal_or_hex_u64(raw: &str) -> Option<u64> {
+    if let Some(hex) = parse_prefixed_hex_u64(raw) {
+        return Some(hex);
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn parse_footprint_bytes(raw: &str) -> Option<u64> {
+    let target = raw
+        .rsplit_once("->")
+        .map(|(_, right)| right)
+        .unwrap_or(raw)
+        .trim();
+    let target = target.split('(').next().unwrap_or(target).trim();
+    let mut parts = target.split_whitespace();
+    let num: f64 = parts.next()?.parse().ok()?;
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    let mult: f64 = match parts.next().unwrap_or("B").to_ascii_uppercase().as_str() {
+        "B" | "BYTES" => 1.0,
+        "KB" | "K" | "KIB" => 1024.0,
+        "MB" | "M" | "MIB" => 1024.0 * 1024.0,
+        "GB" | "G" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((num * mult).round() as u64)
 }
 
 fn parse_ips_images(body: &serde_json::Value) -> Vec<CrashImage> {
@@ -1214,14 +2225,36 @@ fn parse_ips(path: &str, data: &[u8]) -> Result<ParsedCrashReport, CrashReportEr
             }
         }
     }
-    // Older devices also emit .ips reports with a JSON header and a legacy
-    // text body. Recognize the observed text headers before JSON decoding.
+    // Older devices and resource-exception spindumps emit .ips reports with a
+    // JSON header and a plain-text body. Recognize the observed text headers
+    // before JSON decoding.
     let legacy = body_text.trim_start();
     if header.is_object()
-        && (legacy.starts_with("Incident Identifier:") || legacy.starts_with("Date/Time:"))
+        && (legacy.starts_with("Incident Identifier:")
+            || legacy.starts_with("Date/Time:")
+            || is_text_spindump_body(
+                header.get("bug_type").and_then(serde_json::Value::as_str),
+                body_text,
+            ))
     {
         let mut parsed = parse_legacy_crash(path, body_text.as_bytes())?;
         parsed.format = "ips-legacy".into();
+        if parsed.incident_id.is_none() {
+            parsed.incident_id = first_string(&[&header], &["incident_id", "incidentId"]);
+        }
+        if parsed.timestamp.is_none() {
+            parsed.timestamp = first_string(&[&header], &["timestamp", "date", "captureTime"]);
+        }
+        if parsed.process.is_none() {
+            parsed.process =
+                first_string(&[&header], &["name", "app_name", "processName", "procName"]);
+        }
+        if parsed.bundle_id.is_none() {
+            parsed.bundle_id = first_string(&[&header], &["bundleID", "bundle_id", "identifier"]);
+        }
+        if parsed.pid.is_none() {
+            parsed.pid = first_u64(&[&header], &["pid", "processId"]);
+        }
         parsed.raw = serde_json::json!({"header": header, "text": body_text});
         return Ok(parsed);
     }
@@ -1297,13 +2330,23 @@ fn parse_legacy_crash(path: &str, data: &[u8]) -> Result<ParsedCrashReport, Cras
             .map(|(k, v)| (k.trim(), v.trim()))
             .unwrap_or(("", ""));
         match key {
-            "Process" => report.process = nonempty(value),
-            "Identifier" => report.bundle_id = nonempty(value),
-            "Path" => report.process_path = nonempty(value),
-            "Date/Time" => report.timestamp = nonempty(value),
-            "Exception Type" => report.exception = nonempty(value),
-            "Termination Reason" => report.termination = nonempty(value),
-            "Triggered by Thread" => report.triggered_thread = value.parse().ok(),
+            "Incident Identifier" if report.incident_id.is_none() => {
+                report.incident_id = nonempty(value);
+            }
+            "Process" if report.process.is_none() => report.process = nonempty(value),
+            "Command" if report.process.is_none() => report.process = nonempty(value),
+            "PID" if report.pid.is_none() => report.pid = value.parse().ok(),
+            "Identifier" if report.bundle_id.is_none() => report.bundle_id = nonempty(value),
+            "Path" if report.process_path.is_none() => report.process_path = nonempty(value),
+            "Date/Time" if report.timestamp.is_none() => report.timestamp = nonempty(value),
+            "Exception Type" if report.exception.is_none() => report.exception = nonempty(value),
+            "Event" if report.exception.is_none() => report.exception = nonempty(value),
+            "Termination Reason" if report.termination.is_none() => {
+                report.termination = nonempty(value);
+            }
+            "Triggered by Thread" if report.triggered_thread.is_none() => {
+                report.triggered_thread = value.parse().ok();
+            }
             _ => {}
         }
         if let Some(rest) = line.strip_prefix("Thread ") {
@@ -2268,6 +3311,271 @@ mod tests {
         assert_eq!(parsed.kind, IpsReportKind::Spindump);
         assert_eq!(parsed.processes.len(), 1);
         assert!(parsed.processes[0].threads[0].running);
+    }
+
+    #[test]
+    fn parse_ips_text_spindump_bug_type_145_diskwrites_resource() {
+        let input = concat!(
+            r#"{"app_name":"mobile_installation_proxy","timestamp":"2026-12-21 16:29:55.00 +0800","bug_type":"145","os_version":"iPhone OS 27.3 (24D123)","incident_id":"DW-145","name":"mobile_installation_proxy"}"#,
+            "\n",
+            "Date/Time:        2026-12-21 16:20:00.000 +0800\n",
+            "End time:         2026-12-21 16:29:55.000 +0800\n",
+            "OS Version:       iPhone OS 27.3 (Build 24D123)\n",
+            "Architecture:     arm64e\n",
+            "Incident Identifier: DW-145\n",
+            "\n",
+            "Data Source:      Microstackshots\n",
+            "\n",
+            "Command:          mobile_installation_proxy\n",
+            "Path:             /usr/libexec/mobile_installation_proxy\n",
+            "Identifier:       com.apple.mobile_installation_proxy\n",
+            "PID:              1234\n",
+            "\n",
+            "Event:            disk writes\n",
+            "Action taken:     none\n",
+            "Writes:           2147.48 MB of file backed memory dirtied over 595 seconds\n",
+            "Duration:         595.00s\n",
+            "Steps:            42 (10.49 MB/step)\n",
+            "\n",
+            "Hardware model:   iPhone17,3\n",
+            "\n",
+            "Heaviest stack for the target process:\n",
+            "  42  start + 2360 (dyld + 248000) [0x1a003c8c0]\n",
+            "  42  ??? (mobile_installation_proxy + 16384) [0x104004000]\n",
+            "  38  write + 8 (libsystem_kernel.dylib + 12344) [0x1d0003038]\n",
+            "\n",
+            "\n",
+            "Powerstats for:   mobile_installation_proxy [1234]\n",
+            "UUID:             11111111-2222-3333-4444-555555555555\n",
+            "Path:             /usr/libexec/mobile_installation_proxy\n",
+            "Footprint:        4096 KB -> 8192 KB (+4096 KB)\n",
+            "Num samples:      42 (100%)\n",
+            "  42  start + 2360 (dyld + 248000) [0x1a003c8c0]\n",
+            "    42  ??? (mobile_installation_proxy + 16384) [0x104004000]\n",
+            "      38  write + 8 (libsystem_kernel.dylib + 12344) [0x1d0003038]\n",
+            "        35  <Kernel mode>\n",
+            "      4  fsync + 8 (libsystem_kernel.dylib + 16400) [0x1d0004010] (running)\n",
+            "\n",
+            "  Binary Images:\n",
+            "           0x104000000 -                ???  mobile_installation_proxy <11111111-2222-3333-4444-555555555555>  /usr/libexec/mobile_installation_proxy\n",
+            "           0x1a0000000 -        0x1a0090fff  dyld <22222222-3333-4444-5555-666666666666>  /usr/lib/dyld\n",
+            "           0x1d0000000 -        0x1d003ffff  libsystem_kernel.dylib <33333333-4444-5555-6666-777777777777>  /usr/lib/system/libsystem_kernel.dylib\n",
+            "\n",
+            "Powerstats for:   installd [567]\n",
+            "Num samples:      5 (12%)\n",
+            "  5  ??? (installd + 4096) [0x105001000] (suspended)\n",
+            "\n",
+            "  Binary Images:\n",
+            "           0x105000000 -                ???  installd <44444444-5555-6666-7777-888888888888>  /usr/libexec/installd\n",
+        );
+
+        let parsed = parse_ips_report_bytes(
+            "mobile_installation_proxy.diskwrites_resource-2026-12-21-162955.ips",
+            input.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed.kind, IpsReportKind::Spindump);
+        assert_eq!(parsed.bug_type.as_deref(), Some("145"));
+        assert_eq!(parsed.incident_id.as_deref(), Some("DW-145"));
+        assert_eq!(
+            parsed.timestamp.as_deref(),
+            Some("2026-12-21 16:29:55.00 +0800")
+        );
+        assert_eq!(
+            parsed.os_version.as_deref(),
+            Some("iPhone OS 27.3 (Build 24D123)")
+        );
+        assert_eq!(parsed.product_type.as_deref(), Some("iPhone17,3"));
+        assert_eq!(parsed.exception.as_deref(), Some("disk writes"));
+        assert_eq!(parsed.termination, None);
+        assert_eq!(parsed.images.len(), 4);
+        assert_eq!(parsed.processes.len(), 2);
+
+        let target = &parsed.processes[0];
+        assert_eq!(target.name, "mobile_installation_proxy");
+        assert_eq!(target.pid, Some(1234));
+        assert_eq!(target.resident_memory_bytes, Some(8192 * 1024));
+        assert_eq!(target.images.len(), 3);
+        assert_eq!(target.threads.len(), 2);
+
+        let heaviest = &target.threads[0];
+        assert!(heaviest.triggered);
+        assert_eq!(heaviest.name.as_deref(), Some("heaviest stack"));
+        assert_eq!(heaviest.frames.len(), 3);
+        assert_eq!(heaviest.frames[0].symbol.as_deref(), Some("start"));
+        assert_eq!(heaviest.frames[0].symbol_location, Some(2360));
+        assert_eq!(heaviest.frames[0].image_name.as_deref(), Some("dyld"));
+        assert_eq!(
+            heaviest.frames[0].image_uuid.as_deref(),
+            Some("22222222-3333-4444-5555-666666666666")
+        );
+        assert_eq!(heaviest.frames[1].symbol, None);
+        assert_eq!(heaviest.frames[1].image_offset, Some(16384));
+        assert_eq!(heaviest.frames[1].image_base, Some(0x1_0400_0000));
+        assert_eq!(
+            heaviest.frames[1].image_uuid.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+
+        let tree = &target.threads[1];
+        assert!(tree.running);
+        assert_eq!(tree.frames.len(), 5);
+        assert_eq!(tree.frames[3].symbol.as_deref(), Some("<Kernel mode>"));
+        assert!(tree.frames[3].is_kernel);
+
+        let other = &parsed.processes[1];
+        assert_eq!(other.name, "installd");
+        assert_eq!(other.pid, Some(567));
+        assert!(!other.threads[0].running);
+
+        // parse_report_bytes also preserves command, pid, and event on ips-legacy spindumps.
+        let basic = parse_report_bytes(
+            "mobile_installation_proxy.diskwrites_resource-2026-12-21-162955.ips",
+            input.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(basic.format, "ips-legacy");
+        assert_eq!(basic.process.as_deref(), Some("mobile_installation_proxy"));
+        assert_eq!(basic.pid, Some(1234));
+        assert_eq!(basic.exception.as_deref(), Some("disk writes"));
+    }
+
+    #[test]
+    fn parse_ips_text_spindump_bug_type_202_cpu_resource() {
+        let input = concat!(
+            r#"{"app_name":"sgs_newui_ios","timestamp":"2026-12-03 14:32:24.00 +0800","bundleID":"com.example.sgs","bug_type":"202","os_version":"iPhone OS 27.3 (24D123)","name":"sgs_newui_ios","incident_id":"CPU-202"}"#,
+            "\n",
+            "Date/Time:        2026-12-03 14:30:00.000 +0800\n",
+            "End time:         2026-12-03 14:32:24.000 +0800\n",
+            "OS Version:       iPhone OS 27.3 (Build 24D123)\n",
+            "Command:          sgs_newui_ios\n",
+            "Path:             /private/var/containers/Bundle/Application/UUID/sgs_newui_ios.app/sgs_newui_ios\n",
+            "Identifier:       com.example.sgs\n",
+            "PID:              5678\n",
+            "\n",
+            "Event:            cpu usage\n",
+            "Action taken:     Process killed\n",
+            "CPU:              90 seconds cpu time over 144 seconds (63% cpu average)\n",
+            "Hardware model:   iPhone17,3\n",
+            "\n",
+            "Heaviest stack for the target process:\n",
+            "  60  -[SGSRenderer drawFrame:] + 44 (sgs_newui_ios + 4096) [0x102001000]\n",
+            "  60  foo(int, bar) + 12 (libobjc.A.dylib + 8192) [0x180002000]\n",
+            "\n",
+            "Powerstats for:   sgs_newui_ios [5678]\n",
+            "Num samples:      95 (100%)\n",
+            "  60  -[SGSRenderer drawFrame:] + 44 (sgs_newui_ios + 4096) [0x102001000]\n",
+            "    60  foo(int, bar) + 12 (libobjc.A.dylib + 8192) [0x180002000] (running)\n",
+            "  35  ??? (sgs_newui_ios + 8192) [0x102002000]\n",
+            "    *35  ??? (<99999999-8888-7777-6666-555555555555> + 1024) [0xfffffff007000400] (suspended)\n",
+            "\n",
+            "  Binary Images:\n",
+            "           0x102000000 -                ???  com.example.sgs 1.0 (100) <AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE>  /private/var/containers/Bundle/Application/UUID/sgs_newui_ios.app/sgs_newui_ios\n",
+            "           0x180000000 -        0x18004ffff  libobjc.A.dylib <BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF>  /usr/lib/libobjc.A.dylib\n",
+        );
+
+        let parsed = parse_ips_report_bytes(
+            "sgs_newui_ios.cpu_resource-2026-12-03-143224.ips",
+            input.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed.kind, IpsReportKind::Spindump);
+        assert_eq!(parsed.bug_type.as_deref(), Some("202"));
+        assert_eq!(parsed.incident_id.as_deref(), Some("CPU-202"));
+        assert_eq!(parsed.exception.as_deref(), Some("cpu usage"));
+        assert_eq!(parsed.termination.as_deref(), Some("Process killed"));
+        assert_eq!(parsed.images.len(), 2);
+        assert_eq!(parsed.images[0].name.as_deref(), Some("sgs_newui_ios"));
+        assert_eq!(
+            parsed.images[0].uuid.as_deref(),
+            Some("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")
+        );
+
+        let proc_entry = &parsed.processes[0];
+        assert_eq!(proc_entry.name, "sgs_newui_ios");
+        assert_eq!(proc_entry.pid, Some(5678));
+        let tree = &proc_entry.threads[1];
+        assert!(tree.running);
+        assert_eq!(
+            tree.frames[0].symbol.as_deref(),
+            Some("-[SGSRenderer drawFrame:]")
+        );
+        assert_eq!(tree.frames[0].symbol_location, Some(44));
+        assert_eq!(tree.frames[1].symbol.as_deref(), Some("foo(int, bar)"));
+        assert_eq!(tree.frames[1].symbol_location, Some(12));
+        assert_eq!(
+            tree.frames[1].image_uuid.as_deref(),
+            Some("BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF")
+        );
+        assert!(tree.frames[3].is_kernel);
+        assert_eq!(
+            tree.frames[3].image_uuid.as_deref(),
+            Some("99999999-8888-7777-6666-555555555555")
+        );
+        assert_eq!(tree.frames[3].image_offset, Some(1024));
+    }
+
+    #[test]
+    fn parse_ips_text_spindump_threads_and_binary_trailer() {
+        let input = concat!(
+            r#"{"bug_type":"90","incident_id":"SPIN-90"}"#,
+            "\n",
+            "Date/Time:        2026-12-21 10:00:00 +0000\n",
+            "OS Version:       iPhone OS 27.3 (Build 24D123)\n",
+            "Duration:         10.00s\n",
+            "Steps:            10\n",
+            "Hardware model:   iPhone17,3\n",
+            "\n",
+            "Process:          SpringBoard [58] [unique pid 58]\n",
+            "  Thread 0x1a2b    DispatchQueue \"com.apple.main-thread\"(1)    Thread name \"main\"    8 samples (1-8)\n",
+            "    8  -[UIApplication _run] + 888 (UIKitCore + 3145728) [0x1a5300000] (blocked by turnstile waiting for launchd [1] thread 0x12)\n",
+            "  Thread 0x1a2c    2 samples (1-2)\n",
+            "    2  render_loop + 16 (SpringBoard + 64) [0x104000040] (running)\n",
+            "\n",
+            "  Binary Images:\n",
+            "           0x104000000 -                ???  SpringBoard <11111111-1111-1111-1111-111111111111>  /System/Library/CoreServices/SpringBoard.app/SpringBoard\n",
+            "           0x1a5000000 -        0x1a6000000  UIKitCore <22222222-2222-2222-2222-222222222222>  /System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore\n",
+            "\n",
+            "Spindump binary format\n",
+            "not-parsed-after-trailer\n",
+        );
+
+        let parsed = parse_ips_report_bytes("spindump.ips", input.as_bytes()).unwrap();
+        assert_eq!(parsed.kind, IpsReportKind::Spindump);
+        assert_eq!(parsed.processes.len(), 1);
+        let sb = &parsed.processes[0];
+        assert_eq!(sb.name, "SpringBoard");
+        assert_eq!(sb.pid, Some(58));
+        assert_eq!(sb.threads.len(), 2);
+        assert_eq!(sb.threads[0].id, Some(0x1a2b));
+        assert_eq!(sb.threads[0].name.as_deref(), Some("main"));
+        assert_eq!(
+            sb.threads[0].queue.as_deref(),
+            Some("com.apple.main-thread")
+        );
+        assert!(!sb.threads[0].running);
+        assert_eq!(
+            sb.threads[0].frames[0].symbol.as_deref(),
+            Some("-[UIApplication _run]")
+        );
+        assert_eq!(sb.threads[0].frames[0].address, Some(0x1_a530_0000));
+        assert_eq!(sb.threads[1].id, Some(0x1a2c));
+        assert!(sb.threads[1].running);
+    }
+
+    #[test]
+    fn parse_ips_report_bytes_still_rejects_malformed_json_bodies() {
+        for data in [
+            b"{}\n{".as_slice(),
+            b"{}\nnot-json".as_slice(),
+            b"{\n{}".as_slice(),
+        ] {
+            let err = parse_ips_report_bytes("bad.ips", data).unwrap_err();
+            assert_eq!(crate::classify_error(&err), crate::ErrorClass::Protocol);
+            assert!(crate::test_native::has_source::<serde_json::Error>(&err));
+        }
+        let shape = parse_ips_report_bytes("bad.ips", b"{}\n[]").unwrap_err();
+        assert!(matches!(shape, CrashReportError::Protocol(_)));
     }
 
     #[test]

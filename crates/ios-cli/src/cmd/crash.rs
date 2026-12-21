@@ -787,7 +787,7 @@ async fn symbolicate_ips_report(
         if !queries.is_empty() {
             let req = ios_core::fetchsymbols::SymbolicateRequest {
                 product_type: report.product_type.clone(),
-                build_version: None,
+                build_version: extract_build_version(report.os_version.as_deref()),
                 queries,
             };
             let resp = client.symbolicate_batch(&req).await?;
@@ -835,6 +835,49 @@ fn select_ips_processes<'a>(
     Vec::new()
 }
 
+fn extract_build_version(os_version: Option<&str>) -> Option<String> {
+    let raw = os_version?;
+    let start = raw.rfind('(')?;
+    let end = raw[start + 1..].find(')')?;
+    let inner = raw[start + 1..start + 1 + end].trim();
+    let build = inner.strip_prefix("Build ").unwrap_or(inner).trim();
+    (!build.is_empty()).then(|| build.to_string())
+}
+
+fn format_ips_frame_line(out: &mut String, idx: usize, frame: &ios_core::crashreport::IpsFrame) {
+    use std::fmt::Write;
+
+    if frame.image_name.is_none()
+        && frame.image_uuid.is_none()
+        && frame.address.is_none()
+        && frame.image_offset.is_none()
+    {
+        if let Some(note) = frame.symbol.as_deref() {
+            let _ = writeln!(out, "    {idx:>3}  {note}");
+            return;
+        }
+    }
+    let image = frame
+        .image_name
+        .as_deref()
+        .or(frame.image_uuid.as_deref())
+        .unwrap_or("?");
+    let location = match (
+        frame.symbol.as_deref(),
+        frame.symbol_location,
+        frame.image_offset,
+        frame.address,
+    ) {
+        (Some(sym), Some(off), _, _) => format!("{sym} + 0x{off:x}"),
+        (Some(sym), None, _, _) => sym.to_string(),
+        (None, _, Some(off), _) => format!("+ 0x{off:x}"),
+        (None, _, None, Some(addr)) => format!("0x{addr:x}"),
+        (None, _, None, None) => "?".to_string(),
+    };
+    let kernel_tag = if frame.is_kernel { "  (kernel)" } else { "" };
+    let _ = writeln!(out, "    {idx:>3}  {image}  {location}{kernel_tag}");
+}
+
 fn format_ips_report(report: &ParsedIpsReport, opts: &IpsViewOptions) -> String {
     use std::fmt::Write;
 
@@ -859,11 +902,44 @@ fn format_ips_report(report: &ParsedIpsReport, opts: &IpsViewOptions) -> String 
     if let Some(os) = &report.os_version {
         let _ = writeln!(out, "os_version: {os}");
     }
+    if let Some(product) = &report.product_type {
+        let _ = writeln!(out, "product_type: {product}");
+    }
     if let Some(exc) = &report.exception {
         let _ = writeln!(out, "exception: {exc}");
     }
     if let Some(term) = &report.termination {
         let _ = writeln!(out, "termination: {term}");
+    }
+    if matches!(report.kind, IpsReportKind::Spindump) {
+        if let Some(fields) = report
+            .raw
+            .get("fields")
+            .and_then(serde_json::Value::as_object)
+        {
+            if let Some(cmd) = fields.get("Command").and_then(serde_json::Value::as_str) {
+                if let Some(pid) = fields.get("PID").and_then(serde_json::Value::as_str) {
+                    let _ = writeln!(out, "command: {cmd} (pid {pid})");
+                } else {
+                    let _ = writeln!(out, "command: {cmd}");
+                }
+            }
+            for (field_key, label) in [
+                ("Writes", "writes"),
+                ("CPU", "cpu"),
+                ("Wakeups", "wakeups"),
+                ("Duration", "duration"),
+                ("Steps", "steps"),
+            ] {
+                if let Some(val) = fields
+                    .get(field_key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|v| !v.is_empty())
+                {
+                    let _ = writeln!(out, "{label}: {val}");
+                }
+            }
+        }
     }
     if let Some(panic) = &report.panic {
         if let Some(msg) = &panic.panic_string {
@@ -892,6 +968,19 @@ fn format_ips_report(report: &ParsedIpsReport, opts: &IpsViewOptions) -> String 
 
     let selected = select_ips_processes(report, opts);
     if selected.is_empty() {
+        if matches!(report.kind, IpsReportKind::Spindump) && opts.processes.is_empty() {
+            if let Some(heaviest) = report
+                .processes
+                .iter()
+                .flat_map(|proc_entry| proc_entry.threads.iter())
+                .find(|thread| thread.triggered && !thread.frames.is_empty())
+            {
+                let _ = writeln!(out, "heaviest_stack:");
+                for (idx, frame) in heaviest.frames.iter().enumerate() {
+                    format_ips_frame_line(&mut out, idx, frame);
+                }
+            }
+        }
         let _ = writeln!(
             out,
             "processes: {}  images: {} (pass --all, --process <NAME>, or --running to expand stacks)",
@@ -929,14 +1018,12 @@ fn format_ips_report(report: &ParsedIpsReport, opts: &IpsViewOptions) -> String 
             threads.len()
         );
         for thread in threads {
-            let tid_text = thread
-                .id
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "?".to_string());
-            let mut header = format!("  Thread {tid_text}");
-            if let Some(name) = &thread.name {
-                let _ = write!(header, "  {name}");
-            }
+            let mut header = match (thread.id, thread.name.as_deref()) {
+                (Some(id), Some(name)) => format!("  Thread {id}  {name}"),
+                (Some(id), None) => format!("  Thread {id}"),
+                (None, Some(name)) => format!("  {name}"),
+                (None, None) => "  Thread ?".to_string(),
+            };
             if let Some(queue) = &thread.queue {
                 let _ = write!(header, "  queue={queue}");
             }
@@ -951,25 +1038,7 @@ fn format_ips_report(report: &ParsedIpsReport, opts: &IpsViewOptions) -> String 
             }
             let _ = writeln!(out, "{header}");
             for (idx, frame) in thread.frames.iter().enumerate() {
-                let image = frame
-                    .image_name
-                    .as_deref()
-                    .or(frame.image_uuid.as_deref())
-                    .unwrap_or("?");
-                let location = match (
-                    frame.symbol.as_deref(),
-                    frame.symbol_location,
-                    frame.image_offset,
-                    frame.address,
-                ) {
-                    (Some(sym), Some(off), _, _) => format!("{sym} + 0x{off:x}"),
-                    (Some(sym), None, _, _) => sym.to_string(),
-                    (None, _, Some(off), _) => format!("+ 0x{off:x}"),
-                    (None, _, None, Some(addr)) => format!("0x{addr:x}"),
-                    (None, _, None, None) => "?".to_string(),
-                };
-                let kernel_tag = if frame.is_kernel { "  (kernel)" } else { "" };
-                let _ = writeln!(out, "    {idx:>3}  {image}  {location}{kernel_tag}");
+                format_ips_frame_line(&mut out, idx, frame);
             }
         }
     }
@@ -1311,6 +1380,138 @@ mod tests {
         let proc_text = super::format_ips_report(&parsed, &by_proc);
         assert!(proc_text.contains("launchd [1]"));
         assert!(!proc_text.contains("Demo [42]"));
+    }
+
+    #[test]
+    fn format_ips_report_renders_text_spindump_diskwrites_145_and_cpu_202() {
+        let diskwrites = concat!(
+            r#"{"bug_type":"145","incident_id":"DW-145","timestamp":"2026-12-21 16:29:55.00 +0800","os_version":"iPhone OS 27.3 (24D123)","name":"mobile_installation_proxy"}"#,
+            "\n",
+            "Date/Time:        2026-12-21 16:20:00.000 +0800\n",
+            "OS Version:       iPhone OS 27.3 (Build 24D123)\n",
+            "Command:          mobile_installation_proxy\n",
+            "PID:              1234\n",
+            "Event:            disk writes\n",
+            "Action taken:     none\n",
+            "Writes:           2147.48 MB over 595 seconds\n",
+            "Hardware model:   iPhone17,3\n",
+            "\n",
+            "Heaviest stack for the target process:\n",
+            "  42  start + 2360 (dyld + 248000) [0x1a003c8c0]\n",
+            "  42  ??? (mobile_installation_proxy + 16384) [0x104004000]\n",
+            "\n",
+            "Powerstats for:   mobile_installation_proxy [1234]\n",
+            "Num samples:      42 (100%)\n",
+            "  42  start + 2360 (dyld + 248000) [0x1a003c8c0]\n",
+            "    42  ??? (mobile_installation_proxy + 16384) [0x104004000] (running)\n",
+            "      35  <Kernel mode>\n",
+            "\n",
+            "  Binary Images:\n",
+            "           0x104000000 -                ???  mobile_installation_proxy <11111111-2222-3333-4444-555555555555>  /usr/libexec/mobile_installation_proxy\n",
+            "           0x1a0000000 -        0x1a0090fff  dyld <22222222-3333-4444-5555-666666666666>  /usr/lib/dyld\n",
+            "\n",
+            "Powerstats for:   installd [567]\n",
+            "Num samples:      3 (7%)\n",
+            "  3  ??? (installd + 64) [0x105000040] (suspended)\n",
+            "\n",
+            "  Binary Images:\n",
+            "           0x105000000 -                ???  installd <33333333-4444-5555-6666-777777777777>  /usr/libexec/installd\n",
+        );
+
+        let parsed_145 = super::parse_ips_report_bytes(
+            "mobile_installation_proxy.diskwrites_resource-2026-12-21-162955.ips",
+            diskwrites.as_bytes(),
+        )
+        .unwrap();
+        let summary_opts = super::IpsViewOptions {
+            all: false,
+            processes: Vec::new(),
+            running: false,
+            symbols_dir: None,
+            symbol_server: None,
+            json: false,
+        };
+        let summary = super::format_ips_report(&parsed_145, &summary_opts);
+        assert!(summary.contains("spindump mobile_installation_proxy.diskwrites_resource"));
+        assert!(summary.contains("bug_type: 145"));
+        assert!(summary.contains("product_type: iPhone17,3"));
+        assert!(summary.contains("exception: disk writes"));
+        assert!(summary.contains("command: mobile_installation_proxy (pid 1234)"));
+        assert!(summary.contains("writes: 2147.48 MB over 595 seconds"));
+        assert!(summary.contains("heaviest_stack:"));
+        assert!(summary.contains("dyld  start + 0x938"));
+        assert!(summary.contains("processes: 2  images: 3"));
+
+        let all_opts = super::IpsViewOptions {
+            all: true,
+            ..summary_opts
+        };
+        let all_text = super::format_ips_report(&parsed_145, &all_opts);
+        assert!(all_text.contains("mobile_installation_proxy [1234]"));
+        assert!(all_text.contains("installd [567]"));
+        assert!(all_text.contains("<Kernel mode>"));
+        assert!(!all_text.contains("?  <Kernel mode>"));
+
+        let running_opts = super::IpsViewOptions {
+            all: false,
+            processes: Vec::new(),
+            running: true,
+            symbols_dir: None,
+            symbol_server: None,
+            json: false,
+        };
+        let running_text = super::format_ips_report(&parsed_145, &running_opts);
+        assert!(running_text.contains("mobile_installation_proxy [1234]"));
+        assert!(!running_text.contains("installd [567]"));
+
+        let by_pid_opts = super::IpsViewOptions {
+            all: false,
+            processes: vec!["567".into()],
+            running: false,
+            symbols_dir: None,
+            symbol_server: None,
+            json: false,
+        };
+        let by_pid_text = super::format_ips_report(&parsed_145, &by_pid_opts);
+        assert!(by_pid_text.contains("installd [567]"));
+        assert!(!by_pid_text.contains("mobile_installation_proxy [1234]"));
+
+        let cpu_report = concat!(
+            r#"{"bug_type":"202","incident_id":"CPU-202","timestamp":"2026-12-03 14:32:24.00 +0800","name":"sgs_newui_ios"}"#,
+            "\n",
+            "OS Version:       iPhone OS 27.3 (Build 24D123)\n",
+            "Command:          sgs_newui_ios\n",
+            "PID:              5678\n",
+            "Event:            cpu usage\n",
+            "CPU:              90 seconds cpu time over 144 seconds\n",
+            "Hardware model:   iPhone17,3\n",
+            "\n",
+            "Powerstats for:   sgs_newui_ios [5678]\n",
+            "Num samples:      95 (100%)\n",
+            "  95  ??? (sgs_newui_ios + 4096) [0x102001000] (running)\n",
+            "\n",
+            "  Binary Images:\n",
+            "           0x102000000 -                ???  com.example.sgs 1.0 (100) <AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE>  /var/containers/Bundle/sgs_newui_ios\n",
+        );
+        let parsed_202 = super::parse_ips_report_bytes(
+            "sgs_newui_ios.cpu_resource-2026-12-03-143224.ips",
+            cpu_report.as_bytes(),
+        )
+        .unwrap();
+        let json_val = serde_json::to_value(&parsed_202).unwrap();
+        assert_eq!(json_val["kind"], "spindump");
+        assert_eq!(json_val["bug_type"], "202");
+        assert_eq!(json_val["exception"], "cpu usage");
+        assert_eq!(json_val["processes"][0]["name"], "sgs_newui_ios");
+        assert_eq!(json_val["processes"][0]["pid"], 5678);
+        assert_eq!(
+            super::extract_build_version(parsed_202.os_version.as_deref()).as_deref(),
+            Some("24D123")
+        );
+        assert_eq!(
+            super::extract_build_version(Some("iPhone OS 18.0 (22A3354)")).as_deref(),
+            Some("22A3354")
+        );
     }
 
     #[test]

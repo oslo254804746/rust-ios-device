@@ -137,8 +137,13 @@ async fn central_directory_limit_and_zip64_are_rejected_before_wire() {
             .windows(4)
             .rposition(|x| x == [0x50, 0x4b, 0x05, 0x06])
             .unwrap();
-        let count = if zip64 { u16::MAX } else { 16_385 };
-        bytes[end + 10..end + 12].copy_from_slice(&count.to_le_bytes());
+        if zip64 {
+            bytes[end + 8..end + 10].copy_from_slice(&u16::MAX.to_le_bytes());
+            bytes[end + 10..end + 12].copy_from_slice(&u16::MAX.to_le_bytes());
+        } else {
+            let oversized_dir: u32 = 16 * 1024 * 1024 + 1;
+            bytes[end + 12..end + 16].copy_from_slice(&oversized_dir.to_le_bytes());
+        }
         let ipa = Ipa::new(&bytes);
         let (client, mut peer) = tokio::io::duplex(1);
         let error =
@@ -149,6 +154,13 @@ async fn central_directory_limit_and_zip64_are_rejected_before_wire() {
             crate::classify_error(&error),
             crate::ErrorClass::InvalidInput
         );
+        if zip64 {
+            assert!(error.to_string().contains("ZIP64"));
+        } else {
+            assert!(error
+                .to_string()
+                .contains("ZIP directory exceeds install limits"));
+        }
         assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
     }
 }

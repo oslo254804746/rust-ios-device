@@ -663,3 +663,310 @@ async fn lifecycle_oneshot_expired_committed_eval_keeps_elapsed_without_retry() 
     assert_eq!(trace.teardowns, 0);
     assert!(source.dropped.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn lifecycle_oneshot_eval_settles_top_level_await_promise() {
+    let raw = r#"await Promise.resolve("ok-27.3")"#;
+    let prepared = super::super::super::shell::prepare_shell_expression(raw, false);
+    assert!(prepared.awaited);
+
+    for json in [false, true] {
+        let (source, stream) = fixture(FlushFault::None);
+        let command = Command::Eval {
+            app_id: None,
+            bundle_id: BUNDLE.into(),
+            page_selector: "page-7",
+            expression: raw,
+            no_rewrite: false,
+        };
+        let total = budget(&command);
+        let mut output = Vec::new();
+        let (result, trace) = bounded(async {
+            tokio::join!(
+                run(
+                    &source,
+                    Some("owned-explicit".into()),
+                    command,
+                    total,
+                    json,
+                    |line| {
+                        output.push(line.to_owned());
+                        Ok(())
+                    },
+                    pending_signal(),
+                    CLEANUP_BUDGET
+                ),
+                peer(
+                    stream,
+                    PeerPolicy {
+                        expressions: vec![prepared.expression.clone()],
+                        eval_return_by_value: vec![false],
+                        eval_results: vec![json!({
+                            "result": {
+                                "type": "object",
+                                "subtype": "promise",
+                                "objectId": "promise-27.3"
+                            },
+                            "wasThrown": false
+                        })],
+                        await_promise_id: Some("promise-27.3".into()),
+                        await_promise_result: Some(json!({
+                            "result": {"type": "string", "value": "ok-27.3"},
+                            "wasThrown": false
+                        })),
+                        ..Default::default()
+                    }
+                )
+            )
+        })
+        .await;
+        result.unwrap();
+        let trace = trace.unwrap();
+        assert_eq!(trace.methods, ["Runtime.evaluate", "Runtime.awaitPromise"]);
+        assert_eq!(trace.teardowns, 1);
+        assert!(source.dropped.load(Ordering::SeqCst));
+        if json {
+            assert_eq!(
+                serde_json::from_str::<JsonValue>(&output[0]).unwrap(),
+                json!({
+                    "id": 2,
+                    "result": {
+                        "result": {"type": "string", "value": "ok-27.3"},
+                        "wasThrown": false
+                    }
+                })
+            );
+        } else {
+            assert_eq!(output, ["ok-27.3"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_oneshot_eval_reports_rejected_top_level_await_promise() {
+    let raw = r#"await Promise.reject(new Error("boom-27.3"))"#;
+    let prepared = super::super::super::shell::prepare_shell_expression(raw, false);
+    assert!(prepared.awaited);
+
+    let (source, stream) = fixture(FlushFault::None);
+    let command = Command::Eval {
+        app_id: None,
+        bundle_id: BUNDLE.into(),
+        page_selector: "page-7",
+        expression: raw,
+        no_rewrite: false,
+    };
+    let total = budget(&command);
+    let (result, trace) = bounded(async {
+        tokio::join!(
+            run(
+                &source,
+                Some("owned-explicit".into()),
+                command,
+                total,
+                false,
+                |_| panic!("rejected promise must not emit stdout"),
+                pending_signal(),
+                CLEANUP_BUDGET
+            ),
+            peer(
+                stream,
+                PeerPolicy {
+                    expressions: vec![prepared.expression.clone()],
+                    eval_return_by_value: vec![false],
+                    eval_results: vec![json!({
+                        "result": {
+                            "type": "object",
+                            "subtype": "promise",
+                            "objectId": "promise-reject-1"
+                        },
+                        "wasThrown": false
+                    })],
+                    await_promise_id: Some("promise-reject-1".into()),
+                    await_promise_result: Some(json!({
+                        "result": {
+                            "type": "object",
+                            "subtype": "error",
+                            "description": "Error: boom-27.3"
+                        },
+                        "wasThrown": true
+                    })),
+                    ..Default::default()
+                }
+            )
+        )
+    })
+    .await;
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "webinspector evaluate error: Error: boom-27.3"
+    );
+    let trace = trace.unwrap();
+    assert_eq!(trace.methods, ["Runtime.evaluate", "Runtime.awaitPromise"]);
+    assert_eq!(trace.teardowns, 1);
+    assert!(source.dropped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn lifecycle_oneshot_eval_synchronous_throw_skips_await_promise() {
+    let raw = "await Promise.resolve(1)";
+    let prepared = super::super::super::shell::prepare_shell_expression(raw, false);
+    assert!(prepared.awaited);
+
+    let (source, stream) = fixture(FlushFault::None);
+    let command = Command::Eval {
+        app_id: None,
+        bundle_id: BUNDLE.into(),
+        page_selector: "page-7",
+        expression: raw,
+        no_rewrite: false,
+    };
+    let total = budget(&command);
+    let (result, trace) = bounded(async {
+        tokio::join!(
+            run(
+                &source,
+                Some("owned-explicit".into()),
+                command,
+                total,
+                false,
+                |_| panic!("thrown eval must not emit stdout"),
+                pending_signal(),
+                CLEANUP_BUDGET
+            ),
+            peer(
+                stream,
+                PeerPolicy {
+                    expressions: vec![prepared.expression.clone()],
+                    eval_return_by_value: vec![false],
+                    eval_results: vec![json!({
+                        "result": {
+                            "type": "object",
+                            "subtype": "error",
+                            "objectId": "error-obj-1",
+                            "description": "SyntaxError: bad"
+                        },
+                        "wasThrown": true
+                    })],
+                    ..Default::default()
+                }
+            )
+        )
+    })
+    .await;
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "webinspector evaluate error: SyntaxError: bad"
+    );
+    let trace = trace.unwrap();
+    assert_eq!(trace.methods, ["Runtime.evaluate"]);
+    assert_eq!(trace.teardowns, 1);
+    assert!(source.dropped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn lifecycle_oneshot_eval_no_rewrite_skips_async_wrapper_and_await_promise() {
+    let raw = r#"await Promise.resolve("ok-27.3")"#;
+    let (source, stream) = fixture(FlushFault::None);
+    let command = Command::Eval {
+        app_id: None,
+        bundle_id: BUNDLE.into(),
+        page_selector: "page-7",
+        expression: raw,
+        no_rewrite: true,
+    };
+    let total = budget(&command);
+    let mut output = Vec::new();
+    let (result, trace) = bounded(async {
+        tokio::join!(
+            run(
+                &source,
+                Some("owned-explicit".into()),
+                command,
+                total,
+                false,
+                |line| {
+                    output.push(line.to_owned());
+                    Ok(())
+                },
+                pending_signal(),
+                CLEANUP_BUDGET
+            ),
+            peer(
+                stream,
+                PeerPolicy {
+                    expressions: vec![raw.to_string()],
+                    eval_return_by_value: vec![true],
+                    ..Default::default()
+                }
+            )
+        )
+    })
+    .await;
+    result.unwrap();
+    let trace = trace.unwrap();
+    assert_eq!(trace.methods, ["Runtime.evaluate"]);
+    assert_eq!(trace.teardowns, 1);
+    assert_eq!(output, ["42"]);
+    assert!(source.dropped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn lifecycle_oneshot_eval_await_promise_expiry_preserves_elapsed() {
+    let raw = "await new Promise(() => {})";
+    let prepared = super::super::super::shell::prepare_shell_expression(raw, false);
+    assert!(prepared.awaited);
+
+    let (source, stream) = fixture(FlushFault::None);
+    let command = Command::Eval {
+        app_id: None,
+        bundle_id: BUNDLE.into(),
+        page_selector: "page-7",
+        expression: raw,
+        no_rewrite: false,
+    };
+    let total = Budget::new(Duration::from_millis(700), command.phase()).unwrap();
+    let (result, trace) = bounded(async {
+        tokio::join!(
+            run(
+                &source,
+                Some("owned-explicit".into()),
+                command,
+                total,
+                true,
+                |_| panic!("no output"),
+                pending_signal(),
+                CLEANUP_BUDGET
+            ),
+            peer(
+                stream,
+                PeerPolicy {
+                    expressions: vec![prepared.expression.clone()],
+                    eval_return_by_value: vec![false],
+                    eval_results: vec![json!({
+                        "result": {
+                            "type": "object",
+                            "subtype": "promise",
+                            "objectId": "promise-pending"
+                        },
+                        "wasThrown": false
+                    })],
+                    await_promise_id: Some("promise-pending".into()),
+                    await_promise_stall: Some(Arc::new(tokio::sync::Notify::new())),
+                    ..Default::default()
+                }
+            )
+        )
+    })
+    .await;
+    let error = result.unwrap_err();
+    assert_eq!(classify_error(error.as_ref()), ErrorClass::Timeout);
+    assert!(error
+        .chain()
+        .any(|source| source.is::<tokio::time::error::Elapsed>()));
+    let trace = trace.unwrap();
+    assert_eq!(trace.methods, ["Runtime.evaluate", "Runtime.awaitPromise"]);
+    assert_eq!(trace.teardowns, 0);
+    assert!(source.dropped.load(Ordering::SeqCst));
+}

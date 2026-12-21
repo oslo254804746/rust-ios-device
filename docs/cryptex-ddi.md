@@ -24,10 +24,12 @@ DDI Cryptex is automatically replaced (or pass `--replace` to force replacing
 an already-mounted Cryptex). A Personalized image mounted at `/System/Developer`
 causes a conflict error unless replaced.
 
-Automatic installation downloads the pinned public DDI build `27B52` into the
-cache, reads its BuildManifest, requests a Cryptex1 signing ticket from Apple
-TSS, uploads the five announced payloads and verifies that the DDI Cryptex
-appears in the installed list. Apple signing availability is required.
+Automatic installation downloads the pinned public DDI build `27C47` (immutable
+tag `ddi-27C47`) into the cache (honoring standard proxy environment variables
+and Windows WinINET system proxy settings), reads its BuildManifest, requests a
+Cryptex1 signing ticket from Apple TSS, uploads the five announced payloads and
+verifies that the DDI Cryptex appears in the installed list. Apple signing
+availability is required.
 `--restore-dir` on `auto-install` selects local assets. `ddi mount --path`
 also accepts the unpacked Restore directory on iOS 26.4+.
 

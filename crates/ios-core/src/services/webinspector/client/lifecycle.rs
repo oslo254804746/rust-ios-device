@@ -53,8 +53,8 @@ impl WebInspectorState {
 
 #[derive(Debug, Clone, Copy)]
 pub(in super::super) struct Deadline {
-    pub(super) instant: Instant,
-    pub(super) budget: Duration,
+    pub(in super::super) instant: Instant,
+    pub(in super::super) budget: Duration,
 }
 
 impl<S> WebInspectorClient<S> {
@@ -131,7 +131,7 @@ impl<S> WebInspectorClient<S> {
     }
 }
 
-pub(super) fn checked_deadline(budget: Duration) -> Result<Deadline, WebInspectorError> {
+pub(in super::super) fn checked_deadline(budget: Duration) -> Result<Deadline, WebInspectorError> {
     if budget.is_zero() {
         return Err(WebInspectorError::Timeout(budget));
     }

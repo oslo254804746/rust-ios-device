@@ -1,8 +1,8 @@
 //! CLI one-shot and interactive task orchestration. Core owns service/session state.
-use super::connection::connect_webinspector_with_timeout;
+use super::connection::connect_and_start_webinspector_with_timeout;
 use super::workflows::{
     is_inspectable_page_type, page_matches_selector, page_type_name, remaining_webinspector_time,
-    runtime_evaluate_params, runtime_evaluation_error, wait_for_application, webinspector_deadline,
+    runtime_evaluation_error, wait_for_application, webinspector_deadline,
 };
 use anyhow::{anyhow, Context, Result};
 use ios_core::webinspector::{

@@ -38,7 +38,7 @@ const MAX_CDP_CLIENT_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const CDP_TARGET_POLL: Duration = Duration::from_secs(2);
 const CDP_PAGE_CHANNEL: usize = 64;
 const CDP_PAGE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
-const AUTO_ATTACH_GRACE: Duration = Duration::from_secs(3);
+const AUTO_ATTACH_GRACE: Duration = ios_core::webinspector::HANDSHAKE_RETRY_TIMEOUT;
 const ATTACH_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 const NEW_TARGET_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TARGET_TIMEOUT: Duration = Duration::from_secs(3);
@@ -431,16 +431,14 @@ async fn handle_cdp_socket(
             Box::pin(async {
                 request_cdp_page_takeover(page_id).await;
                 let guard = lock_cdp_page(page_id, budget.remaining()?).await?;
-                let InspectorConnection { device, stream } = server
+                let mut connection = server
                     .source
                     .connect(&server.udid, budget.remaining()?)
                     .await?;
-                let mut client = WebInspectorClient::new(stream);
-                if device.is_some() {
-                    client.set_send_trailing_blank_frame(true);
-                }
-                let remaining = budget.cap(&mut client)?;
-                client.start_preserving_errors(remaining).await?;
+                connection.start_if_needed(budget).await?;
+                let InspectorConnection {
+                    device, mut client, ..
+                } = connection;
                 let (application_id, page) =
                     discover_cdp_page(&mut client, page_id, budget).await?;
                 let mut session = InspectorSession::new(application_id, page.id);
@@ -1557,16 +1555,14 @@ async fn open_cdp_browser_page_at_with_timeout(
         .drive(
             Box::pin(async {
                 let guard = lock_cdp_page(target_id, budget.remaining()?).await?;
-                let InspectorConnection { device, stream } = server
+                let mut connection = server
                     .source
                     .connect(&server.udid, budget.remaining()?)
                     .await?;
-                let mut client = WebInspectorClient::new(stream);
-                if device.is_some() {
-                    client.set_send_trailing_blank_frame(true);
-                }
-                let remaining = budget.cap(&mut client)?;
-                client.start_preserving_errors(remaining).await?;
+                connection.start_if_needed(budget).await?;
+                let InspectorConnection {
+                    device, mut client, ..
+                } = connection;
                 let (application_id, page) =
                     discover_cdp_page_at(&mut client, target_id, budget, native_page.as_ref())
                         .await?;
@@ -1806,16 +1802,16 @@ async fn load_browser_discovery(server: &ServerState) -> Result<BrowserDiscovery
     budget
         .drive(
             Box::pin(async {
-                let InspectorConnection { device, stream } = server
+                let mut connection = server
                     .source
                     .connect(&server.udid, budget.remaining()?)
                     .await?;
-                let mut client = WebInspectorClient::new(stream);
-                if device.is_some() {
-                    client.set_send_trailing_blank_frame(true);
-                }
-                let remaining = budget.cap(&mut client)?;
-                client.start_preserving_errors(remaining).await?;
+                connection.start_if_needed(budget).await?;
+                let InspectorConnection {
+                    device: _device,
+                    mut client,
+                    ..
+                } = connection;
                 budget.cap(&mut client)?;
                 let (pages, observations) = client
                     .open_application_pages_observed(PAGE_DISCOVERY_IDLE)

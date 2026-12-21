@@ -764,11 +764,9 @@ impl PageCdpAdapter {
                 let mut rewrote_async = false;
                 if repl_mode && self.console_rewrite {
                     if let Some(raw_expr) = eval_params.get("expression").and_then(Value::as_str) {
-                        let expr = super::cdp_repl::rewrite_console_expression(raw_expr);
-                        rewrote_async = expr.starts_with(
-                            "(promise => (promise.catch(() => {}), promise))((async () => {",
-                        );
-                        eval_params["expression"] = json!(expr);
+                        let rewritten = super::cdp_repl::rewrite_console_input(raw_expr);
+                        rewrote_async = rewritten.awaited;
+                        eval_params["expression"] = json!(rewritten.expression);
                     }
                 }
                 if eval_params

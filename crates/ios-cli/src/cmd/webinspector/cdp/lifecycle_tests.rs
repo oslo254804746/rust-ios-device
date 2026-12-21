@@ -146,10 +146,7 @@ impl InspectorSource for Source {
                 tokio::time::sleep(self.connect_delay).await;
             }
             self.returned.store(true, Ordering::SeqCst);
-            Ok(InspectorConnection {
-                device: None,
-                stream,
-            })
+            Ok(InspectorConnection::from_stream(stream))
         })
     }
 }

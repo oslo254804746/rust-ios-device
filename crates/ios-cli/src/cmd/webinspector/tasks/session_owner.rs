@@ -31,6 +31,49 @@ pub(super) fn cap(
     Ok(remaining)
 }
 
+/// Evaluate a shell expression, settling the returned wrapper Promise via
+/// `Runtime.awaitPromise` when lexical console rewriting wrapped top-level `await`.
+pub(super) async fn evaluate_shell_expression(
+    client: &mut WebInspectorClient<ServiceStream>,
+    session: &mut InspectorSession,
+    expression: &str,
+    no_rewrite: bool,
+    budget: Budget,
+) -> Result<serde_json::Value> {
+    let prepared = super::super::shell::prepare_shell_expression(expression, no_rewrite);
+    let remaining = cap(client, budget)?;
+    let mut response = session
+        .send_command_and_wait(
+            client,
+            "Runtime.evaluate",
+            super::super::workflows::runtime_evaluate_params_with_return_by_value(
+                &prepared.expression,
+                !prepared.awaited,
+            ),
+            remaining,
+        )
+        .await?;
+    if prepared.awaited && super::super::workflows::runtime_evaluation_error(&response).is_none() {
+        if let Some(object_id) = super::super::workflows::runtime_remote_object(&response)
+            .and_then(|remote| remote.get("objectId"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+        {
+            let remaining = cap(client, budget)?;
+            response = session
+                .send_command_and_wait(
+                    client,
+                    "Runtime.awaitPromise",
+                    super::super::workflows::runtime_await_promise_params(&object_id),
+                    remaining,
+                )
+                .await?;
+        }
+    }
+    Ok(response)
+}
+
 pub(in crate::cmd::webinspector) async fn cleanup(
     client: &mut WebInspectorClient<ServiceStream>,
     owner: &mut Session,

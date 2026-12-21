@@ -276,19 +276,34 @@ pub(super) fn find_page_in_snapshot(
     Err(anyhow!("inspectable page {page_id} not found"))
 }
 
-pub(super) fn runtime_evaluate_params(expression: &str) -> JsonValue {
+pub(super) fn runtime_evaluate_params_with_return_by_value(
+    expression: &str,
+    return_by_value: bool,
+) -> JsonValue {
     json!({
         "expression": expression,
         "objectGroup": "console",
         "includeCommandLineAPI": true,
         "doNotPauseOnExceptionsAndMuteConsole": false,
         "silent": false,
-        "returnByValue": true,
+        "returnByValue": return_by_value,
         "generatePreview": true,
         "userGesture": true,
         "awaitPromise": false,
         "replMode": true,
         "allowUnsafeEvalBlockedByCSP": false
+    })
+}
+
+pub(super) fn runtime_evaluate_params(expression: &str) -> JsonValue {
+    runtime_evaluate_params_with_return_by_value(expression, true)
+}
+
+pub(super) fn runtime_await_promise_params(promise_object_id: &str) -> JsonValue {
+    json!({
+        "promiseObjectId": promise_object_id,
+        "returnByValue": true,
+        "generatePreview": true
     })
 }
 
@@ -481,6 +496,24 @@ mod tests {
         let params = runtime_evaluate_params("1 + 1");
         assert!(params.get("uniqueContextId").is_none());
         assert_eq!(params["expression"], "1 + 1");
+        assert_eq!(params["returnByValue"], true);
+
+        let awaited = runtime_evaluate_params_with_return_by_value("async_expr", false);
+        assert!(awaited.get("uniqueContextId").is_none());
+        assert_eq!(awaited["expression"], "async_expr");
+        assert_eq!(awaited["returnByValue"], false);
+        assert_eq!(awaited["generatePreview"], true);
+        assert_eq!(awaited["objectGroup"], "console");
+
+        let settle = runtime_await_promise_params("promise-1");
+        assert_eq!(
+            settle,
+            json!({
+                "promiseObjectId": "promise-1",
+                "returnByValue": true,
+                "generatePreview": true
+            })
+        );
     }
 
     #[test]

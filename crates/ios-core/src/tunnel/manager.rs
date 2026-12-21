@@ -442,6 +442,45 @@ impl TunnelHandle {
             }
         }
     }
+
+    /// Send a single IPv6 UDP datagram directly through a userspace tunnel's
+    /// packet link (used for host-to-device RTCP RR / PLI keepalives).
+    ///
+    /// Returns `Ok(true)` if the datagram was enqueued on a userspace tunnel,
+    /// or `Ok(false)` when this handle uses a kernel TUN (where OS UDP sockets
+    /// route directly to the device).
+    pub async fn send_userspace_udp(
+        &self,
+        dst_ip: std::net::Ipv6Addr,
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Result<bool, crate::tunnel::TunnelError> {
+        match &self._runtime {
+            #[cfg(feature = "tunnel-userspace")]
+            TunnelRuntime::Userspace { _runtime } => {
+                _runtime
+                    .send_udp(dst_ip, src_port, dst_port, payload)
+                    .await?;
+                Ok(true)
+            }
+            #[cfg(feature = "tunnel-private-ip")]
+            TunnelRuntime::Prepared {
+                runtime,
+                mode: TunMode::Userspace,
+                ..
+            } => {
+                runtime
+                    .send_udp(dst_ip, src_port, dst_port, payload)
+                    .await?;
+                Ok(true)
+            }
+            _ => {
+                let _ = (dst_ip, src_port, dst_port, payload);
+                Ok(false)
+            }
+        }
+    }
 }
 
 /// Manager for active tunnel instances.

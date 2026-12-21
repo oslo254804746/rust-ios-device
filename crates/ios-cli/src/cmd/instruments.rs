@@ -194,6 +194,13 @@ enum InstrumentsSub {
     },
     /// Sample live call stacks via coreprofilesessiontap (Time Profiler)
     CallstacksLive {
+        #[arg(
+            short = 'n',
+            long,
+            default_value_t = 0,
+            help = "Number of samples to collect (0 = infinite)"
+        )]
+        count: u64,
         #[arg(long, help = "Filter by PID")]
         pid: Option<i32>,
         #[arg(long, help = "Filter by process name (substring match)")]
@@ -290,6 +297,7 @@ impl InstrumentsCmd {
                 json,
             } => run_kdebug(udid, count, class_filter, subclass_filter, json).await,
             InstrumentsSub::CallstacksLive {
+                count,
                 pid,
                 process,
                 interval_ms,
@@ -302,6 +310,7 @@ impl InstrumentsCmd {
                 run_callstacks_live(
                     udid,
                     CallstacksLiveOptions {
+                        count,
                         pid,
                         process,
                         interval_ms,
@@ -1523,7 +1532,10 @@ where
     Ok(())
 }
 
+const CALLSTACKS_CLEANUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
 struct CallstacksLiveOptions {
+    count: u64,
     pid: Option<i32>,
     process: Option<String>,
     interval_ms: u64,
@@ -1598,6 +1610,25 @@ async fn consume_callstack_events<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
+    consume_callstack_events_with(session, opts, local_symbols, remote_symbols, stop, |line| {
+        crate::output::outln!("{line}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        Ok(())
+    })
+    .await
+}
+
+async fn consume_callstack_events_with<S>(
+    session: &mut ios_core::instruments::CoreProfileSessionClient<S>,
+    opts: &CallstacksLiveOptions,
+    local_symbols: Option<&ios_core::fetchsymbols::Symbolicator>,
+    remote_symbols: Option<&ios_core::fetchsymbols::RemoteSymbolicatorClient>,
+    stop: impl std::future::Future<Output = std::io::Result<()>>,
+    mut emit: impl FnMut(&str) -> Result<()>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
     use std::collections::{BTreeMap, HashSet};
 
     use ios_core::instruments::{
@@ -1608,20 +1639,48 @@ where
     let mut seen = HashSet::<String>::new();
     let mut folded_counts = BTreeMap::<String, u64>::new();
     let process_needle = opts.process.as_deref().map(str::to_ascii_lowercase);
+    let progress = session.operation_progress();
     let mut stop_error = None;
+    let mut cleanup_deadline: Option<tokio::time::Instant> = None;
+    let mut collected = 0u64;
 
     tokio::pin!(stop);
     let loop_result: Result<()> = async {
         loop {
-            let event = tokio::select! {
-                biased;
-                signal = &mut stop => {
-                    if let Err(err) = signal {
-                        stop_error = Some(err);
+            if opts.count > 0 && collected >= opts.count {
+                break;
+            }
+
+            let event = {
+                let initial_progress = progress.sequence();
+                let next_event = session.next_event_step();
+                tokio::pin!(next_event);
+                let step = tokio::select! {
+                    biased;
+                    signal = &mut stop => {
+                        if let Err(err) = signal {
+                            stop_error = Some(err);
+                        }
+                        None
                     }
-                    break;
+                    event = &mut next_event => Some(event),
+                };
+                match step {
+                    None => {
+                        let deadline = tokio::time::Instant::now() + CALLSTACKS_CLEANUP_BUDGET;
+                        cleanup_deadline = Some(deadline);
+                        if progress.sequence() != initial_progress {
+                            let _ = tokio::time::timeout_at(deadline, &mut next_event).await;
+                        }
+                        break;
+                    }
+                    Some(event) => match event
+                        .map_err(|e| anyhow::Error::new(e).context("core profile event error"))?
+                    {
+                        Some(event) => event,
+                        None => continue,
+                    },
                 }
-                event = session.next_event() => event.map_err(|e| anyhow::Error::new(e).context("core profile event error"))?,
             };
 
             let CoreProfileEvent::RawChunk(chunk) = event else {
@@ -1629,6 +1688,9 @@ where
             };
             let samples = parser.feed_chunk(&chunk);
             for sample in samples {
+                if opts.count > 0 && collected >= opts.count {
+                    break;
+                }
                 if !callstack_matches_filter(&sample, opts.pid, process_needle.as_deref()) {
                     continue;
                 }
@@ -1648,6 +1710,7 @@ where
                     if let Some(key) = folded_key {
                         *folded_counts.entry(key).or_insert(0) += 1;
                     }
+                    collected += 1;
                     continue;
                 }
                 if opts.unique {
@@ -1657,57 +1720,64 @@ where
                         }
                     }
                 }
-                crate::output::outln!("{}\n", format_live_callstack(&sample, &frames));
-                let _ = std::io::Write::flush(&mut std::io::stdout());
+                emit(&format!("{}\n", format_live_callstack(&sample, &frames)))?;
+                collected += 1;
             }
         }
         Ok(())
     }
     .await;
 
-    session.stop().await.ok();
+    let stop_deadline =
+        cleanup_deadline.unwrap_or_else(|| tokio::time::Instant::now() + CALLSTACKS_CLEANUP_BUDGET);
+    let _ = tokio::time::timeout_at(stop_deadline, session.stop_and_wait_for_end_notice()).await;
 
-    for sample in parser.flush() {
-        if !callstack_matches_filter(&sample, opts.pid, process_needle.as_deref()) {
-            continue;
-        }
-        let mut frames = parser.resolve_sample(&sample);
-        symbolicate_live_frames(&mut frames, local_symbols, remote_symbols).await;
-        if opts.folded {
-            let proc_label = sample
-                .process
-                .clone()
-                .or_else(|| sample.pid.map(|p| format!("pid {p}")))
-                .unwrap_or_else(|| "unknown".to_string());
-            let key = format_folded_callstack(&proc_label, &frames);
-            *folded_counts.entry(key).or_insert(0) += 1;
-        } else if !opts.unique {
-            crate::output::outln!("{}\n", format_live_callstack(&sample, &frames));
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-        } else {
-            let proc_label = sample
-                .process
-                .clone()
-                .or_else(|| sample.pid.map(|p| format!("pid {p}")))
-                .unwrap_or_else(|| "unknown".to_string());
-            let key = format_folded_callstack(&proc_label, &frames);
-            if seen.insert(key) {
-                crate::output::outln!("{}\n", format_live_callstack(&sample, &frames));
-                let _ = std::io::Write::flush(&mut std::io::stdout());
+    let flush_result: Result<()> = async {
+        if opts.count == 0 || collected < opts.count {
+            for sample in parser.flush() {
+                if opts.count > 0 && collected >= opts.count {
+                    break;
+                }
+                if !callstack_matches_filter(&sample, opts.pid, process_needle.as_deref()) {
+                    continue;
+                }
+                let mut frames = parser.resolve_sample(&sample);
+                symbolicate_live_frames(&mut frames, local_symbols, remote_symbols).await;
+                let proc_label = sample
+                    .process
+                    .clone()
+                    .or_else(|| sample.pid.map(|p| format!("pid {p}")))
+                    .unwrap_or_else(|| "unknown".to_string());
+                if opts.folded {
+                    let key = format_folded_callstack(&proc_label, &frames);
+                    *folded_counts.entry(key).or_insert(0) += 1;
+                    collected += 1;
+                } else if !opts.unique {
+                    emit(&format!("{}\n", format_live_callstack(&sample, &frames)))?;
+                    collected += 1;
+                } else {
+                    let key = format_folded_callstack(&proc_label, &frames);
+                    if seen.insert(key) {
+                        emit(&format!("{}\n", format_live_callstack(&sample, &frames)))?;
+                        collected += 1;
+                    }
+                }
             }
         }
-    }
 
-    if opts.folded {
-        let mut entries: Vec<(String, u64)> = folded_counts.into_iter().collect();
-        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (stack, count) in entries {
-            crate::output::outln!("{stack} {count}");
+        if opts.folded {
+            let mut entries: Vec<(String, u64)> = folded_counts.into_iter().collect();
+            entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (stack, count) in entries {
+                emit(&format!("{stack} {count}"))?;
+            }
         }
+        Ok(())
     }
-    let _ = std::io::Write::flush(&mut std::io::stdout());
+    .await;
 
     loop_result?;
+    flush_result?;
     if let Some(err) = stop_error {
         return Err(anyhow::Error::new(err).context("failed to wait for Ctrl+C"));
     }
@@ -3275,9 +3345,23 @@ mod tests {
 
     #[test]
     fn parses_callstacks_live_subcommand_and_validates_interval() {
+        let default_cmd = TestCli::parse_from(["instruments", "callstacks-live"]);
+        assert!(matches!(
+            default_cmd.command,
+            InstrumentsSub::CallstacksLive { count: 0, .. }
+        ));
+
+        let short_count = TestCli::parse_from(["instruments", "callstacks-live", "-n", "7"]);
+        assert!(matches!(
+            short_count.command,
+            InstrumentsSub::CallstacksLive { count: 7, .. }
+        ));
+
         let cmd = TestCli::parse_from([
             "instruments",
             "callstacks-live",
+            "--count",
+            "15",
             "--pid",
             "42",
             "--process",
@@ -3293,6 +3377,7 @@ mod tests {
         ]);
         match cmd.command {
             InstrumentsSub::CallstacksLive {
+                count,
                 pid,
                 process,
                 interval_ms,
@@ -3302,6 +3387,7 @@ mod tests {
                 symbols_dir,
                 symbol_server,
             } => {
+                assert_eq!(count, 15);
                 assert_eq!(pid, Some(42));
                 assert_eq!(process.as_deref(), Some("Demo"));
                 assert_eq!(interval_ms, 20);
@@ -3318,11 +3404,81 @@ mod tests {
         assert!(callstack_interval_ns(u64::MAX).is_err());
     }
 
+    fn callstack_threadmap_entry(tid: u64, pid: i32, name: &str) -> [u8; 32] {
+        let mut entry = [0u8; 32];
+        entry[0..8].copy_from_slice(&tid.to_le_bytes());
+        entry[8..12].copy_from_slice(&pid.to_le_bytes());
+        let copy_len = name.len().min(19);
+        entry[12..12 + copy_len].copy_from_slice(&name.as_bytes()[..copy_len]);
+        entry
+    }
+
+    fn callstack_kd_buf(ts: u64, args: [u64; 4], tid: u64, debug_id: u32, cpu_id: u32) -> [u8; 64] {
+        let mut rec = [0u8; 64];
+        rec[0..8].copy_from_slice(&ts.to_le_bytes());
+        for (i, arg) in args.iter().enumerate() {
+            let start = 8 + i * 8;
+            rec[start..start + 8].copy_from_slice(&arg.to_le_bytes());
+        }
+        rec[40..48].copy_from_slice(&tid.to_le_bytes());
+        rec[48..52].copy_from_slice(&debug_id.to_le_bytes());
+        rec[52..56].copy_from_slice(&cpu_id.to_le_bytes());
+        rec
+    }
+
+    fn build_raw_v2_callstack_chunk(
+        threads: &[(u64, i32, &str)],
+        samples: &[(u64, u64, &[u64])],
+    ) -> Vec<u8> {
+        const EVENT_PERF_EVENT: u32 = 0x2500_0000;
+        const EVENT_PERF_STK_UDATA: u32 = 0x2502_0010;
+        const EVENT_PERF_STK_UHDR: u32 = 0x2502_0018;
+        const SAMPLER_USTACK: u64 = 0x08;
+
+        let mut chunk = KDEBUG_RAW_VERSION2.to_vec();
+        chunk.extend_from_slice(&(threads.len() as u32).to_le_bytes());
+        chunk.resize(KDEBUG_RAW_VERSION_SIZE + KDEBUG_HEADER_V2_SIZE, 0);
+        for &(tid, pid, name) in threads {
+            chunk.extend_from_slice(&callstack_threadmap_entry(tid, pid, name));
+        }
+        chunk.resize(KDEBUG_V2_EVENTS_ALIGNMENT, 0);
+
+        for &(ts, tid, frames) in samples {
+            chunk.extend_from_slice(&callstack_kd_buf(
+                ts,
+                [SAMPLER_USTACK, 1, 0, 0],
+                tid,
+                EVENT_PERF_EVENT | 1,
+                0,
+            ));
+            chunk.extend_from_slice(&callstack_kd_buf(
+                ts + 1,
+                [0x04, frames.len() as u64, 0, 0],
+                tid,
+                EVENT_PERF_STK_UHDR,
+                0,
+            ));
+            for batch in frames.chunks(4) {
+                let mut args = [0u64; 4];
+                args[..batch.len()].copy_from_slice(batch);
+                chunk.extend_from_slice(&callstack_kd_buf(
+                    ts + 2,
+                    args,
+                    tid,
+                    EVENT_PERF_STK_UDATA,
+                    0,
+                ));
+            }
+        }
+        chunk
+    }
+
     #[tokio::test]
     async fn callstacks_live_ctrl_c_sends_stop() {
         let (stream, peer) = tokio::io::duplex(4096);
         let (mut session, mut peer) = fps_fixture(stream, peer).await;
         let opts = CallstacksLiveOptions {
+            count: 0,
             pid: None,
             process: None,
             interval_ms: 10,
@@ -3340,5 +3496,261 @@ mod tests {
         .await
         .unwrap();
         result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn callstacks_live_count_stops_cleanly_and_sends_stop() {
+        use tokio::io::AsyncWriteExt;
+
+        let (stream, peer) = tokio::io::duplex(65_536);
+        let (mut session, mut peer) = fps_fixture(stream, peer).await;
+        let chunk = build_raw_v2_callstack_chunk(
+            &[(500, 99, "SpringBoard"), (600, 100, "OtherProc")],
+            &[
+                (1000, 600, &[0x1_0000_0900]),
+                (2000, 500, &[0x1_0000_0200, 0x1_0000_0100]),
+                (3000, 500, &[0x1_0000_0300, 0x1_0000_0100]),
+                (4000, 500, &[0x1_0000_0400, 0x1_0000_0100]),
+            ],
+        );
+        peer.write_all(&fps_raw_frame(&chunk)).await.unwrap();
+
+        let opts = CallstacksLiveOptions {
+            count: 2,
+            pid: Some(99),
+            process: None,
+            interval_ms: 10,
+            waiting_threads: false,
+            unique: false,
+            folded: false,
+            symbols_dir: None,
+            symbol_server: None,
+        };
+        let mut emitted = Vec::new();
+        let caller = consume_callstack_events_with(
+            &mut session,
+            &opts,
+            None,
+            None,
+            std::future::pending(),
+            |line| {
+                emitted.push(line.to_string());
+                Ok(())
+            },
+        );
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(caller, fps_expect_stop(&mut peer))
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(emitted.len(), 2);
+        assert!(emitted[0].contains("SpringBoard [99]"));
+        assert!(emitted[0].contains("0x100000200"));
+        assert!(emitted[1].contains("0x100000300"));
+        assert!(!emitted.iter().any(|entry| entry.contains("0x100000400")));
+    }
+
+    #[tokio::test]
+    async fn callstacks_live_count_with_folded_emits_aggregated_stacks_and_sends_stop() {
+        use tokio::io::AsyncWriteExt;
+
+        let (stream, peer) = tokio::io::duplex(65_536);
+        let (mut session, mut peer) = fps_fixture(stream, peer).await;
+        let chunk = build_raw_v2_callstack_chunk(
+            &[(500, 99, "SpringBoard"), (600, 100, "OtherProc")],
+            &[
+                (1000, 600, &[0x1_0000_0900]),
+                (2000, 500, &[0x1_0000_0200, 0x1_0000_0100]),
+                (3000, 500, &[0x1_0000_0200, 0x1_0000_0100]),
+                (4000, 500, &[0x1_0000_0300, 0x1_0000_0100]),
+            ],
+        );
+        peer.write_all(&fps_raw_frame(&chunk)).await.unwrap();
+
+        let opts = CallstacksLiveOptions {
+            count: 2,
+            pid: None,
+            process: Some("springboard".into()),
+            interval_ms: 10,
+            waiting_threads: false,
+            unique: false,
+            folded: true,
+            symbols_dir: None,
+            symbol_server: None,
+        };
+        let mut emitted = Vec::new();
+        let caller = consume_callstack_events_with(
+            &mut session,
+            &opts,
+            None,
+            None,
+            std::future::pending(),
+            |line| {
+                emitted.push(line.to_string());
+                Ok(())
+            },
+        );
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(caller, fps_expect_stop(&mut peer))
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(
+            emitted,
+            vec!["SpringBoard;0x100000100;0x100000200 2".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn callstacks_live_count_with_unique_counts_only_unique_stacks_and_sends_stop() {
+        use tokio::io::AsyncWriteExt;
+
+        let (stream, peer) = tokio::io::duplex(65_536);
+        let (mut session, mut peer) = fps_fixture(stream, peer).await;
+        let chunk = build_raw_v2_callstack_chunk(
+            &[(500, 99, "SpringBoard")],
+            &[
+                (1000, 500, &[0x1_0000_0200, 0x1_0000_0100]),
+                (2000, 500, &[0x1_0000_0200, 0x1_0000_0100]),
+                (3000, 500, &[0x1_0000_0300, 0x1_0000_0100]),
+                (4000, 500, &[0x1_0000_0400, 0x1_0000_0100]),
+            ],
+        );
+        peer.write_all(&fps_raw_frame(&chunk)).await.unwrap();
+
+        let opts = CallstacksLiveOptions {
+            count: 2,
+            pid: None,
+            process: None,
+            interval_ms: 10,
+            waiting_threads: false,
+            unique: true,
+            folded: false,
+            symbols_dir: None,
+            symbol_server: None,
+        };
+        let mut emitted = Vec::new();
+        let caller = consume_callstack_events_with(
+            &mut session,
+            &opts,
+            None,
+            None,
+            std::future::pending(),
+            |line| {
+                emitted.push(line.to_string());
+                Ok(())
+            },
+        );
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(caller, fps_expect_stop(&mut peer))
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(emitted.len(), 2);
+        assert!(emitted[0].contains("0x100000200"));
+        assert!(emitted[1].contains("0x100000300"));
+        assert!(!emitted.iter().any(|entry| entry.contains("0x100000400")));
+    }
+
+    #[tokio::test]
+    async fn callstacks_live_waits_for_end_notice_after_stop_before_returning() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let (stream, peer) = tokio::io::duplex(65_536);
+        let (mut session, mut peer) = fps_fixture(stream, peer).await;
+        let chunk = build_raw_v2_callstack_chunk(
+            &[(500, 99, "SpringBoard")],
+            &[(1000, 500, &[0x1_0000_0200, 0x1_0000_0100])],
+        );
+        let post_stop_chunk = build_raw_v2_callstack_chunk(
+            &[(500, 99, "SpringBoard")],
+            &[(2000, 500, &[0x1_0000_0300, 0x1_0000_0100])],
+        );
+        peer.write_all(&fps_raw_frame(&chunk)).await.unwrap();
+
+        let opts = CallstacksLiveOptions {
+            count: 1,
+            pid: None,
+            process: None,
+            interval_ms: 10,
+            waiting_threads: false,
+            unique: false,
+            folded: true,
+            symbols_dir: None,
+            symbol_server: None,
+        };
+        let end_notice_sent = AtomicBool::new(false);
+        let mut emitted = Vec::new();
+        let caller = async {
+            let result = consume_callstack_events_with(
+                &mut session,
+                &opts,
+                None,
+                None,
+                std::future::pending(),
+                |line| {
+                    emitted.push(line.to_string());
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(
+                end_notice_sent.load(Ordering::SeqCst),
+                "consume_callstack_events_with returned before k=5 end notice arrived"
+            );
+            result
+        };
+        let server = async {
+            let request = ios_core::dtx::read_dtx_frame(&mut peer).await.unwrap();
+            assert_eq!(request.channel_code, 2);
+            assert!(
+                matches!(request.payload, ios_core::dtx::DtxPayload::MethodInvocation { selector, .. } if selector == "stop")
+            );
+            peer.write_all(&fps_raw_frame(&post_stop_chunk))
+                .await
+                .unwrap();
+            let other_notice =
+                ios_core::archive_dict(vec![("k".into(), plist::Value::Integer(6.into()))]);
+            peer.write_all(&ios_core::dtx::encode_dtx(
+                101,
+                0,
+                -2,
+                false,
+                3,
+                &other_notice,
+                &[],
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            end_notice_sent.store(true, Ordering::SeqCst);
+            let end_notice =
+                ios_core::archive_dict(vec![("k".into(), plist::Value::Integer(5.into()))]);
+            peer.write_all(&ios_core::dtx::encode_dtx(
+                102,
+                0,
+                -2,
+                false,
+                3,
+                &end_notice,
+                &[],
+            ))
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(caller, server)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(
+            emitted,
+            vec!["SpringBoard;0x100000100;0x100000200 1".to_string()]
+        );
     }
 }

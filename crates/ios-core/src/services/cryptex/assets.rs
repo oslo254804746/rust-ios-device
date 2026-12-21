@@ -9,8 +9,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::{CryptexError, Result};
 use crate::xpc::message::XpcValue;
 
-pub const LATEST_CRYPTEX_DDI_BUILD_ID: &str = "27B52";
-const REPOSITORY: &str = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Cryptex";
+pub const LATEST_CRYPTEX_DDI_BUILD_ID: &str = "27C47";
+const REPOSITORY_BASE: &str = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage";
+const CRYPTEX_IMAGE_ROOT: &str = "PersonalizedImages/Xcode_iOS_DDI_Cryptex";
 pub(super) const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const PAYLOADS: [(&str, &str); 4] = [
@@ -142,11 +143,23 @@ impl Drop for DownloadStage {
 }
 
 async fn download_into(stage: &Path) -> Result<()> {
-    let client = build_download_client(
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(600)),
-    )?;
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(600));
+    if let Some(proxy_url) = resolve_system_download_proxy("raw.githubusercontent.com") {
+        match reqwest::Proxy::all(&proxy_url) {
+            Ok(proxy) => {
+                builder = builder.proxy(proxy);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %crate::redaction::diagnostic_error(&error),
+                    "ignoring invalid Windows system proxy for Cryptex DDI download"
+                );
+            }
+        }
+    }
+    let client = build_download_client(builder)?;
     fetch(
         &client,
         "BuildManifest.plist",
@@ -182,10 +195,14 @@ async fn download_into(stage: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn repository_url() -> String {
+    format!("{REPOSITORY_BASE}/ddi-{LATEST_CRYPTEX_DDI_BUILD_ID}/{CRYPTEX_IMAGE_ROOT}")
+}
+
 async fn fetch(client: &reqwest::Client, name: &str, destination: &Path, limit: u64) -> Result<()> {
     fetch_at(
         client,
-        &format!("{REPOSITORY}/{name}"),
+        &format!("{}/{name}", repository_url()),
         name,
         destination,
         limit,
@@ -197,6 +214,281 @@ pub(super) fn build_download_client(builder: reqwest::ClientBuilder) -> Result<r
     builder
         .build()
         .map_err(|source| download_error("build Cryptex download client", source))
+}
+
+#[cfg(windows)]
+fn has_env_proxy() -> bool {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+}
+
+#[cfg(windows)]
+fn resolve_system_download_proxy(host: &str) -> Option<String> {
+    if has_env_proxy() {
+        return None;
+    }
+    win_proxy::read_wininet_proxy_for_host(host)
+}
+
+#[cfg(not(windows))]
+fn resolve_system_download_proxy(_host: &str) -> Option<String> {
+    None
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut https_entry = None;
+    let mut http_entry = None;
+    let mut default_entry = None;
+
+    for part in raw
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        if let Some((scheme, value)) = part.split_once('=') {
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            if scheme.trim().eq_ignore_ascii_case("https") && https_entry.is_none() {
+                https_entry = Some(value);
+            } else if scheme.trim().eq_ignore_ascii_case("http") && http_entry.is_none() {
+                http_entry = Some(value);
+            }
+        } else if default_entry.is_none() {
+            default_entry = Some(part);
+        }
+    }
+
+    let selected = https_entry.or(http_entry).or(default_entry)?;
+    normalize_http_proxy_url(selected)
+}
+
+#[cfg(any(windows, test))]
+fn normalize_http_proxy_url(entry: &str) -> Option<String> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    if let Some((scheme, _)) = entry.split_once("://") {
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            return Some(entry.to_string());
+        }
+        return None;
+    }
+    Some(format!("http://{entry}"))
+}
+
+#[cfg(any(windows, test))]
+fn windows_proxy_bypasses_host(overrides: &str, host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    for rule in overrides
+        .split([';', ','])
+        .map(str::trim)
+        .filter(|rule| !rule.is_empty())
+    {
+        if rule == "*" {
+            return true;
+        }
+        if rule.eq_ignore_ascii_case("<local>") {
+            if !host.contains('.') {
+                return true;
+            }
+            continue;
+        }
+        let rule = rule.to_ascii_lowercase();
+        let rule = rule
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(&rule);
+        let rule = rule.split(':').next().unwrap_or(rule);
+        if rule == host {
+            return true;
+        }
+        if rule
+            .strip_prefix("*.")
+            .or_else(|| rule.strip_prefix('.'))
+            .is_some_and(|suffix| host == suffix || host.ends_with(&format!(".{suffix}")))
+        {
+            return true;
+        }
+        if rule
+            .strip_suffix('*')
+            .is_some_and(|prefix| !prefix.is_empty() && host.starts_with(prefix))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+mod win_proxy {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    type Hkey = *mut std::ffi::c_void;
+    const HKEY_CURRENT_USER: Hkey = -2_147_483_647_i32 as isize as Hkey;
+    const KEY_READ: u32 = 0x0002_0019;
+    const ERROR_SUCCESS: u32 = 0;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_DWORD: u32 = 4;
+    const MAX_REG_VALUE_BYTES: u32 = 16 * 1024;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut Hkey,
+        ) -> u32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            value_name: *const u16,
+            reserved: *const u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> u32;
+        fn RegCloseKey(hkey: Hkey) -> u32;
+    }
+
+    pub(super) struct RegKey(Hkey);
+
+    impl Drop for RegKey {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was opened by `RegOpenKeyExW` and is closed once.
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+
+    fn wide_nul(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub(super) fn open_internet_settings() -> Option<RegKey> {
+        let sub_key = wide_nul(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+        let mut handle: Hkey = std::ptr::null_mut();
+        // SAFETY: `sub_key` is NUL-terminated UTF-16 and `handle` is valid out-storage.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                0,
+                KEY_READ,
+                &mut handle,
+            )
+        };
+        if status == ERROR_SUCCESS && !handle.is_null() {
+            Some(RegKey(handle))
+        } else {
+            None
+        }
+    }
+
+    fn query_dword(key: &RegKey, name: &str) -> Option<u32> {
+        let name = wide_nul(name);
+        let mut kind = 0u32;
+        let mut value = 0u32;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `key.0` is an open HKEY, `name` is NUL-terminated, and `value` has `len` bytes.
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                (&mut value as *mut u32).cast::<u8>(),
+                &mut len,
+            )
+        };
+        (status == ERROR_SUCCESS && kind == REG_DWORD && len == 4).then_some(value)
+    }
+
+    fn query_string(key: &RegKey, name: &str) -> Option<String> {
+        let name = wide_nul(name);
+        let mut kind = 0u32;
+        let mut len = 0u32;
+        // SAFETY: Querying required byte length with a null data buffer.
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if status != ERROR_SUCCESS
+            || !matches!(kind, REG_SZ | REG_EXPAND_SZ)
+            || len == 0
+            || len > MAX_REG_VALUE_BYTES
+        {
+            return None;
+        }
+        let words = (len as usize).div_ceil(2);
+        let mut buf = vec![0u16; words];
+        let mut actual_len = (words * 2) as u32;
+        // SAFETY: `buf` has `actual_len` writable bytes and `key.0` is an open HKEY.
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut actual_len,
+            )
+        };
+        if status != ERROR_SUCCESS || !matches!(kind, REG_SZ | REG_EXPAND_SZ) {
+            return None;
+        }
+        let valid_words = (actual_len as usize / 2).min(buf.len());
+        let trimmed = match buf[..valid_words].iter().position(|&c| c == 0) {
+            Some(pos) => &buf[..pos],
+            None => &buf[..valid_words],
+        };
+        OsString::from_wide(trimmed).into_string().ok()
+    }
+
+    pub(super) fn read_wininet_proxy_for_host(host: &str) -> Option<String> {
+        let key = open_internet_settings()?;
+        if query_dword(&key, "ProxyEnable").unwrap_or(0) == 0 {
+            return None;
+        }
+        if query_string(&key, "ProxyOverride")
+            .is_some_and(|overrides| super::windows_proxy_bypasses_host(&overrides, host))
+        {
+            return None;
+        }
+        let server = query_string(&key, "ProxyServer")?;
+        super::parse_windows_proxy_server(&server)
+    }
 }
 
 fn download_error(phase: &'static str, source: reqwest::Error) -> CryptexError {
@@ -458,5 +750,74 @@ mod tests {
         let restore = tokio::fs::canonicalize(root.join("Restore")).await.unwrap();
         assert!(safe_payload_path(&restore, "image").await.is_err());
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[test]
+    fn parses_windows_wininet_proxy_server_formats() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http://127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443").as_deref(),
+            Some("http://127.0.0.1:8443")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;socks=127.0.0.1:1080").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("https=https://proxy.corp:8443").as_deref(),
+            Some("https://proxy.corp:8443")
+        );
+        assert_eq!(parse_windows_proxy_server("socks=127.0.0.1:1080"), None);
+        assert_eq!(parse_windows_proxy_server("socks5://127.0.0.1:1080"), None);
+        assert_eq!(parse_windows_proxy_server("   "), None);
+    }
+
+    #[test]
+    fn matches_windows_wininet_proxy_override_rules() {
+        let typical = "localhost;127.*;192.168.*;10.*;*.local;<local>";
+        assert!(!windows_proxy_bypasses_host(
+            typical,
+            "raw.githubusercontent.com"
+        ));
+        assert!(windows_proxy_bypasses_host(typical, "127.0.0.1"));
+        assert!(windows_proxy_bypasses_host(typical, "localhost"));
+        assert!(windows_proxy_bypasses_host(typical, "intranet"));
+        assert!(windows_proxy_bypasses_host(typical, "box.local"));
+        assert!(windows_proxy_bypasses_host(
+            "*.githubusercontent.com",
+            "raw.githubusercontent.com"
+        ));
+        assert!(!windows_proxy_bypasses_host(
+            "*.githubusercontent.com",
+            "notgithubusercontent.com"
+        ));
+        assert!(windows_proxy_bypasses_host(
+            "*",
+            "raw.githubusercontent.com"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reads_windows_wininet_proxy_without_panicking_and_builds_proxy_if_enabled() {
+        assert!(
+            win_proxy::open_internet_settings().is_some(),
+            "HKCU Internet Settings registry key must open on Windows"
+        );
+        if let Some(proxy_url) = win_proxy::read_wininet_proxy_for_host("raw.githubusercontent.com")
+        {
+            assert!(
+                reqwest::Proxy::all(&proxy_url).is_ok(),
+                "resolved WinINET proxy {proxy_url} must be accepted by reqwest"
+            );
+        }
+        assert!(win_proxy::read_wininet_proxy_for_host("127.0.0.1").is_none());
     }
 }
