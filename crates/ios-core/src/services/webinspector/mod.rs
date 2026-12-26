@@ -27,7 +27,7 @@ pub use handshake::{
 mod inspector;
 pub use inspector::{InspectorSession, InspectorSessionEvent};
 mod automation;
-pub use automation::{AutomationSession, By};
+pub use automation::{AutomationSession, BrowsingContextPresentation, By};
 
 mod retained;
 #[cfg(test)]
