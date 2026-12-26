@@ -116,6 +116,18 @@ impl AutomationSession {
         self.implicit_wait_timeout_ms = timeout.as_millis() as u64;
     }
 
+    /// The handle adopted by [`start_session`](Self::start_session) /
+    /// [`switch_to_window`](Self::switch_to_window): what `navigate` acts on.
+    pub fn top_level_handle(&self) -> Option<&str> {
+        self.top_level_handle.as_deref()
+    }
+
+    /// `page_load_timeout` in pymobiledevice3's `AutomationSession` (ms). The
+    /// crate defaults to 3_000_000.
+    pub fn set_page_load_timeout(&mut self, timeout: Duration) {
+        self.page_load_timeout_ms = timeout.as_millis() as u64;
+    }
+
     /// When enabled, send `Automation.waitForNavigationToComplete` before
     /// `find_elements`, `current_url`, `get_title`, `navigate`, `go_back`,
     /// `go_forward`, and `refresh`. Defaults to `false` to preserve the wire
@@ -296,6 +308,97 @@ impl AutomationSession {
             return Err(error);
         }
         self.top_level_handle = None;
+        Ok(())
+    }
+
+    /// Adopt `handle` as this session's top-level browsing context without any
+    /// wire traffic -- pymobiledevice3's
+    /// `switch_to_top_level_browsing_context()`.
+    pub fn switch_to_top_level_browsing_context(&mut self, handle: impl Into<String>) {
+        self.top_level_handle = Some(handle.into());
+    }
+
+    /// `Automation.getBrowsingContexts` -> every context handle in the session
+    /// (pymobiledevice3's `get_window_handles()`). `navigate` keeps acting on
+    /// the top-level handle; this list is what a caller enumerates.
+    pub async fn window_handles<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        client: &mut WebInspectorClient<S>,
+    ) -> Result<Vec<String>, WebInspectorError> {
+        let response = self
+            .send_command_and_wait(
+                client,
+                "getBrowsingContexts",
+                JsonValue::Object(Default::default()),
+                Duration::from_secs(10),
+            )
+            .await?;
+        Ok(extract_browsing_context_handles(&response))
+    }
+
+    /// `Automation.createBrowsingContext{presentationHint}` -> the new handle.
+    /// `presentation_hint = "Tab"` is pymobiledevice3's
+    /// `create_window("tab")`; it does NOT adopt the handle (the caller
+    /// switches, as in the WebDriver flow).
+    pub async fn create_window<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        client: &mut WebInspectorClient<S>,
+        presentation_hint: &str,
+    ) -> Result<String, WebInspectorError> {
+        let params = if presentation_hint.is_empty() {
+            JsonValue::Object(Default::default())
+        } else {
+            json!({ "presentationHint": presentation_hint })
+        };
+        let response = self
+            .send_command_and_wait(
+                client,
+                "createBrowsingContext",
+                params,
+                Duration::from_secs(10),
+            )
+            .await?;
+        response
+            .get("handle")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                WebInspectorError::Protocol(
+                    "Automation.createBrowsingContext missing result.handle".to_string(),
+                )
+            })
+    }
+
+    /// `Automation.switchToBrowsingContext{browsingContextHandle, frameHandle}`
+    /// -- pymobiledevice3's `switch_to_browsing_context_frame()`.
+    pub async fn switch_to_browsing_context_frame<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        client: &mut WebInspectorClient<S>,
+        context: &str,
+        frame: &str,
+    ) -> Result<(), WebInspectorError> {
+        let _ = self
+            .send_command_and_wait(
+                client,
+                "switchToBrowsingContext",
+                json!({ "browsingContextHandle": context, "frameHandle": frame }),
+                Duration::from_secs(10),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// pymobiledevice3's `switch_to_window(handle)`: switch the frame, then
+    /// adopt the handle so `navigate` targets it. This is the one step between
+    /// `create_window("Tab")` and navigating the NEW tab only.
+    pub async fn switch_to_window<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        client: &mut WebInspectorClient<S>,
+        handle: &str,
+    ) -> Result<(), WebInspectorError> {
+        self.switch_to_browsing_context_frame(client, handle, "")
+            .await?;
+        self.top_level_handle = Some(handle.to_string());
         Ok(())
     }
 
@@ -643,7 +746,7 @@ impl AutomationSession {
         })
     }
 
-    async fn send_command_and_wait<S: AsyncRead + AsyncWrite + Unpin>(
+    pub async fn send_command_and_wait<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         client: &mut WebInspectorClient<S>,
         method: &str,
@@ -965,5 +1068,121 @@ mod tests {
         .unwrap();
         res.unwrap();
         assert!(session.top_level_handle.is_none());
+    }
+
+    #[tokio::test]
+    async fn automation_window_methods_issue_context_commands_and_update_handle() {
+        use super::super::lifecycle_session_tests::{payload, request, socket};
+        use tokio::io::AsyncWriteExt;
+
+        let (stream, mut peer) = duplex(16 * 1024);
+        let mut client = WebInspectorClient::with_connection_id(stream, "TEST");
+        let mut session = AutomationSession::with_page("PID:42", "com.apple.mobilesafari", "S", 2);
+        session.set_page_load_timeout(Duration::from_millis(20_000));
+        assert_eq!(session.page_load_timeout_ms, 20_000);
+        session.switch_to_top_level_browsing_context("ctx-0");
+        assert_eq!(session.top_level_handle(), Some("ctx-0"));
+
+        let caller = async {
+            let handles = session.window_handles(&mut client).await?;
+            let new_handle = session.create_window(&mut client, "Tab").await?;
+            session.switch_to_window(&mut client, &new_handle).await?;
+            session
+                .switch_to_browsing_context_frame(&mut client, &new_handle, "frame-2")
+                .await?;
+            let empty_hint = session.create_window(&mut client, "").await?;
+            Ok::<_, WebInspectorError>((handles, new_handle, empty_hint))
+        };
+        let server = async {
+            let list = payload(&request(&mut peer).await);
+            assert_eq!(list["method"], "Automation.getBrowsingContexts");
+            assert_eq!(list["params"], json!({}));
+            peer.write_all(&socket(json!({
+                "id": list["id"],
+                "result": {"contexts": [
+                    {"handle": "ctx-1"}, {"handle": ""}, {"handle": "ctx-2"}
+                ]}
+            })))
+            .await
+            .unwrap();
+
+            let create = payload(&request(&mut peer).await);
+            assert_eq!(create["method"], "Automation.createBrowsingContext");
+            assert_eq!(create["params"], json!({"presentationHint": "Tab"}));
+            peer.write_all(&socket(
+                json!({"id": create["id"], "result": {"handle": "ctx-new"}}),
+            ))
+            .await
+            .unwrap();
+
+            let switch = payload(&request(&mut peer).await);
+            assert_eq!(switch["method"], "Automation.switchToBrowsingContext");
+            assert_eq!(
+                switch["params"],
+                json!({"browsingContextHandle": "ctx-new", "frameHandle": ""})
+            );
+            peer.write_all(&socket(json!({"id": switch["id"], "result": {}})))
+                .await
+                .unwrap();
+
+            let frame = payload(&request(&mut peer).await);
+            assert_eq!(frame["method"], "Automation.switchToBrowsingContext");
+            assert_eq!(
+                frame["params"],
+                json!({"browsingContextHandle": "ctx-new", "frameHandle": "frame-2"})
+            );
+            peer.write_all(&socket(json!({"id": frame["id"], "result": {}})))
+                .await
+                .unwrap();
+
+            let empty = payload(&request(&mut peer).await);
+            assert_eq!(empty["method"], "Automation.createBrowsingContext");
+            assert_eq!(empty["params"], json!({}));
+            peer.write_all(&socket(
+                json!({"id": empty["id"], "result": {"handle": "ctx-empty"}}),
+            ))
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(caller, server)
+        })
+        .await
+        .unwrap();
+        let (handles, new_handle, empty_hint) = result.unwrap();
+        assert_eq!(handles, vec!["ctx-1", "ctx-2"]);
+        assert_eq!(new_handle, "ctx-new");
+        assert_eq!(empty_hint, "ctx-empty");
+        assert_eq!(session.top_level_handle(), Some("ctx-new"));
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn automation_create_window_rejects_missing_handle() {
+        use super::super::lifecycle_session_tests::{payload, request, socket};
+        use tokio::io::AsyncWriteExt;
+
+        let (stream, mut peer) = duplex(16 * 1024);
+        let mut client = WebInspectorClient::with_connection_id(stream, "TEST");
+        let mut session = AutomationSession::with_page("PID:42", "com.apple.mobilesafari", "S", 2);
+
+        let caller = session.create_window(&mut client, "Tab");
+        let server = async {
+            let create = payload(&request(&mut peer).await);
+            assert_eq!(create["method"], "Automation.createBrowsingContext");
+            peer.write_all(&socket(json!({"id": create["id"], "result": {}})))
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(caller, server)
+        })
+        .await
+        .unwrap();
+        let error = result.expect_err("missing result.handle must fail");
+        assert!(matches!(error, WebInspectorError::Protocol(_)));
+        assert_eq!(crate::classify_error(&error), crate::ErrorClass::Protocol);
+        assert!(error.to_string().contains("missing result.handle"));
+        drop(client);
     }
 }
