@@ -55,6 +55,14 @@ const CLICK_ELEMENT_JS: &str = r#"function(element) { element.click(); return nu
 const ELEMENT_TEXT_JS: &str =
     r#"function(element) { return element.innerText.replace(/^[^\S\xa0]+|[^\S\xa0]+$/g, ""); }"#;
 const ELEMENT_TAG_JS: &str = r#"function(element) { return element.tagName.toLowerCase(); }"#;
+/// Extra local margin above wire `pageLoadTimeout` / `callbackTimeout` so
+/// Safari's timeout error envelope arrives before the host deadline invalidates
+/// the client connection.
+const AUTOMATION_IPC_HEADROOM: Duration = Duration::from_secs(2);
+/// Matches Tokio's `far_future` bound (30 years) so `Duration::MAX` and
+/// WebKit's `(1 << 53) - 1` ms infinite sentinel never overflow
+/// `Instant::checked_add` on macOS/FreeBSD.
+const AUTOMATION_MAX_LOCAL_DEADLINE: Duration = Duration::from_secs(86_400 * 365 * 30);
 
 /// Remote automation session state.
 ///
@@ -129,6 +137,12 @@ impl AutomationSession {
         self.page_id.unwrap_or_default()
     }
 
+    /// Configure the implicit element-wait timeout (ms). For
+    /// [`evaluate_js_function`](Self::evaluate_js_function) calls with
+    /// `implicit_callback = true` and a non-zero timeout, sends
+    /// `callbackTimeout = timeout_ms.saturating_add(1_000)` and waits locally
+    /// for that duration plus 2 seconds of IPC headroom (capped at 30 years
+    /// and [`WebInspectorClient::set_operation_timeout`]).
     pub fn set_implicit_wait_timeout(&mut self, timeout: Duration) {
         self.implicit_wait_timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
     }
@@ -143,8 +157,11 @@ impl AutomationSession {
     /// Configure the navigation `pageLoadTimeout` wire field (ms) and the local
     /// client deadline for [`wait_for_navigation_to_complete`](Self::wait_for_navigation_to_complete),
     /// [`navigate`](Self::navigate), [`go_back`](Self::go_back),
-    /// [`go_forward`](Self::go_forward), and [`refresh`](Self::refresh). The
-    /// client deadline is still capped by
+    /// [`go_forward`](Self::go_forward), and [`refresh`](Self::refresh). Non-zero
+    /// values add 2 seconds of local IPC headroom above `pageLoadTimeout` so
+    /// Safari's wire timeout error can arrive before client invalidation, and
+    /// the local deadline is capped at 30 years (preventing clock overflow on
+    /// `Duration::MAX` or WebKit's `(1 << 53) - 1` ms sentinel) and by
     /// [`WebInspectorClient::set_operation_timeout`]. Defaults to 3_000_000 ms,
     /// matching pymobiledevice3's `AutomationSession`. A zero value sends
     /// `pageLoadTimeout: 0` while preserving the legacy 10-second local wait.
@@ -153,10 +170,14 @@ impl AutomationSession {
     }
 
     fn page_load_deadline(&self) -> Duration {
-        if self.page_load_timeout_ms == 0 {
-            Duration::from_secs(10)
+        wire_timeout_deadline(self.page_load_timeout_ms)
+    }
+
+    fn implicit_wait_deadline(&self, implicit_callback: bool) -> Duration {
+        if implicit_callback && self.implicit_wait_timeout_ms > 0 {
+            wire_timeout_deadline(self.implicit_wait_timeout_ms.saturating_add(1_000))
         } else {
-            Duration::from_millis(self.page_load_timeout_ms)
+            Duration::from_secs(10)
         }
     }
 
@@ -592,11 +613,7 @@ impl AutomationSession {
                 );
             }
         }
-        let deadline = if implicit_callback && self.implicit_wait_timeout_ms > 0 {
-            Duration::from_millis(self.implicit_wait_timeout_ms.saturating_add(1_000))
-        } else {
-            Duration::from_secs(10)
-        };
+        let deadline = self.implicit_wait_deadline(implicit_callback);
         let response = self
             .send_command_and_wait(
                 client,
@@ -946,6 +963,16 @@ fn collect_browsing_context_handles(contexts: &[JsonValue]) -> Vec<String> {
         .filter(|handle| !handle.is_empty())
         .map(ToOwned::to_owned)
         .collect()
+}
+
+fn wire_timeout_deadline(timeout_ms: u64) -> Duration {
+    if timeout_ms == 0 {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_millis(timeout_ms)
+            .saturating_add(AUTOMATION_IPC_HEADROOM)
+            .min(AUTOMATION_MAX_LOCAL_DEADLINE)
+    }
 }
 
 fn normalized_locator(by: By, value: &str) -> (String, String) {
@@ -1374,7 +1401,9 @@ mod tests {
     async fn automation_navigation_client_deadline_tracks_page_load_timeout_and_cap() {
         use super::super::lifecycle_session_tests::{payload, request};
 
-        for (page_load_ms, cap_ms, expected_ms) in [(25_u64, None, 25_u64), (100, Some(10), 10)] {
+        for (page_load_ms, cap_ms, expected_ms) in
+            [(25_u64, Some(40_u64), 40_u64), (100, Some(10), 10)]
+        {
             let (stream, mut peer) = duplex(16 * 1024);
             let mut client = WebInspectorClient::with_connection_id(stream, "TEST");
             client.set_operation_timeout(cap_ms.map(Duration::from_millis));
@@ -1402,6 +1431,75 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn automation_max_timeouts_do_not_overflow_local_deadline() {
+        use super::super::lifecycle_session_tests::{payload, request, socket};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        {
+            let (stream, mut peer) = duplex(16 * 1024);
+            let mut client = WebInspectorClient::with_connection_id(stream, "TEST");
+            client.set_operation_timeout(None);
+            let mut session =
+                AutomationSession::with_page("PID:42", "com.apple.mobilesafari", "S", 2);
+            session.set_page_load_timeout(Duration::MAX);
+
+            let caller = session.navigate(&mut client, "https://example.test/");
+            let server = async {
+                let navigate = payload(&request(&mut peer).await);
+                assert_eq!(navigate["method"], "Automation.navigateBrowsingContext");
+                assert_eq!(navigate["params"]["pageLoadTimeout"], u64::MAX);
+                peer.write_all(&socket(json!({"id": navigate["id"], "result": {}})))
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(caller, server)
+            })
+            .await
+            .unwrap();
+            assert!(result.is_ok());
+            assert!(client.is_usable());
+            drop(client);
+            let mut trailing = Vec::new();
+            peer.read_to_end(&mut trailing).await.unwrap();
+            assert!(trailing.is_empty());
+        }
+
+        {
+            let (stream, mut peer) = duplex(16 * 1024);
+            let mut client = WebInspectorClient::with_connection_id(stream, "TEST");
+            client.set_operation_timeout(None);
+            let mut session =
+                AutomationSession::with_page("PID:42", "com.apple.mobilesafari", "S", 2);
+            session.set_implicit_wait_timeout(Duration::MAX);
+
+            let caller =
+                session.evaluate_js_function(&mut client, "function() { return true; }", &[], true);
+            let server = async {
+                let eval = payload(&request(&mut peer).await);
+                assert_eq!(eval["method"], "Automation.evaluateJavaScriptFunction");
+                assert_eq!(eval["params"]["callbackTimeout"], u64::MAX);
+                peer.write_all(&socket(
+                    json!({"id": eval["id"], "result": {"result": "true"}}),
+                ))
+                .await
+                .unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(caller, server)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap(), json!(true));
+            assert!(client.is_usable());
+            drop(client);
+            let mut trailing = Vec::new();
+            peer.read_to_end(&mut trailing).await.unwrap();
+            assert!(trailing.is_empty());
+        }
+    }
+
     #[test]
     fn browsing_context_presentation_serializes_webkit_wire_values() {
         assert_eq!(
@@ -1419,11 +1517,44 @@ mod tests {
         let mut session = AutomationSession::with_page("PID:42", "com.apple.mobilesafari", "S", 2);
         assert_eq!(
             session.page_load_deadline(),
-            Duration::from_millis(3_000_000)
+            Duration::from_millis(3_000_000) + AUTOMATION_IPC_HEADROOM
         );
         session.set_page_load_timeout(Duration::from_millis(25));
-        assert_eq!(session.page_load_deadline(), Duration::from_millis(25));
+        assert_eq!(
+            session.page_load_deadline(),
+            Duration::from_millis(25) + AUTOMATION_IPC_HEADROOM
+        );
         session.set_page_load_timeout(Duration::ZERO);
         assert_eq!(session.page_load_deadline(), Duration::from_secs(10));
+        session.set_page_load_timeout(Duration::from_millis((1 << 53) - 1));
+        assert_eq!(session.page_load_deadline(), AUTOMATION_MAX_LOCAL_DEADLINE);
+        session.set_page_load_timeout(Duration::MAX);
+        assert_eq!(session.page_load_timeout_ms, u64::MAX);
+        assert_eq!(session.page_load_deadline(), AUTOMATION_MAX_LOCAL_DEADLINE);
+
+        assert_eq!(
+            session.implicit_wait_deadline(true),
+            Duration::from_secs(10)
+        );
+        session.set_implicit_wait_timeout(Duration::from_millis(25));
+        assert_eq!(
+            session.implicit_wait_deadline(false),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            session.implicit_wait_deadline(true),
+            Duration::from_millis(1_025) + AUTOMATION_IPC_HEADROOM
+        );
+        session.set_implicit_wait_timeout(Duration::from_millis((1 << 53) - 1));
+        assert_eq!(
+            session.implicit_wait_deadline(true),
+            AUTOMATION_MAX_LOCAL_DEADLINE
+        );
+        session.set_implicit_wait_timeout(Duration::MAX);
+        assert_eq!(session.implicit_wait_timeout_ms, u64::MAX);
+        assert_eq!(
+            session.implicit_wait_deadline(true),
+            AUTOMATION_MAX_LOCAL_DEADLINE
+        );
     }
 }
