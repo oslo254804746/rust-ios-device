@@ -62,7 +62,7 @@ impl CompanionCmd {
     pub async fn run(self, udid: Option<String>, json: bool) -> Result<()> {
         self.preflight()?;
         let deadline = operation_deadline(control::timeout(&self.sub))?;
-        let mut signal = Box::pin(tokio::signal::ctrl_c());
+        let mut signal = std::pin::pin!(tokio::signal::ctrl_c());
         let (device, stream) = control::setup(
             control::SETUP_BUDGET,
             deadline,

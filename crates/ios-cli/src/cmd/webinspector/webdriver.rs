@@ -569,6 +569,7 @@ async fn build_selenium_runtime(server: &ServerState) -> Result<SeleniumRuntime>
                 automation.attach(&mut client, remaining).await?;
                 budget.cap(&mut client)?;
                 automation.start_session(&mut client).await?;
+                automation.set_page_load_timeout(server.timeout);
                 client.set_operation_timeout(None);
 
                 Ok(SeleniumRuntime {

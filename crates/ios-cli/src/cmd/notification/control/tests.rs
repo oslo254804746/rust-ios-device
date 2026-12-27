@@ -459,7 +459,7 @@ async fn lifecycle_notification_cli_control_infinite_stream_stops_only_on_owned_
 async fn lifecycle_notification_cli_control_signal_is_preserved_between_setup_and_capture() {
     let (stream, mut peer) = tokio::io::duplex(4096);
     let (tx, rx) = oneshot::channel();
-    let mut signal = Box::pin(async { rx.await.expect("signal dropped") });
+    let mut signal = std::pin::pin!(async { rx.await.expect("signal dropped") });
     let mut client = bounded(setup(
         BOUND,
         async { Ok(NotificationProxyClient::new(stream)) },

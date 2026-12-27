@@ -404,7 +404,7 @@ impl LedgerOwner {
         let slot = state
             .row(udid)
             .filter(|_| same)
-            .map_or_else(|| slot, |row| row.slot.clone());
+            .map_or(slot, |row| row.slot.clone());
         let receipt = FailureReceipt::reserve(
             udid,
             identity,

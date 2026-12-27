@@ -213,7 +213,7 @@ async fn lifecycle_companion_cli_ready_stop_and_deadline_win_before_ready_operat
 async fn lifecycle_companion_cli_same_pinned_signal_survives_setup_into_command() {
     let (stream, mut peer) = tokio::io::duplex(4096);
     let (tx, rx) = oneshot::channel();
-    let mut signal = Box::pin(async { rx.await.expect("signal dropped") });
+    let mut signal = std::pin::pin!(async { rx.await.expect("signal dropped") });
     let client = bounded(setup(
         BOUND,
         None,
