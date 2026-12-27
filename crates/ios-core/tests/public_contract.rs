@@ -1996,8 +1996,9 @@ async fn checked_install_observer_is_additive_and_keeps_error_enum_exhaustive() 
 #[test]
 fn webinspector_facade_models_clients_and_sessions_remain_public() {
     use ios_core::webinspector::{
-        Application, ApplicationPage, AutomationAvailability, AutomationSession, By,
-        InspectorSession, Page, WebInspectorClient, WebInspectorEvent, WirType,
+        Application, ApplicationPage, AutomationAvailability, AutomationSession,
+        BrowsingContextPresentation, By, InspectorSession, Page, WebInspectorClient,
+        WebInspectorEvent, WirType,
     };
     let application = Application {
         id: "PID:42".into(),
@@ -2030,6 +2031,14 @@ fn webinspector_facade_models_clients_and_sessions_remain_public() {
     let _: ios_core::services::webinspector::WebInspectorEvent =
         WebInspectorEvent::ConnectedDrivers;
     let _: ios_core::services::webinspector::By = By::CssSelector;
+    assert_eq!(
+        serde_json::to_value(BrowsingContextPresentation::Tab).unwrap(),
+        "Tab"
+    );
+    assert_eq!(
+        serde_json::to_value(BrowsingContextPresentation::Window).unwrap(),
+        "Window"
+    );
     let (stream, _peer) = tokio::io::duplex(64);
     let mut client = WebInspectorClient::with_connection_id(stream, "synthetic-connection");
     let mut inspector = InspectorSession::with_session_id("PID:42", 1, "synthetic-session");
@@ -2048,6 +2057,15 @@ fn webinspector_facade_models_clients_and_sessions_remain_public() {
     drop(inspector.attach_unpaused(&mut client, true, std::time::Duration::ZERO));
     drop(automation.attach(&mut client, std::time::Duration::ZERO));
     drop(automation.find_element(&mut client, By::CssSelector, ".synthetic"));
+    fn send<F: Future + Send>(future: F) {
+        drop(future);
+    }
+    send(automation.send_command_and_wait(
+        &mut client,
+        "getBrowsingContext",
+        serde_json::json!({}),
+        std::time::Duration::ZERO,
+    ));
     let _browser = ios_core::webinspector::cdp_browser::BrowserCdpState::new("synthetic-browser");
 }
 
