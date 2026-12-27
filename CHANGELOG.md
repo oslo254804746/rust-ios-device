@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.21] — 2026-12-27
+
+### Added
+
+- **WebInspector `AutomationSession` browsing-context/window management** (`ios-core`):
+  - Added `BrowsingContextPresentation` (`Window` / `Tab`) re-exported from `ios_core::webinspector` / `ios_core::services::webinspector` with WebKit wire serialization.
+  - Added `AutomationSession::window_handles`, `create_window(Option<BrowsingContextPresentation>)`, `switch_to_window`, `switch_to_browsing_context_frame`, `switch_to_top_level_browsing_context`, `top_level_handle`, `set_page_load_timeout`, and public `AutomationSession::send_command_and_wait`, keeping `top_level_handle` unchanged until `switch_to_window` succeeds and rejecting missing or empty handles / missing `contexts` arrays with `WebInspectorError::Protocol`.
+
+### Fixed
+
+- **Automation deadline alignment, overflow safety, WebDriver timeout cap, and Rust 1.101 clippy** (`ios-core`, `ios-cli`):
+  - Aligned `AutomationSession` navigation (`wait_for_navigation_to_complete`, `navigate`, `go_back`, `go_forward`, `refresh`) and implicit-wait `evaluate_js_function` local client deadlines with their wire `pageLoadTimeout` / `callbackTimeout` values (preserving the legacy 10-second wait for zero timeout), added 2 seconds of saturating local IPC headroom so Safari wire timeouts return without invalidating the client, and capped local deadlines at 30 years so `Duration::MAX` and WebKit's `(1 << 53) - 1` ms sentinel do not overflow `Instant::checked_add` on macOS/FreeBSD.
+  - Bounded `ios webinspector selenium` `AutomationSession` page-load timeout to `server.timeout` (`--timeout`, default 20s) before clearing the client operation timeout in `build_selenium_runtime`.
+  - Resolved Rust 1.101.0 clippy lints (`clippy::unnecessary_box_pin` and `clippy::unnecessary_lazy_evaluations`) in `ios-cli` (`companion.rs`, `notification.rs`, `tunnel/reconnect.rs`, and control tests).
+
 ## [0.1.20] — 2026-12-21
 
 ### Added
@@ -469,7 +484,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform CLI binary (`ios`)
 - Protocol documentation for AFC, DTX, lockdown, OPACK, XPC
 
-[Unreleased]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.20...HEAD
+[Unreleased]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.21...HEAD
+[0.1.21]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.20...v0.1.21
 [0.1.20]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.19...v0.1.20
 [0.1.19]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.18...v0.1.19
 [0.1.18]: https://github.com/oslo254804746/rust-ios-device/compare/v0.1.17...v0.1.18
